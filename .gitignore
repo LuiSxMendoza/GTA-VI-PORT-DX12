@@ -1,0 +1,48 @@
+# Build artifacts
+build*/
+out/
+CMakeUserPresets.json
+vcpkg_installed/
+
+# Runtime logs, caches, dumps
+logs/
+cache/
+*.log
+*.dmp
+*.mdmp
+
+# Compiled binaries, SDK redistributables, and shaders
+D3D12/
+dxc/
+shims/
+*.dll
+*.exe
+*.pdb
+*.lib
+*.exp
+*.obj
+*.ilk
+*.bin
+*.cso
+*.dxil
+*.spv
+*.hlsl.tmp
+*.recipe
+*.tlog
+
+# Python & temp files
+__pycache__/
+*.pyc
+*.pyo
+*.tmp
+*.bak
+
+# Local configs & agent orchestration
+.agent_bridge/
+.kilo/
+config.local.json
+.vs/
+.vscode/
+*.user
+*.suo
+desktop.ini

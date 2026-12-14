@@ -1,0 +1,37 @@
+# Normalize line endings across machines
+* text=auto eol=lf
+
+# Source code, headers, CMake, docs and JSON -> LF
+*.c     text eol=lf
+*.cc    text eol=lf
+*.cpp   text eol=lf
+*.cxx   text eol=lf
+*.h     text eol=lf
+*.hh    text eol=lf
+*.hpp   text eol=lf
+*.hxx   text eol=lf
+*.inl   text eol=lf
+*.cmake text eol=lf
+CMakeLists.txt text eol=lf
+*.json  text eol=lf
+*.md    text eol=lf
+*.txt   text eol=lf
+*.yml   text eol=lf
+*.yaml  text eol=lf
+.gitignore     text eol=lf
+.gitattributes text eol=lf
+LICENSE        text eol=lf
+
+# Windows batch and PowerShell scripts -> CRLF
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.ps1 text eol=crlf
+
+# Binary files
+*.exe binary
+*.dll binary
+*.lib binary
+*.pdb binary
+*.png binary
+*.ico binary
+*.spv binary

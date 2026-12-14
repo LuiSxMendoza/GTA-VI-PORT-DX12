@@ -1,0 +1,153 @@
+#pragma once
+// ============================================================================
+//  Mendoza | GTA VI — Internal Guest Command Record Buffer (M3)
+//  Shared between dx12_cmdlist_record.cpp and dx12_cmdlist_draw.cpp.
+// ============================================================================
+
+#include "dx12_cmdlist_draw.h"
+#include "dx12_com_wrappers.h"
+#include "dx12_descriptors.h"
+
+#include <cstring>
+#include <mutex>
+#include <vector>
+
+namespace mendoza::gpu {
+
+constexpr uint32_t kMaxOpsPerCmdList = 2048u;
+constexpr uint32_t kMaxRecordedRootBindings = 16u;
+
+enum class RecordedRootKind : uint8_t {
+    None  = 0,
+    Cbv   = 1,
+    Srv   = 2,
+    Uav   = 3,
+    Table = 4,
+};
+
+struct RecordedRootBinding {
+    RecordedRootKind kind         = RecordedRootKind::None;
+    uint8_t          sgpr_offset  = 0;
+    uint8_t          param_idx    = 0;
+    uint8_t          shader_reg   = 0;
+    uint64_t         va_or_handle = 0;
+};
+
+enum class RecordedOpKind : uint8_t {
+    ClearRtv        = 1,
+    ClearDsv        = 2,
+    Draw            = 3,
+    Dispatch        = 4,
+    DispatchMesh    = 5,
+    ExecuteIndirect = 6,
+};
+
+struct RecordedOp {
+    RecordedOpKind kind = RecordedOpKind::Draw;
+    bool           indexed = false;
+    bool           is_mesh = false;
+    bool           is_compute = false;
+    bool           has_dsv = false;
+    bool           has_vp  = false;
+    bool           has_sc  = false;
+    bool           indirect_has_roots = false;
+    uint8_t        num_rtvs = 0;
+    uint8_t        dsv_stencil = 0;
+    uint8_t        num_root_bindings = 0;
+    IndirectExecKind indirect_kind = IndirectExecKind::Unknown;
+    uint64_t       pso_key = 0;
+    uint32_t       count = 0;
+    uint32_t       inst_count = 1;
+    uint32_t       start = 0;
+    int32_t        base_vtx = 0;
+    uint32_t       start_inst = 0;
+    uint32_t       gx = 1;
+    uint32_t       gy = 1;
+    uint32_t       gz = 1;
+    uint32_t       indirect_stride = 0;
+    uint32_t       indirect_exec_off = 0;
+    uint32_t       indirect_max_count = 0;
+    uint64_t       indirect_arg_va = 0;
+    uint64_t       indirect_arg_off = 0;
+    uint64_t       indirect_cnt_va = 0;
+    uint64_t       indirect_cnt_off = 0;
+    D3D12_PRIMITIVE_TOPOLOGY topo = D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
+    D3D12_CLEAR_FLAGS        dsv_flags = D3D12_CLEAR_FLAG_DEPTH;
+    float                    clear_color[4] = {0.f, 0.f, 0.f, 1.f};
+    float                    clear_depth = 1.0f;
+    MendozaGuestDesc         rtvs[8]{};
+    MendozaGuestDesc         dsv{};
+    D3D12_VIEWPORT           vp{};
+    D3D12_RECT               sc{};
+    D3D12_INDEX_BUFFER_VIEW  ibv{};
+    D3D12_VERTEX_BUFFER_VIEW vbvs[16]{};
+    uint16_t                 vbv_mask = 0;
+    uint32_t                 consts[32]{};
+    RecordedRootBinding      root_bindings[kMaxRecordedRootBindings]{};
+};
+
+struct GuestCmdRecordBuffer {
+    std::mutex mtx;
+
+    uint64_t current_pso_key    = 0;
+    bool     current_is_compute = false;
+    bool     current_is_mesh    = false;
+
+    D3D12_PRIMITIVE_TOPOLOGY topology = D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
+    D3D12_VIEWPORT           viewport{};
+    bool                     has_viewport = false;
+    D3D12_RECT               scissor{};
+    bool                     has_scissor = false;
+
+    uint8_t          num_rtvs = 0;
+    MendozaGuestDesc rtvs[8]{};
+    bool             has_dsv = false;
+    MendozaGuestDesc dsv{};
+
+    std::vector<MendozaRootParamInfo> gfx_rs_params;
+    std::vector<MendozaRootParamInfo> cs_rs_params;
+    uint32_t            gfx_consts[32]{};
+    uint32_t            cs_consts[32]{};
+    RecordedRootBinding gfx_root_bindings[kMaxRecordedRootBindings]{};
+    RecordedRootBinding cs_root_bindings[kMaxRecordedRootBindings]{};
+    D3D12_INDEX_BUFFER_VIEW  ibv{};
+    D3D12_VERTEX_BUFFER_VIEW vbvs[16]{};
+    uint16_t                 vbv_mask = 0;
+
+    std::vector<RecordedOp> ops;
+
+    void reset_state_locked() {
+        current_pso_key = 0;
+        current_is_compute = false;
+        current_is_mesh = false;
+        topology = D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
+        viewport = {};
+        has_viewport = false;
+        scissor = {};
+        has_scissor = false;
+        num_rtvs = 0;
+        std::memset(rtvs, 0, sizeof(rtvs));
+        has_dsv = false;
+        dsv = {};
+        gfx_rs_params.clear();
+        cs_rs_params.clear();
+        std::memset(gfx_consts, 0, sizeof(gfx_consts));
+        std::memset(cs_consts, 0, sizeof(cs_consts));
+        std::memset(gfx_root_bindings, 0, sizeof(gfx_root_bindings));
+        std::memset(cs_root_bindings, 0, sizeof(cs_root_bindings));
+        ibv = {};
+        std::memset(vbvs, 0, sizeof(vbvs));
+        vbv_mask = 0;
+    }
+};
+
+inline bool read_guest_desc32(uint64_t cpu_ptr, MendozaGuestDesc& out) {
+    out = {};
+    if (cpu_ptr < 0x10000ULL) return false;
+    const void* p = reinterpret_cast<const void*>(cpu_ptr);
+    if (!com_is_mem_readable(p, sizeof(MendozaGuestDesc))) return false;
+    std::memcpy(&out, p, sizeof(MendozaGuestDesc));
+    return has_valid_guest_desc_magic(out.magic_kind);
+}
+
+} // namespace mendoza::gpu

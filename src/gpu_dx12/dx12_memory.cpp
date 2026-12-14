@@ -1,0 +1,907 @@
+// ============================================================================
+//  Mendoza | GTA VI — DX12 Memory Manager Implementation (Fase M2)
+// ============================================================================
+
+#include "dx12_memory.h"
+
+#include "dx12_context.h"
+#include "dx12_resource_tracker.h"
+
+#include <spdlog/spdlog.h>
+
+#include <algorithm>
+#include <cstdlib>
+#include <cstring>
+
+namespace mendoza::gpu {
+
+namespace {
+
+constexpr uint64_t kDefaultSlabBytes     = 64ULL * 1024ULL * 1024ULL; // 64 MiB
+constexpr uint64_t kMaxSlabResourceBytes = 32ULL * 1024ULL * 1024ULL; // >32 MiB uses committed
+constexpr uint64_t kMaxDefaultSlabCount  = 16ULL;                     // up to 1 GiB pooled slabs
+constexpr uint64_t kBudgetCheckInterval  = 15ULL;                     // check every 15 frames
+constexpr uint64_t kLruColdFrameAge      = 120ULL;                    // >120 frames without use
+
+uint64_t align_up(uint64_t value, uint64_t alignment) {
+    if (alignment <= 1) return value;
+    const uint64_t mask = alignment - 1ULL;
+    if ((alignment & mask) == 0) {
+        return (value + mask) & ~mask;
+    }
+    return ((value + alignment - 1ULL) / alignment) * alignment;
+}
+
+bool read_env_flag(const char* name, bool default_val) {
+    char buf[16]{};
+    const DWORD n = GetEnvironmentVariableA(name, buf, static_cast<DWORD>(sizeof(buf)));
+    if (n == 0 || n >= sizeof(buf)) return default_val;
+    return buf[0] == '1' || buf[0] == 't' || buf[0] == 'T' || buf[0] == 'y' || buf[0] == 'Y';
+}
+
+bool is_block_compressed(DXGI_FORMAT fmt) {
+    switch (fmt) {
+        case DXGI_FORMAT_BC1_TYPELESS:
+        case DXGI_FORMAT_BC1_UNORM:
+        case DXGI_FORMAT_BC1_UNORM_SRGB:
+        case DXGI_FORMAT_BC2_TYPELESS:
+        case DXGI_FORMAT_BC2_UNORM:
+        case DXGI_FORMAT_BC2_UNORM_SRGB:
+        case DXGI_FORMAT_BC3_TYPELESS:
+        case DXGI_FORMAT_BC3_UNORM:
+        case DXGI_FORMAT_BC3_UNORM_SRGB:
+        case DXGI_FORMAT_BC4_TYPELESS:
+        case DXGI_FORMAT_BC4_UNORM:
+        case DXGI_FORMAT_BC4_SNORM:
+        case DXGI_FORMAT_BC5_TYPELESS:
+        case DXGI_FORMAT_BC5_UNORM:
+        case DXGI_FORMAT_BC5_SNORM:
+        case DXGI_FORMAT_BC6H_TYPELESS:
+        case DXGI_FORMAT_BC6H_UF16:
+        case DXGI_FORMAT_BC6H_SF16:
+        case DXGI_FORMAT_BC7_TYPELESS:
+        case DXGI_FORMAT_BC7_UNORM:
+        case DXGI_FORMAT_BC7_UNORM_SRGB:
+            return true;
+        default:
+            return false;
+    }
+}
+
+bool is_depth_format(DXGI_FORMAT fmt) {
+    switch (fmt) {
+        case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
+        case DXGI_FORMAT_D32_FLOAT:
+        case DXGI_FORMAT_D24_UNORM_S8_UINT:
+        case DXGI_FORMAT_D16_UNORM:
+        case DXGI_FORMAT_R32G8X24_TYPELESS:
+        case DXGI_FORMAT_R32_TYPELESS:
+        case DXGI_FORMAT_R24G8_TYPELESS:
+        case DXGI_FORMAT_R16_TYPELESS:
+            return true;
+        default:
+            return false;
+    }
+}
+
+bool is_known_pc_dxgi_format(DXGI_FORMAT fmt) {
+    const uint32_t u = static_cast<uint32_t>(fmt);
+    return u > 0u && u <= static_cast<uint32_t>(DXGI_FORMAT_B4G4R4A4_UNORM);
+}
+
+} // namespace
+
+bool sanitize_dx12_resource_desc(const D3D12_RESOURCE_DESC& guest_desc,
+                                 D3D12_RESOURCE_DESC& out_native_desc) {
+    out_native_desc = guest_desc;
+    out_native_desc.Alignment = 0; // Let D3D12 choose valid PC alignment
+
+    if (out_native_desc.Dimension == D3D12_RESOURCE_DIMENSION_UNKNOWN ||
+        out_native_desc.Dimension > D3D12_RESOURCE_DIMENSION_TEXTURE3D) {
+        return false;
+    }
+
+    if (out_native_desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+        if (out_native_desc.Width == 0) out_native_desc.Width = 256ULL;
+        out_native_desc.Width = align_up(out_native_desc.Width, 256ULL);
+        out_native_desc.Height = 1;
+        out_native_desc.DepthOrArraySize = 1;
+        out_native_desc.MipLevels = 1;
+        out_native_desc.Format = DXGI_FORMAT_UNKNOWN;
+        out_native_desc.SampleDesc.Count = 1;
+        out_native_desc.SampleDesc.Quality = 0;
+        out_native_desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        out_native_desc.Flags &= (D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS |
+                                  D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE);
+        return true;
+    }
+
+    // Texture 1D / 2D / 3D
+    if (out_native_desc.Width == 0 || out_native_desc.Height == 0) return false;
+    if (out_native_desc.Width > 16384ULL || out_native_desc.Height > 16384u) return false;
+    if (out_native_desc.DepthOrArraySize == 0) out_native_desc.DepthOrArraySize = 1;
+    if (out_native_desc.MipLevels == 0) out_native_desc.MipLevels = 1;
+    if (out_native_desc.SampleDesc.Count == 0) {
+        out_native_desc.SampleDesc.Count = 1;
+        out_native_desc.SampleDesc.Quality = 0;
+    }
+    if (out_native_desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D) {
+        out_native_desc.Height = 1;
+        out_native_desc.SampleDesc = {1, 0};
+    } else if (out_native_desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D) {
+        out_native_desc.SampleDesc = {1, 0};
+    }
+
+    // Strip Scarlett-specific texture layout codes (>= 0x100, e.g. SW_4KB_S)
+    if (static_cast<uint32_t>(out_native_desc.Layout) >= 0x100u ||
+        out_native_desc.Layout == D3D12_TEXTURE_LAYOUT_ROW_MAJOR) {
+        out_native_desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    }
+
+    if (!is_known_pc_dxgi_format(out_native_desc.Format)) {
+        out_native_desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    }
+
+    // Clamp mip levels to valid maximum for the dimensions
+    const uint64_t max_dim = (std::max<uint64_t>)(
+        out_native_desc.Width,
+        static_cast<uint64_t>(out_native_desc.Height));
+    UINT16 max_mips = 1;
+    for (uint64_t d = max_dim; d > 1; d >>= 1) ++max_mips;
+    if (out_native_desc.MipLevels > max_mips) {
+        out_native_desc.MipLevels = max_mips;
+    }
+
+    // Strip incompatible flags to keep Debug Layer + GBV clean
+    if (is_block_compressed(out_native_desc.Format)) {
+        // BCn dimensions must be multiples of 4 on DX12
+        out_native_desc.Width = align_up(out_native_desc.Width, 4ULL);
+        out_native_desc.Height = static_cast<UINT>(align_up(out_native_desc.Height, 4ULL));
+        out_native_desc.Flags &= ~(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
+                                   D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL |
+                                   D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    }
+    switch (out_native_desc.Format) {
+        case DXGI_FORMAT_B4G4R4A4_UNORM:
+        case DXGI_FORMAT_R9G9B9E5_SHAREDEXP:
+        case DXGI_FORMAT_R8G8_B8G8_UNORM:
+        case DXGI_FORMAT_G8R8_G8B8_UNORM:
+        case DXGI_FORMAT_R1_UNORM:
+        case DXGI_FORMAT_R10G10B10_XR_BIAS_A2_UNORM:
+        case DXGI_FORMAT_B8G8R8X8_TYPELESS:
+        case DXGI_FORMAT_B8G8R8X8_UNORM:
+        case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB:
+        case DXGI_FORMAT_NV12:
+        case DXGI_FORMAT_420_OPAQUE:
+        case DXGI_FORMAT_YUY2:
+            out_native_desc.Flags &= ~(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
+                                       D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+            break;
+        case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+        case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+        case DXGI_FORMAT_B5G6R5_UNORM:
+        case DXGI_FORMAT_B5G5R5A1_UNORM:
+        case DXGI_FORMAT_A8_UNORM:
+            out_native_desc.Flags &= ~D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+            break;
+        default:
+            break;
+    }
+    if (out_native_desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) {
+        if (!is_depth_format(out_native_desc.Format)) {
+            out_native_desc.Flags &= ~D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+        } else {
+            out_native_desc.Flags &= ~(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
+                                       D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+        }
+    }
+    if (out_native_desc.SampleDesc.Count > 1) {
+        out_native_desc.MipLevels = 1;
+        out_native_desc.Flags &= ~D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    }
+
+    // Strip Xbox-only high flag bits
+    constexpr UINT kAllowedPcFlags =
+        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
+        D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL |
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS |
+        D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE;
+    out_native_desc.Flags = static_cast<D3D12_RESOURCE_FLAGS>(
+        static_cast<UINT>(out_native_desc.Flags) & kAllowedPcFlags);
+
+    return true;
+}
+
+Dx12MemoryManager& Dx12MemoryManager::instance() {
+    static Dx12MemoryManager inst;
+    return inst;
+}
+
+bool Dx12MemoryManager::initialize(uint64_t vram_budget_mb, uint64_t upload_ring_bytes) {
+    std::lock_guard lk(mtx_);
+    if (initialized_.load(std::memory_order_acquire)) return true;
+
+    const auto& ctx = Dx12ContextManager::instance().ctx();
+    if (!ctx.valid || !ctx.device) {
+        spdlog::error("[Dx12Memory] Cannot initialize without a valid Dx12Context");
+        return false;
+    }
+
+    vram_budget_mb_ = (vram_budget_mb > 0) ? vram_budget_mb : 7054ULL;
+    upload_ring_size_ = (std::max<uint64_t>)(align_up(upload_ring_bytes, 65536ULL),
+                                             8ULL * 1024ULL * 1024ULL);
+
+    // M1-M2 safety policy: zero-copy section is strictly opt-in (default 0) and
+    // OpenExistingHeapFromAddress on VirtualAlloc2 placeholders is forbidden.
+    zero_copy_section_opt_in_ = read_env_flag("MENDOZA_DX12_ZERO_COPY_SECTION", false);
+    if (zero_copy_section_opt_in_) {
+        spdlog::warn("[Dx12Memory] MENDOZA_DX12_ZERO_COPY_SECTION=1 requested; "
+                     "Upload Ring remains primary path in M2 (placeholders never imported)");
+    }
+
+    D3D12_HEAP_PROPERTIES hp{};
+    hp.Type = D3D12_HEAP_TYPE_UPLOAD;
+    hp.CreationNodeMask = 1;
+    hp.VisibleNodeMask = 1;
+
+    D3D12_RESOURCE_DESC rd{};
+    rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    rd.Width = upload_ring_size_;
+    rd.Height = 1;
+    rd.DepthOrArraySize = 1;
+    rd.MipLevels = 1;
+    rd.Format = DXGI_FORMAT_UNKNOWN;
+    rd.SampleDesc = {1, 0};
+    rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+
+    HRESULT hr = ctx.device->CreateCommittedResource(
+        &hp, D3D12_HEAP_FLAG_NONE, &rd,
+        D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+        IID_PPV_ARGS(&upload_ring_));
+    if (FAILED(hr) || !upload_ring_) {
+        spdlog::error("[Dx12Memory] CreateCommittedResource(UploadRing {} MB) failed: 0x{:08X}",
+                      upload_ring_size_ / (1024ULL * 1024ULL), static_cast<uint32_t>(hr));
+        return false;
+    }
+    upload_ring_->SetName(L"Mendoza_UploadRing_L1");
+    upload_gpu_va_base_ = upload_ring_->GetGPUVirtualAddress();
+
+    // Persistent map with empty read range (CPU write-only on UPLOAD heap)
+    D3D12_RANGE read_range{0, 0};
+    void* mapped = nullptr;
+    hr = upload_ring_->Map(0, &read_range, &mapped);
+    if (FAILED(hr) || !mapped) {
+        spdlog::error("[Dx12Memory] UploadRing::Map failed: 0x{:08X}", static_cast<uint32_t>(hr));
+        upload_ring_->Release();
+        upload_ring_ = nullptr;
+        return false;
+    }
+    upload_mapped_ = static_cast<uint8_t*>(mapped);
+    ring_head_ = 0;
+    ring_tail_ = 0;
+    ring_dirty_ = false;
+
+    hr = ctx.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&upload_fence_));
+    if (FAILED(hr) || !upload_fence_) {
+        spdlog::error("[Dx12Memory] CreateFence(UploadRing) failed: 0x{:08X}", static_cast<uint32_t>(hr));
+        upload_ring_->Unmap(0, nullptr);
+        upload_ring_->Release();
+        upload_ring_ = nullptr;
+        upload_mapped_ = nullptr;
+        return false;
+    }
+    upload_fence_->SetName(L"Mendoza_UploadRing_Fence");
+    upload_fence_event_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    next_fence_value_ = 1;
+
+    initialized_.store(true, std::memory_order_release);
+    spdlog::info("[Dx12Memory] Initialized (upload_ring={} MB, vram_budget={} MB, lru_threshold=85% [{} MB], zero_copy_section={})",
+                 upload_ring_size_ / (1024ULL * 1024ULL),
+                 vram_budget_mb_,
+                 (vram_budget_mb_ * 85ULL) / 100ULL,
+                 zero_copy_section_opt_in_ ? 1 : 0);
+    return true;
+}
+
+void Dx12MemoryManager::shutdown() {
+    if (!initialized_.exchange(false, std::memory_order_acq_rel)) return;
+
+    Dx12ContextManager::instance().wait_for_gpu_idle();
+
+    std::lock_guard lk(mtx_);
+    if (overflow_chunk_) {
+        if (overflow_chunk_mapped_) {
+            overflow_chunk_->Unmap(0, nullptr);
+            overflow_chunk_mapped_ = nullptr;
+        }
+        overflow_chunk_->Release();
+        overflow_chunk_ = nullptr;
+        overflow_chunk_gpu_va_ = 0;
+        overflow_chunk_size_ = 0;
+        overflow_chunk_cursor_ = 0;
+    }
+    for (auto& ov : deferred_overflows_) {
+        if (ov.resource) ov.resource->Release();
+    }
+    deferred_overflows_.clear();
+    in_flight_spans_.clear();
+
+    {
+        std::lock_guard slk(slab_mtx_);
+        for (auto& slab : default_slabs_) {
+            if (slab.heap) slab.heap->Release();
+        }
+        default_slabs_.clear();
+    }
+
+    if (upload_ring_) {
+        if (upload_mapped_) {
+            upload_ring_->Unmap(0, nullptr);
+            upload_mapped_ = nullptr;
+        }
+        upload_ring_->Release();
+        upload_ring_ = nullptr;
+    }
+    if (upload_fence_) {
+        upload_fence_->Release();
+        upload_fence_ = nullptr;
+    }
+    if (upload_fence_event_) {
+        CloseHandle(upload_fence_event_);
+        upload_fence_event_ = nullptr;
+    }
+    ring_head_ = 0;
+    ring_tail_ = 0;
+    ring_dirty_ = false;
+
+    spdlog::info("[Dx12Memory] Shutdown complete (upload_allocs={}, upload_MB={:.1f}, overflows={}, promoted={}, evictions={})",
+                 upload_alloc_count_.load(std::memory_order_relaxed),
+                 static_cast<double>(upload_bytes_total_.load(std::memory_order_relaxed)) / (1024.0 * 1024.0),
+                 upload_overflow_count_.load(std::memory_order_relaxed),
+                 promoted_resource_count_.load(std::memory_order_relaxed),
+                 evicted_resources_.load(std::memory_order_relaxed));
+}
+
+void Dx12MemoryManager::recycle_completed_locked(uint64_t completed_fence) {
+    while (!in_flight_spans_.empty() && in_flight_spans_.front().fence_value <= completed_fence) {
+        ring_tail_ = in_flight_spans_.front().end_offset;
+        in_flight_spans_.pop_front();
+    }
+    while (!deferred_overflows_.empty() && deferred_overflows_.front().fence_value <= completed_fence) {
+        if (deferred_overflows_.front().resource) {
+            deferred_overflows_.front().resource->Release();
+        }
+        deferred_overflows_.pop_front();
+    }
+    if (in_flight_spans_.empty() && !ring_dirty_) {
+        ring_head_ = 0;
+        ring_tail_ = 0;
+    }
+}
+
+bool Dx12MemoryManager::wait_for_fence_value(uint64_t target_value, uint32_t timeout_ms) {
+    if (!upload_fence_) return true;
+    if (upload_fence_->GetCompletedValue() >= target_value) return true;
+    if (upload_fence_event_) {
+        if (SUCCEEDED(upload_fence_->SetEventOnCompletion(target_value, upload_fence_event_))) {
+            return WaitForSingleObject(upload_fence_event_, timeout_ms) == WAIT_OBJECT_0;
+        }
+    }
+    return false;
+}
+
+void Dx12MemoryManager::begin_frame(uint64_t frame_id) {
+    if (!initialized_.load(std::memory_order_acquire)) return;
+    {
+        std::lock_guard lk(mtx_);
+        if (upload_fence_) {
+            recycle_completed_locked(upload_fence_->GetCompletedValue());
+        }
+    }
+    if (frame_id == 1 || frame_id >= last_budget_check_frame_ + kBudgetCheckInterval) {
+        check_vram_budget_and_evict(frame_id);
+    }
+}
+
+Dx12UploadSlice Dx12MemoryManager::alloc_from_overflow_chunk_locked(uint64_t req_size, uint64_t req_align) {
+    Dx12UploadSlice out{};
+    if (req_size > kOverflowChunkBytes) {
+        ID3D12Resource* ov = create_staging_buffer(
+            req_size, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+        if (!ov) return out;
+        D3D12_RANGE rr{0, 0};
+        void* ptr = nullptr;
+        if (FAILED(ov->Map(0, &rr, &ptr)) || !ptr) {
+            ov->Release();
+            return out;
+        }
+        deferred_overflows_.push_back({ov, next_fence_value_});
+        upload_overflow_count_.fetch_add(1, std::memory_order_relaxed);
+        upload_alloc_count_.fetch_add(1, std::memory_order_relaxed);
+        upload_bytes_total_.fetch_add(req_size, std::memory_order_relaxed);
+
+        out.resource = ov;
+        out.offset = 0;
+        out.gpu_va = ov->GetGPUVirtualAddress();
+        out.cpu_ptr = ptr;
+        out.size = static_cast<size_t>(req_size);
+        out.is_overflow = true;
+        return out;
+    }
+
+    if (overflow_chunk_ && overflow_chunk_mapped_) {
+        const uint64_t aligned = align_up(overflow_chunk_cursor_, req_align);
+        if (aligned + req_size <= overflow_chunk_size_) {
+            overflow_chunk_cursor_ = aligned + req_size;
+            upload_alloc_count_.fetch_add(1, std::memory_order_relaxed);
+            upload_bytes_total_.fetch_add(req_size, std::memory_order_relaxed);
+
+            out.resource = overflow_chunk_;
+            out.offset = aligned;
+            out.gpu_va = overflow_chunk_gpu_va_ + aligned;
+            out.cpu_ptr = overflow_chunk_mapped_ + aligned;
+            out.size = static_cast<size_t>(req_size);
+            out.is_overflow = true;
+            return out;
+        }
+        // Current chunk full: retire it to fence-tracked deferred release and allocate a fresh 8 MiB chunk
+        overflow_chunk_->Unmap(0, nullptr);
+        deferred_overflows_.push_back({overflow_chunk_, next_fence_value_});
+        overflow_chunk_ = nullptr;
+        overflow_chunk_mapped_ = nullptr;
+        overflow_chunk_gpu_va_ = 0;
+        overflow_chunk_size_ = 0;
+        overflow_chunk_cursor_ = 0;
+    }
+
+    ID3D12Resource* chunk = create_staging_buffer(
+        kOverflowChunkBytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+    if (!chunk) return out;
+    D3D12_RANGE rr{0, 0};
+    void* ptr = nullptr;
+    if (FAILED(chunk->Map(0, &rr, &ptr)) || !ptr) {
+        chunk->Release();
+        return out;
+    }
+    overflow_chunk_ = chunk;
+    overflow_chunk_mapped_ = static_cast<uint8_t*>(ptr);
+    overflow_chunk_gpu_va_ = chunk->GetGPUVirtualAddress();
+    overflow_chunk_size_ = kOverflowChunkBytes;
+    overflow_chunk_cursor_ = req_size;
+
+    upload_overflow_count_.fetch_add(1, std::memory_order_relaxed);
+    upload_alloc_count_.fetch_add(1, std::memory_order_relaxed);
+    upload_bytes_total_.fetch_add(req_size, std::memory_order_relaxed);
+
+    out.resource = overflow_chunk_;
+    out.offset = 0;
+    out.gpu_va = overflow_chunk_gpu_va_;
+    out.cpu_ptr = overflow_chunk_mapped_;
+    out.size = static_cast<size_t>(req_size);
+    out.is_overflow = true;
+    return out;
+}
+
+Dx12UploadSlice Dx12MemoryManager::allocate_upload(size_t size_bytes, size_t alignment) {
+    Dx12UploadSlice out{};
+    if (!initialized_.load(std::memory_order_acquire) || size_bytes == 0) return out;
+
+    const uint64_t req_align = (std::max<uint64_t>)(alignment, 256ULL);
+    const uint64_t req_size = align_up(static_cast<uint64_t>(size_bytes), 256ULL);
+
+    std::lock_guard lk(mtx_);
+    if (!upload_ring_ || !upload_mapped_) return out;
+
+    // Large allocations (> half ring) go to a dedicated fence-tracked overflow buffer
+    if (req_size > upload_ring_size_ / 2ULL) {
+        if (upload_fence_) {
+            recycle_completed_locked(upload_fence_->GetCompletedValue());
+        }
+        return alloc_from_overflow_chunk_locked(req_size, req_align);
+    }
+
+    auto try_fit = [&](uint64_t& out_offset) -> bool {
+        if (ring_head_ >= ring_tail_) {
+            const uint64_t aligned = align_up(ring_head_, req_align);
+            if (aligned + req_size <= upload_ring_size_) {
+                out_offset = aligned;
+                ring_head_ = aligned + req_size;
+                return true;
+            }
+            // Wrap around to offset 0 if space exists before ring_tail_
+            if (req_size < ring_tail_) {
+                out_offset = 0;
+                ring_head_ = req_size;
+                upload_wrap_count_.fetch_add(1, std::memory_order_relaxed);
+                return true;
+            }
+            return false;
+        } else {
+            const uint64_t aligned = align_up(ring_head_, req_align);
+            if (aligned + req_size < ring_tail_) {
+                out_offset = aligned;
+                ring_head_ = aligned + req_size;
+                return true;
+            }
+            return false;
+        }
+    };
+
+    uint64_t off = 0;
+    bool fitted = try_fit(off);
+    if (!fitted && upload_fence_) {
+        recycle_completed_locked(upload_fence_->GetCompletedValue());
+        fitted = try_fit(off);
+    }
+    if (!fitted && !in_flight_spans_.empty()) {
+        // Wait briefly for the oldest in-flight span; if still full (current frame exceeded ring),
+        // fall through immediately to the 8 MiB overflow chunk pool without cascading 250 ms stalls.
+        const uint64_t wait_val = in_flight_spans_.front().fence_value;
+        upload_fence_stalls_.fetch_add(1, std::memory_order_relaxed);
+        wait_for_fence_value(wait_val, 50);
+        if (upload_fence_) {
+            recycle_completed_locked(upload_fence_->GetCompletedValue());
+        }
+        fitted = try_fit(off);
+    }
+
+    if (fitted) {
+        ring_dirty_ = true;
+        upload_alloc_count_.fetch_add(1, std::memory_order_relaxed);
+        upload_bytes_total_.fetch_add(req_size, std::memory_order_relaxed);
+
+        out.resource = upload_ring_;
+        out.offset = off;
+        out.gpu_va = upload_gpu_va_base_ + off;
+        out.cpu_ptr = upload_mapped_ + off;
+        out.size = static_cast<size_t>(req_size);
+        out.is_overflow = false;
+        return out;
+    }
+
+    // Ring still full (single frame exceeded 128 MiB ring): sub-allocate from 8 MiB overflow chunks
+    return alloc_from_overflow_chunk_locked(req_size, req_align);
+}
+
+uint64_t Dx12MemoryManager::signal_upload_fence(ID3D12CommandQueue* queue) {
+    if (!initialized_.load(std::memory_order_acquire)) return 0;
+
+    std::lock_guard lk(mtx_);
+    if (!upload_fence_) return 0;
+
+    ID3D12CommandQueue* target_q = queue;
+    if (!target_q) {
+        const auto& ctx = Dx12ContextManager::instance().ctx();
+        target_q = ctx.direct_queue;
+    }
+    if (!target_q) return 0;
+
+    if (!ring_dirty_ && deferred_overflows_.empty() && !overflow_chunk_) {
+        return next_fence_value_ - 1ULL;
+    }
+
+    const uint64_t fv = next_fence_value_++;
+    if (SUCCEEDED(target_q->Signal(upload_fence_, fv))) {
+        if (ring_dirty_) {
+            in_flight_spans_.push_back({ring_head_, fv});
+            ring_dirty_ = false;
+        }
+        if (overflow_chunk_) {
+            if (overflow_chunk_mapped_) {
+                overflow_chunk_->Unmap(0, nullptr);
+                overflow_chunk_mapped_ = nullptr;
+            }
+            deferred_overflows_.push_back({overflow_chunk_, fv});
+            overflow_chunk_ = nullptr;
+            overflow_chunk_gpu_va_ = 0;
+            overflow_chunk_size_ = 0;
+            overflow_chunk_cursor_ = 0;
+        }
+        return fv;
+    }
+    return 0;
+}
+
+void Dx12MemoryManager::flush_uploads_sync() {
+    if (!initialized_.load(std::memory_order_acquire)) return;
+    uint64_t target = 0;
+    {
+        std::lock_guard lk(mtx_);
+        if (!upload_fence_) return;
+        if (ring_dirty_ || overflow_chunk_) {
+            const auto& ctx = Dx12ContextManager::instance().ctx();
+            if (ctx.direct_queue) {
+                const uint64_t fv = next_fence_value_++;
+                if (SUCCEEDED(ctx.direct_queue->Signal(upload_fence_, fv))) {
+                    if (ring_dirty_) {
+                        in_flight_spans_.push_back({ring_head_, fv});
+                        ring_dirty_ = false;
+                    }
+                    if (overflow_chunk_) {
+                        if (overflow_chunk_mapped_) {
+                            overflow_chunk_->Unmap(0, nullptr);
+                            overflow_chunk_mapped_ = nullptr;
+                        }
+                        deferred_overflows_.push_back({overflow_chunk_, fv});
+                        overflow_chunk_ = nullptr;
+                        overflow_chunk_gpu_va_ = 0;
+                        overflow_chunk_size_ = 0;
+                        overflow_chunk_cursor_ = 0;
+                    }
+                }
+            }
+        }
+        target = next_fence_value_ - 1ULL;
+    }
+    if (target > 0) {
+        wait_for_fence_value(target, 1000);
+        std::lock_guard lk(mtx_);
+        if (upload_fence_) {
+            recycle_completed_locked(upload_fence_->GetCompletedValue());
+        }
+    }
+}
+
+ID3D12Resource* Dx12MemoryManager::try_alloc_from_default_slab_locked(
+    ID3D12Device10* dev,
+    const D3D12_RESOURCE_DESC& native_desc,
+    D3D12_RESOURCE_STATES initial_state,
+    uint64_t alloc_size,
+    uint64_t alloc_align) {
+    if (alloc_size == 0 || alloc_size > kMaxSlabResourceBytes) return nullptr;
+
+    const D3D12_HEAP_FLAGS req_flags = D3D12_HEAP_FLAG_NONE;
+    for (auto& slab : default_slabs_) {
+        if (slab.flags != req_flags || !slab.heap) continue;
+        const uint64_t off = align_up(slab.cursor, alloc_align);
+        if (off + alloc_size <= slab.size_bytes) {
+            ID3D12Resource* res = nullptr;
+            const HRESULT hr = dev->CreatePlacedResource(
+                slab.heap, off, &native_desc, initial_state, nullptr, IID_PPV_ARGS(&res));
+            if (SUCCEEDED(hr) && res) {
+                slab.cursor = off + alloc_size;
+                return res;
+            }
+        }
+    }
+
+    if (default_slabs_.size() >= kMaxDefaultSlabCount) return nullptr;
+
+    D3D12_HEAP_DESC hd{};
+    hd.SizeInBytes = kDefaultSlabBytes;
+    hd.Properties.Type = D3D12_HEAP_TYPE_DEFAULT;
+    hd.Properties.CreationNodeMask = 1;
+    hd.Properties.VisibleNodeMask = 1;
+    hd.Alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+    hd.Flags = req_flags;
+
+    ID3D12Heap* heap = nullptr;
+    const HRESULT hr = dev->CreateHeap(&hd, IID_PPV_ARGS(&heap));
+    if (FAILED(hr) || !heap) return nullptr;
+    heap->SetName(L"Mendoza_DefaultVRAM_Slab64M");
+
+    DefaultHeapSlab slab{};
+    slab.heap = heap;
+    slab.size_bytes = kDefaultSlabBytes;
+    slab.cursor = 0;
+    slab.flags = req_flags;
+
+    const uint64_t off = align_up(slab.cursor, alloc_align);
+    ID3D12Resource* res = nullptr;
+    if (off + alloc_size <= slab.size_bytes &&
+        SUCCEEDED(dev->CreatePlacedResource(
+            slab.heap, off, &native_desc, initial_state, nullptr, IID_PPV_ARGS(&res))) &&
+        res) {
+        slab.cursor = off + alloc_size;
+        default_slabs_.push_back(slab);
+        return res;
+    }
+
+    heap->Release();
+    return nullptr;
+}
+
+ID3D12Resource* Dx12MemoryManager::create_default_resource(
+    const D3D12_RESOURCE_DESC& guest_desc,
+    D3D12_RESOURCE_STATES initial_state,
+    uint64_t* out_allocated_bytes) {
+    if (out_allocated_bytes) *out_allocated_bytes = 0;
+    if (!initialized_.load(std::memory_order_acquire)) return nullptr;
+
+    const auto& ctx = Dx12ContextManager::instance().ctx();
+    if (!ctx.valid || !ctx.device) return nullptr;
+
+    D3D12_RESOURCE_DESC native_desc{};
+    if (!sanitize_dx12_resource_desc(guest_desc, native_desc)) {
+        return nullptr;
+    }
+
+    const D3D12_RESOURCE_ALLOCATION_INFO info =
+        ctx.device->GetResourceAllocationInfo(0, 1, &native_desc);
+    if (info.SizeInBytes == 0 || info.SizeInBytes == UINT64_MAX) {
+        return nullptr;
+    }
+
+    // Respect VRAM budget before allocating large native resources (cached 100 ms TTL)
+    static std::atomic<uint64_t> s_vram_cache_ms{0};
+    static std::atomic<uint64_t> s_vram_cache_mb{0};
+    const uint64_t now_ms = GetTickCount64();
+    const uint64_t req_mb = (info.SizeInBytes + (1024ULL * 1024ULL - 1ULL)) / (1024ULL * 1024ULL);
+    uint64_t cur_vram_mb = s_vram_cache_mb.load(std::memory_order_relaxed);
+    const uint64_t last_ms = s_vram_cache_ms.load(std::memory_order_relaxed);
+    if (last_ms == 0 || (now_ms - last_ms) >= 100ULL || cur_vram_mb + req_mb > vram_budget_mb_) {
+        cur_vram_mb = Dx12ContextManager::instance().query_vram_usage_mb();
+        s_vram_cache_mb.store(cur_vram_mb, std::memory_order_relaxed);
+        s_vram_cache_ms.store(now_ms, std::memory_order_relaxed);
+    }
+    if (cur_vram_mb + req_mb > vram_budget_mb_) {
+        check_vram_budget_and_evict(Dx12ResourceTracker::instance().latest_frame());
+        const uint64_t after_mb = Dx12ContextManager::instance().query_vram_usage_mb();
+        s_vram_cache_mb.store(after_mb, std::memory_order_relaxed);
+        s_vram_cache_ms.store(GetTickCount64(), std::memory_order_relaxed);
+        if (after_mb + req_mb > vram_budget_mb_) {
+            static std::atomic<uint32_t> cap_warn{0};
+            if (cap_warn.fetch_add(1, std::memory_order_relaxed) < 8) {
+                spdlog::warn("[Dx12Memory] Skipping VRAM promotion ({} MB): usage {} MB / budget {} MB",
+                             req_mb, after_mb, vram_budget_mb_);
+            }
+            return nullptr;
+        }
+    }
+
+    ID3D12Resource* res = nullptr;
+    const uint64_t align = (info.Alignment >= 65536ULL) ? info.Alignment : 65536ULL;
+    const bool eligible_for_slab =
+        (native_desc.SampleDesc.Count == 1) &&
+        (info.SizeInBytes <= kMaxSlabResourceBytes) &&
+        ((native_desc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
+                               D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) == 0);
+
+    if (eligible_for_slab) {
+        std::lock_guard slk(slab_mtx_);
+        res = try_alloc_from_default_slab_locked(
+            ctx.device, native_desc, initial_state, info.SizeInBytes, align);
+    }
+
+    if (!res) {
+        D3D12_HEAP_PROPERTIES hp{};
+        hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+        hp.CreationNodeMask = 1;
+        hp.VisibleNodeMask = 1;
+
+        D3D12_CLEAR_VALUE opt_clear{};
+        const D3D12_CLEAR_VALUE* p_clear = nullptr;
+        if (native_desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER &&
+            (native_desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) != 0) {
+            switch (native_desc.Format) {
+                case DXGI_FORMAT_R8G8B8A8_UNORM:
+                case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+                case DXGI_FORMAT_B8G8R8A8_UNORM:
+                case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+                case DXGI_FORMAT_R10G10B10A2_UNORM:
+                case DXGI_FORMAT_R16G16B16A16_FLOAT:
+                case DXGI_FORMAT_R11G11B10_FLOAT:
+                case DXGI_FORMAT_R32G32B32A32_FLOAT:
+                case DXGI_FORMAT_R16G16_FLOAT:
+                case DXGI_FORMAT_R8G8_UNORM:
+                case DXGI_FORMAT_R8_UNORM:
+                    opt_clear.Format = native_desc.Format;
+                    opt_clear.Color[0] = 0.0f;
+                    opt_clear.Color[1] = 0.0f;
+                    opt_clear.Color[2] = 0.0f;
+                    opt_clear.Color[3] = 0.0f;
+                    p_clear = &opt_clear;
+                    break;
+                default:
+                    break;
+            }
+        }
+
+        const HRESULT hr = ctx.device->CreateCommittedResource(
+            &hp, D3D12_HEAP_FLAG_NONE, &native_desc, initial_state, p_clear, IID_PPV_ARGS(&res));
+        if (FAILED(hr) || !res) {
+            return nullptr;
+        }
+    }
+
+    promoted_resource_count_.fetch_add(1, std::memory_order_relaxed);
+    promoted_vram_bytes_.fetch_add(info.SizeInBytes, std::memory_order_relaxed);
+    if (out_allocated_bytes) *out_allocated_bytes = info.SizeInBytes;
+    return res;
+}
+
+ID3D12Resource* Dx12MemoryManager::create_staging_buffer(uint64_t size_bytes,
+                                                         D3D12_HEAP_TYPE heap_type,
+                                                         D3D12_RESOURCE_STATES initial_state) {
+    const auto& ctx = Dx12ContextManager::instance().ctx();
+    if (!ctx.valid || !ctx.device || size_bytes == 0) return nullptr;
+
+    D3D12_HEAP_PROPERTIES hp{};
+    hp.Type = heap_type;
+    hp.CreationNodeMask = 1;
+    hp.VisibleNodeMask = 1;
+
+    D3D12_RESOURCE_DESC rd{};
+    rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    rd.Width = align_up(size_bytes, 256ULL);
+    rd.Height = 1;
+    rd.DepthOrArraySize = 1;
+    rd.MipLevels = 1;
+    rd.Format = DXGI_FORMAT_UNKNOWN;
+    rd.SampleDesc = {1, 0};
+    rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+
+    ID3D12Resource* res = nullptr;
+    if (FAILED(ctx.device->CreateCommittedResource(
+            &hp, D3D12_HEAP_FLAG_NONE, &rd, initial_state, nullptr, IID_PPV_ARGS(&res)))) {
+        return nullptr;
+    }
+    return res;
+}
+
+void Dx12MemoryManager::check_vram_budget_and_evict(uint64_t current_frame) {
+    if (!initialized_.load(std::memory_order_acquire)) return;
+    last_budget_check_frame_ = current_frame;
+
+    const uint64_t used_mb = Dx12ContextManager::instance().query_vram_usage_mb();
+    vram_last_mb_.store(used_mb, std::memory_order_relaxed);
+    uint64_t prev_peak = vram_peak_mb_.load(std::memory_order_relaxed);
+    while (used_mb > prev_peak &&
+           !vram_peak_mb_.compare_exchange_weak(prev_peak, used_mb, std::memory_order_relaxed)) {
+    }
+
+    const uint64_t threshold_mb = (vram_budget_mb_ * 85ULL) / 100ULL;
+    if (used_mb <= threshold_mb) return;
+
+    const uint64_t target_reclaim_bytes =
+        ((used_mb - (vram_budget_mb_ * 75ULL) / 100ULL) + 64ULL) * 1024ULL * 1024ULL;
+    uint64_t freed_count = 0;
+    const uint64_t freed_bytes = Dx12ResourceTracker::instance().evict_cold_resources_lru(
+        current_frame, kLruColdFrameAge, target_reclaim_bytes, &freed_count);
+
+    eviction_runs_.fetch_add(1, std::memory_order_relaxed);
+    if (freed_count > 0) {
+        evicted_resources_.fetch_add(freed_count, std::memory_order_relaxed);
+        evicted_bytes_.fetch_add(freed_bytes, std::memory_order_relaxed);
+        spdlog::info("[Dx12Memory] VRAM pressure {} MB > {} MB (85% of {} MB) -> LRU evicted {} resources ({:.1f} MB)",
+                     used_mb, threshold_mb, vram_budget_mb_, freed_count,
+                     static_cast<double>(freed_bytes) / (1024.0 * 1024.0));
+    }
+}
+
+void Dx12MemoryManager::record_guest_upload_alloc(size_t bytes) {
+    guest_upload_allocs_.fetch_add(1, std::memory_order_relaxed);
+    guest_upload_bytes_.fetch_add(bytes, std::memory_order_relaxed);
+}
+
+Dx12MemoryStats Dx12MemoryManager::get_stats() const {
+    Dx12MemoryStats st{};
+    {
+        std::lock_guard lk(mtx_);
+        st.upload_ring_size_bytes = upload_ring_size_;
+        st.vram_budget_mb = vram_budget_mb_;
+        st.zero_copy_section_opt_in = zero_copy_section_opt_in_;
+    }
+    {
+        std::lock_guard slk(slab_mtx_);
+        st.default_heap_count = default_slabs_.size();
+        for (const auto& s : default_slabs_) st.default_heap_bytes += s.size_bytes;
+    }
+    st.upload_alloc_count = upload_alloc_count_.load(std::memory_order_relaxed);
+    st.upload_bytes_total = upload_bytes_total_.load(std::memory_order_relaxed);
+    st.upload_overflow_count = upload_overflow_count_.load(std::memory_order_relaxed);
+    st.upload_wrap_count = upload_wrap_count_.load(std::memory_order_relaxed);
+    st.upload_fence_stalls = upload_fence_stalls_.load(std::memory_order_relaxed);
+    st.guest_upload_allocs = guest_upload_allocs_.load(std::memory_order_relaxed);
+    st.guest_upload_bytes = guest_upload_bytes_.load(std::memory_order_relaxed);
+    st.promoted_resource_count = promoted_resource_count_.load(std::memory_order_relaxed);
+    st.promoted_vram_bytes = promoted_vram_bytes_.load(std::memory_order_relaxed);
+    st.eviction_runs = eviction_runs_.load(std::memory_order_relaxed);
+    st.evicted_resources = evicted_resources_.load(std::memory_order_relaxed);
+    st.evicted_bytes = evicted_bytes_.load(std::memory_order_relaxed);
+    st.vram_last_mb = vram_last_mb_.load(std::memory_order_relaxed);
+    st.vram_peak_mb = vram_peak_mb_.load(std::memory_order_relaxed);
+    return st;
+}
+
+} // namespace mendoza::gpu

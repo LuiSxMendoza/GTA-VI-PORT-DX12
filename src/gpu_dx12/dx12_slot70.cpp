@@ -1,0 +1,1057 @@
+// ============================================================================
+//  Mendoza | GTA VI — DeviceSlot70 (+0x230), Guest Views & Raw T#/V# Fallback
+// ============================================================================
+
+#include "dx12_slot70.h"
+
+#include "dx12_com_wrappers.h"
+#include "dx12_descriptors.h"
+#include "dx12_memory.h"
+#include "dx12_resource_tracker.h"
+#include "scarlett_texture_layout.h"
+
+#include <spdlog/spdlog.h>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+
+namespace mendoza::gpu {
+
+namespace {
+
+struct CachedRawDescEntry {
+    uint32_t      slot = 0u; // 0 => cached negative reject for this frame
+    GuestDescKind kind = GuestDescKind::Null;
+    uint32_t      w2   = 0u; // total_bytes (RawBuf)
+    uint32_t      w3   = 0u; // explicit stride tag (RawBuf)
+};
+
+std::mutex g_raw_cache_mtx;
+std::unordered_map<uint64_t, CachedRawDescEntry> g_raw_desc_frame_cache;
+std::unordered_set<uint64_t>                     g_failed_promote_frame_cache;
+std::atomic<uint64_t>                            g_raw_cache_epoch{1};
+
+struct TlsRawDescCache {
+    static constexpr size_t kSlots = 16384u;
+    static constexpr size_t kMask  = kSlots - 1u;
+    struct Slot {
+        uint64_t           key   = 0;
+        uint64_t           epoch = 0;
+        CachedRawDescEntry entry{};
+    };
+    Slot slots[kSlots]{};
+
+    bool lookup(uint64_t key, CachedRawDescEntry& out) const noexcept {
+        const uint64_t ep = g_raw_cache_epoch.load(std::memory_order_acquire);
+        const Slot& s = slots[(key ^ (key >> 16)) & kMask];
+        if (s.epoch == ep && s.key == key) {
+            out = s.entry;
+            return true;
+        }
+        return false;
+    }
+
+    void store(uint64_t key, const CachedRawDescEntry& val) noexcept {
+        const uint64_t ep = g_raw_cache_epoch.load(std::memory_order_acquire);
+        Slot& s = slots[(key ^ (key >> 16)) & kMask];
+        s.key   = key;
+        s.epoch = ep;
+        s.entry = val;
+    }
+};
+
+thread_local TlsRawDescCache g_tls_raw_cache;
+
+uint64_t fnv1a_64_dwords(const uint32_t* words, size_t count) {
+    uint64_t h = 14695981039346656037ULL;
+    size_t i = 0;
+    for (; i + 1u < count; i += 2u) {
+        const uint64_t q = static_cast<uint64_t>(words[i]) |
+                           (static_cast<uint64_t>(words[i + 1u]) << 32);
+        h ^= q;
+        h *= 1099511628211ULL;
+    }
+    if (i < count) {
+        h ^= static_cast<uint64_t>(words[i]);
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+void write_guest_desc32(uint64_t dest_ptr, const MendozaGuestDesc& d) {
+    if (!dest_ptr) return;
+    void* p = reinterpret_cast<void*>(dest_ptr);
+    if (com_is_mem_writable(p, sizeof(MendozaGuestDesc))) {
+        std::memcpy(p, &d, sizeof(MendozaGuestDesc));
+    }
+}
+
+uint64_t pack_aux_stride_fmt(uint32_t fmt, uint32_t high32) {
+    return static_cast<uint64_t>(fmt) | (static_cast<uint64_t>(high32) << 32);
+}
+
+uint32_t dxgi_format_elem_bytes(uint32_t fmt_raw) {
+    const auto fmt = static_cast<DXGI_FORMAT>(fmt_raw);
+    if (fmt == DXGI_FORMAT_UNKNOWN || fmt == DXGI_FORMAT_R32_TYPELESS) return 4u;
+    const uint32_t bpe = get_scarlett_format_info(fmt).bytes_per_element;
+    return (bpe > 0u) ? bpe : 4u;
+}
+
+DXGI_FORMAT gfx10_img_format_to_dxgi(uint32_t img_fmt) {
+    switch (img_fmt) {
+        case 0x01: return DXGI_FORMAT_R8_UNORM;
+        case 0x02: return DXGI_FORMAT_R16_UNORM;
+        case 0x03: return DXGI_FORMAT_R8G8_UNORM;
+        case 0x04: return DXGI_FORMAT_R32_UINT;
+        case 0x05: return DXGI_FORMAT_R16G16_UNORM;
+        case 0x0A: return DXGI_FORMAT_R8G8B8A8_UNORM;
+        case 0x0B: return DXGI_FORMAT_R16G16B16A16_UNORM;
+        case 0x0C: return DXGI_FORMAT_R32G32_FLOAT;
+        case 0x0E: return DXGI_FORMAT_R32G32B32A32_FLOAT;
+        case 0x1E: return DXGI_FORMAT_R16_FLOAT;
+        case 0x22: return DXGI_FORMAT_R32_FLOAT;
+        case 0x24: return DXGI_FORMAT_R16G16_FLOAT;
+        case 0x35: return DXGI_FORMAT_BC1_UNORM;
+        case 0x36: return DXGI_FORMAT_BC2_UNORM;
+        case 0x37: return DXGI_FORMAT_BC3_UNORM;
+        case 0x38: return DXGI_FORMAT_BC4_UNORM;
+        case 0x39: return DXGI_FORMAT_BC5_UNORM;
+        case 0x3A: return DXGI_FORMAT_BC6H_UF16;
+        case 0x3B: return DXGI_FORMAT_BC7_UNORM;
+        case 0x47: return DXGI_FORMAT_R16G16B16A16_FLOAT;
+        case 0x4A: return DXGI_FORMAT_R32G32B32_FLOAT;
+        case 0x4D: return DXGI_FORMAT_R32G32B32A32_FLOAT;
+        default:   return DXGI_FORMAT_R32_TYPELESS;
+    }
+}
+
+bool is_plausible_guest_va(uint64_t va) {
+    // 48-bit canonical user VA, non-null, above first 64 KiB
+    return va >= 0x10000ULL && va < 0x0000800000000000ULL;
+}
+
+constexpr uint64_t kSlot70MaxPromoteBytes     = 128ULL * 1024ULL * 1024ULL;
+constexpr uint64_t kSlot70SoftVramCapBytes    = 4096ULL * 1024ULL * 1024ULL;
+
+ID3D12Resource* try_acquire_existing_native(uint64_t gpu_va, uint64_t* out_offset = nullptr,
+                                            bool allow_promote = true) {
+    if (out_offset) *out_offset = 0;
+    if (gpu_va == 0) return nullptr;
+    auto& tracker = Dx12ResourceTracker::instance();
+    Dx12ResolvedResource resolved{};
+    if (!tracker.resolve_va(gpu_va, resolved)) {
+        return nullptr;
+    }
+    if (out_offset) *out_offset = resolved.offset;
+    bool can_promote = allow_promote &&
+                       resolved.size_bytes > 0 &&
+                       resolved.size_bytes <= kSlot70MaxPromoteBytes;
+    if (can_promote && !resolved.native_res) {
+        {
+            std::lock_guard lk(g_raw_cache_mtx);
+            if (g_failed_promote_frame_cache.find(resolved.base_va) != g_failed_promote_frame_cache.end()) {
+                can_promote = false;
+            }
+        }
+        if (can_promote &&
+            tracker.promoted_vram_bytes() + resolved.size_bytes > kSlot70SoftVramCapBytes) {
+            can_promote = false;
+        }
+    }
+    ID3D12Resource* nat = tracker.acquire_native_resource(
+        resolved.base_va, D3D12_RESOURCE_STATE_COMMON, can_promote);
+    if (!nat && can_promote && !resolved.native_res) {
+        std::lock_guard lk(g_raw_cache_mtx);
+        g_failed_promote_frame_cache.insert(resolved.base_va);
+    }
+    return nat;
+}
+
+} // namespace
+
+void dx12_slot70_begin_frame(uint64_t /*frame_id*/) {
+    com_invalidate_mem_probe_neg_cache();
+    g_raw_cache_epoch.fetch_add(1, std::memory_order_release);
+    std::lock_guard lk(g_raw_cache_mtx);
+    g_raw_desc_frame_cache.clear();
+    g_failed_promote_frame_cache.clear();
+}
+
+void dx12_slot70_shutdown() {
+    g_raw_cache_epoch.fetch_add(1, std::memory_order_release);
+    std::lock_guard lk(g_raw_cache_mtx);
+    g_raw_desc_frame_cache.clear();
+    g_failed_promote_frame_cache.clear();
+}
+
+void guest_create_cbv(const D3D12_CONSTANT_BUFFER_VIEW_DESC* pDesc,
+                      D3D12_CPU_DESCRIPTOR_HANDLE dest) {
+    auto& dm = Dx12DescriptorManager::instance();
+    MendozaGuestDesc d{};
+    d.magic_kind = make_guest_desc_magic(GuestDescKind::Cbv);
+    uint32_t size_bytes = 0;
+    if (pDesc && com_is_mem_readable(pDesc, sizeof(*pDesc))) {
+        d.gpu_va = pDesc->BufferLocation;
+        size_bytes = pDesc->SizeInBytes;
+        d.aux_stride_fmt = pack_aux_stride_fmt(0u, size_bytes);
+    }
+
+    d.heap_idx = 0u;
+    uint64_t off = 0;
+    ID3D12Resource* native_res = try_acquire_existing_native(d.gpu_va, &off, /*allow_promote=*/false);
+    if (native_res) {
+        const uint32_t slot = dm.alloc_persistent_slot();
+        if (slot != 0u) {
+            const GuestDescKind written = dm.write_cbv(slot, native_res, off, size_bytes);
+            if (written != GuestDescKind::Null) {
+                d.magic_kind = make_guest_desc_magic(written);
+                d.heap_idx = slot;
+            }
+        }
+        native_res->Release();
+    }
+    write_guest_desc32(dest.ptr, d);
+}
+
+void guest_create_srv(void* pRes,
+                      const D3D12_SHADER_RESOURCE_VIEW_DESC* pDesc,
+                      D3D12_CPU_DESCRIPTOR_HANDLE dest) {
+    auto& dm = Dx12DescriptorManager::instance();
+    MendozaGuestDesc d{};
+    d.magic_kind = make_guest_desc_magic(GuestDescKind::Srv);
+    uint32_t fmt = 0;
+    uint32_t stride_or_w = 0;
+
+    if (pRes && is_mendoza_com_obj(pRes)) {
+        auto* r = static_cast<MendozaResourceX*>(pRes);
+        if (r->kind == ComObjKind::Resource) {
+            d.gpu_va = r->gpu_va;
+            d.resource_ptr = reinterpret_cast<uint64_t>(r);
+            fmt = static_cast<uint32_t>(r->desc.Format);
+            stride_or_w = static_cast<uint32_t>(r->desc.Width & 0xFFFFFFFFULL);
+        }
+    }
+
+    D3D12_SHADER_RESOURCE_VIEW_DESC desc_copy{};
+    const D3D12_SHADER_RESOURCE_VIEW_DESC* valid_desc = nullptr;
+    if (pDesc && com_is_mem_readable(pDesc, sizeof(*pDesc))) {
+        desc_copy = *pDesc;
+        valid_desc = &desc_copy;
+        if (desc_copy.Format != DXGI_FORMAT_UNKNOWN) {
+            fmt = static_cast<uint32_t>(desc_copy.Format);
+        }
+        if (desc_copy.ViewDimension == D3D12_SRV_DIMENSION_BUFFER &&
+            desc_copy.Buffer.StructureByteStride > 0) {
+            stride_or_w = desc_copy.Buffer.StructureByteStride;
+        }
+    }
+    d.aux_stride_fmt = pack_aux_stride_fmt(fmt, stride_or_w);
+
+    d.heap_idx = 0u;
+    ID3D12Resource* native_res = try_acquire_existing_native(d.gpu_va, nullptr, /*allow_promote=*/false);
+    if (native_res) {
+        const uint32_t slot = dm.alloc_persistent_slot();
+        if (slot != 0u) {
+            const GuestDescKind written = dm.write_srv(slot, native_res, valid_desc);
+            if (written != GuestDescKind::Null) {
+                d.magic_kind = make_guest_desc_magic(written);
+                d.heap_idx = slot;
+            }
+        }
+        native_res->Release();
+    }
+    write_guest_desc32(dest.ptr, d);
+}
+
+void guest_create_uav(void* pRes,
+                      void* /*pCounter*/,
+                      const D3D12_UNORDERED_ACCESS_VIEW_DESC* pDesc,
+                      D3D12_CPU_DESCRIPTOR_HANDLE dest) {
+    auto& dm = Dx12DescriptorManager::instance();
+    MendozaGuestDesc d{};
+    d.magic_kind = make_guest_desc_magic(GuestDescKind::Uav);
+    uint32_t fmt = 0;
+    uint32_t stride_or_w = 0;
+
+    if (pRes && is_mendoza_com_obj(pRes)) {
+        auto* r = static_cast<MendozaResourceX*>(pRes);
+        if (r->kind == ComObjKind::Resource) {
+            d.gpu_va = r->gpu_va;
+            d.resource_ptr = reinterpret_cast<uint64_t>(r);
+            fmt = static_cast<uint32_t>(r->desc.Format);
+            stride_or_w = static_cast<uint32_t>(r->desc.Width & 0xFFFFFFFFULL);
+        }
+    }
+
+    D3D12_UNORDERED_ACCESS_VIEW_DESC desc_copy{};
+    const D3D12_UNORDERED_ACCESS_VIEW_DESC* valid_desc = nullptr;
+    if (pDesc && com_is_mem_readable(pDesc, sizeof(*pDesc))) {
+        desc_copy = *pDesc;
+        valid_desc = &desc_copy;
+        if (desc_copy.Format != DXGI_FORMAT_UNKNOWN) {
+            fmt = static_cast<uint32_t>(desc_copy.Format);
+        }
+        if (desc_copy.ViewDimension == D3D12_UAV_DIMENSION_BUFFER &&
+            desc_copy.Buffer.StructureByteStride > 0) {
+            stride_or_w = desc_copy.Buffer.StructureByteStride;
+        }
+    }
+    d.aux_stride_fmt = pack_aux_stride_fmt(fmt, stride_or_w);
+
+    d.heap_idx = 0u;
+    ID3D12Resource* native_res = try_acquire_existing_native(d.gpu_va, nullptr, /*allow_promote=*/false);
+    if (native_res) {
+        const uint32_t slot = dm.alloc_persistent_slot();
+        if (slot != 0u) {
+            const GuestDescKind written = dm.write_uav(slot, native_res, valid_desc);
+            if (written != GuestDescKind::Null) {
+                d.magic_kind = make_guest_desc_magic(written);
+                d.heap_idx = slot;
+            }
+        }
+        native_res->Release();
+    }
+    write_guest_desc32(dest.ptr, d);
+}
+
+void guest_create_rtv(void* pRes,
+                      const void* pDesc,
+                      D3D12_CPU_DESCRIPTOR_HANDLE dest) {
+    MendozaGuestDesc d{};
+    d.magic_kind = make_guest_desc_magic(GuestDescKind::Rtv);
+    uint32_t fmt = 0;
+    uint32_t w = 0;
+    if (pRes && is_mendoza_com_obj(pRes)) {
+        auto* r = static_cast<MendozaResourceX*>(pRes);
+        if (r->kind == ComObjKind::Resource) {
+            d.gpu_va = r->gpu_va;
+            d.resource_ptr = reinterpret_cast<uint64_t>(r);
+            fmt = static_cast<uint32_t>(r->desc.Format);
+            w = static_cast<uint32_t>(r->desc.Width & 0xFFFFFFFFULL);
+        }
+    }
+    if (pDesc && com_is_mem_readable(pDesc, sizeof(D3D12_RENDER_TARGET_VIEW_DESC))) {
+        const auto* rtv = static_cast<const D3D12_RENDER_TARGET_VIEW_DESC*>(pDesc);
+        if (rtv->Format != DXGI_FORMAT_UNKNOWN) fmt = static_cast<uint32_t>(rtv->Format);
+    }
+    d.aux_stride_fmt = pack_aux_stride_fmt(fmt, w);
+    write_guest_desc32(dest.ptr, d);
+}
+
+void guest_create_dsv(void* pRes,
+                      const void* pDesc,
+                      D3D12_CPU_DESCRIPTOR_HANDLE dest) {
+    MendozaGuestDesc d{};
+    d.magic_kind = make_guest_desc_magic(GuestDescKind::Dsv);
+    uint32_t fmt = 0;
+    uint32_t w = 0;
+    if (pRes && is_mendoza_com_obj(pRes)) {
+        auto* r = static_cast<MendozaResourceX*>(pRes);
+        if (r->kind == ComObjKind::Resource) {
+            d.gpu_va = r->gpu_va;
+            d.resource_ptr = reinterpret_cast<uint64_t>(r);
+            fmt = static_cast<uint32_t>(r->desc.Format);
+            w = static_cast<uint32_t>(r->desc.Width & 0xFFFFFFFFULL);
+        }
+    }
+    if (pDesc && com_is_mem_readable(pDesc, sizeof(D3D12_DEPTH_STENCIL_VIEW_DESC))) {
+        const auto* dsv = static_cast<const D3D12_DEPTH_STENCIL_VIEW_DESC*>(pDesc);
+        if (dsv->Format != DXGI_FORMAT_UNKNOWN) fmt = static_cast<uint32_t>(dsv->Format);
+    }
+    d.aux_stride_fmt = pack_aux_stride_fmt(fmt, w);
+    write_guest_desc32(dest.ptr, d);
+}
+
+void guest_create_sampler(const D3D12_SAMPLER_DESC* pDesc,
+                          D3D12_CPU_DESCRIPTOR_HANDLE dest) {
+    auto& dm = Dx12DescriptorManager::instance();
+    const D3D12_SAMPLER_DESC* safe_desc =
+        (pDesc && com_is_mem_readable(pDesc, sizeof(*pDesc))) ? pDesc : nullptr;
+    const uint32_t slot = dm.get_or_create_sampler(safe_desc);
+
+    MendozaGuestDesc d{};
+    d.magic_kind = make_guest_desc_magic(GuestDescKind::Sampler);
+    d.heap_idx = slot;
+    if (safe_desc) {
+        d.aux_stride_fmt = pack_aux_stride_fmt(
+            static_cast<uint32_t>(safe_desc->Filter),
+            static_cast<uint32_t>(safe_desc->MaxAnisotropy));
+    }
+    write_guest_desc32(dest.ptr, d);
+}
+
+void guest_create_sampler_x(const D3D12_SAMPLER_DESC* pDesc,
+                            uint64_t dest_ptr,
+                            uint32_t /*flags*/) {
+    guest_create_sampler(pDesc, D3D12_CPU_DESCRIPTOR_HANDLE{static_cast<SIZE_T>(dest_ptr)});
+}
+
+// ============================================================================
+//  ID3D12DeviceX::Slot70 (+0x230) — RAGE massive SRV builder
+//  Follows docs/RAGE_D3D12X_ABI.md §3.1 verbatim.
+// ============================================================================
+void guest_device_slot70(uint64_t a1, uint64_t a2, uint64_t dest_ptr,
+                         uint64_t a4, uint64_t a5) {
+    auto& dm = Dx12DescriptorManager::instance();
+    dm.record_slot70_created();
+
+    uint32_t width = 0;
+    uint32_t height = 0;
+    uint32_t fmt = 0;
+    uint32_t dim = 0;
+    uint64_t gpu_va = 0;
+    uint64_t res_ptr = 0;
+    uint32_t stride_or_meta = 0;
+
+    // a1 (q1[0..7]): width = q1[2] & 0xFFFFFFFF, height = q1[3] & 0xFFFFFFFF
+    if (a1 && com_is_mem_readable(reinterpret_cast<const void*>(a1), 64)) {
+        const auto* q1 = reinterpret_cast<const uint64_t*>(a1);
+        width = static_cast<uint32_t>(q1[2] & 0xFFFFFFFFULL);
+        height = static_cast<uint32_t>(q1[3] & 0xFFFFFFFFULL);
+    }
+
+    D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+    srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    bool has_srv_desc = false;
+
+    // a2 (q2[0..7]): fmt = q2[0] & 0xFFFFFFFF, dim = q2[0] >> 32
+    const uint64_t* q2_ptr = nullptr;
+    if (a2 && com_is_mem_readable(reinterpret_cast<const void*>(a2), 64)) {
+        const auto* q2 = reinterpret_cast<const uint64_t*>(a2);
+        q2_ptr = q2;
+        fmt = static_cast<uint32_t>(q2[0] & 0xFFFFFFFFULL);
+        dim = static_cast<uint32_t>(q2[0] >> 32);
+
+        if (dim == 1u) {
+            // Buffer SRV: q2[5] = authoritative GPU VA, q2[2] = first_elem,
+            // q2[3] low32 = num_elems, q2[3] high32 = stride
+            const uint64_t first_elem = q2[2];
+            const uint32_t num_elems  = static_cast<uint32_t>(q2[3] & 0xFFFFFFFFULL);
+            const uint32_t stride     = static_cast<uint32_t>(q2[3] >> 32);
+            const uint32_t elem_bytes = (stride > 0u) ? stride : dxgi_format_elem_bytes(fmt);
+            if (q2[5] != 0) {
+                gpu_va = q2[5] + first_elem * static_cast<uint64_t>(elem_bytes);
+            }
+            stride_or_meta = elem_bytes;
+
+            srv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+            srv.Format = (stride > 0u) ? DXGI_FORMAT_UNKNOWN : static_cast<DXGI_FORMAT>(fmt);
+            srv.Buffer.FirstElement = first_elem;
+            srv.Buffer.NumElements = num_elems;
+            srv.Buffer.StructureByteStride = stride;
+            if (stride == 0u && (fmt == 0u || fmt == 39u)) {
+                srv.Format = DXGI_FORMAT_R32_TYPELESS;
+                srv.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
+            }
+            has_srv_desc = true;
+        } else {
+            if (dim >= 2u && dim <= 10u) {
+                if (dim == 8u) {
+                    srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
+                    srv.Texture3D.MipLevels = ~0u;
+                } else if (dim == 2u && height == 1u) {
+                    srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE1D;
+                    srv.Texture1D.MipLevels = ~0u;
+                } else {
+                    srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+                    srv.Texture2D.MipLevels = ~0u;
+                }
+                if (fmt != 0x1688u) {
+                    srv.Format = static_cast<DXGI_FORMAT>(fmt);
+                }
+                has_srv_desc = (fmt != 0x1688u);
+            }
+            if (fmt != 0x1688u && gpu_va == 0 &&
+                is_plausible_guest_va(q2[5]) && q2[5] < 0x00007FF000000000ULL) {
+                gpu_va = q2[5];
+            }
+        }
+    }
+
+    // a4 (q4[0..15]): MendozaResourceX*, rage::grcTextureDX12 (+0x18 VA, +0x38 dims),
+    // or grcBufferD3D12 (+0x18 VA) fallback.
+    const uint64_t* q4_ptr = nullptr;
+    if (a4) {
+        void* p4 = reinterpret_cast<void*>(a4);
+        if (is_mendoza_com_obj(p4)) {
+            auto* r = static_cast<MendozaResourceX*>(p4);
+            if (r->kind == ComObjKind::Resource) {
+                res_ptr = a4;
+                if (gpu_va == 0) gpu_va = r->gpu_va;
+                if (width == 0) width = static_cast<uint32_t>(r->desc.Width & 0xFFFFFFFFULL);
+                if (height == 0) height = r->desc.Height;
+                if (fmt == 0) fmt = static_cast<uint32_t>(r->desc.Format);
+            }
+        } else if (com_is_mem_readable(p4, 64)) {
+            const auto* q4 = reinterpret_cast<const uint64_t*>(p4);
+            q4_ptr = q4;
+            if (dim == 1u) {
+                if (gpu_va == 0 && is_plausible_guest_va(q4[3])) {
+                    gpu_va = q4[3];
+                }
+            } else if (dim == 4u || dim == 8u) {
+                const uint64_t gtex_ptr = q4[1];
+                if (is_plausible_guest_va(gtex_ptr) &&
+                    com_is_mem_readable(reinterpret_cast<const void*>(gtex_ptr), 64)) {
+                    const auto* gtex = reinterpret_cast<const uint64_t*>(gtex_ptr);
+                    if (gpu_va == 0 && is_plausible_guest_va(gtex[3])) {
+                        gpu_va = gtex[3];
+                    }
+                    if (width == 0 && height == 0 && gtex[7] != 0) {
+                        width = static_cast<uint32_t>(gtex[7] & 0xFFFFULL);
+                        height = static_cast<uint32_t>((gtex[7] >> 16) & 0xFFFFULL);
+                    }
+                }
+            }
+        }
+    }
+
+    if (fmt == 0x1688u || (dim == 0u && gpu_va == 0ULL)) {
+        auto is_non_stack_va = [](uint64_t cand, uint64_t stack_ref) -> bool {
+            if (!is_plausible_guest_va(cand) || cand >= 0x00007FF000000000ULL) return false;
+            if (stack_ref != 0ULL) {
+                const uint64_t diff = (cand >= stack_ref) ? (cand - stack_ref) : (stack_ref - cand);
+                if (diff < 0x100000ULL) return false;
+            }
+            return true;
+        };
+        auto is_valid_data_va = [&](uint64_t cand, uint64_t stack_ref) -> bool {
+            if (!is_non_stack_va(cand, stack_ref)) return false;
+            Dx12ResolvedResource rr{};
+            if (Dx12ResourceTracker::instance().resolve_va(cand, rr)) return true;
+            return com_is_mem_readable(reinterpret_cast<const void*>(cand), 16u);
+        };
+
+        if (gpu_va == 0ULL && q2_ptr && is_valid_data_va(q2_ptr[4], a1)) {
+            gpu_va = q2_ptr[4];
+        }
+        if (gpu_va == 0ULL && q2_ptr && is_valid_data_va(q2_ptr[5], a1)) {
+            gpu_va = q2_ptr[5];
+        }
+        if (gpu_va == 0ULL && q4_ptr && is_valid_data_va(q4_ptr[3], a1)) {
+            gpu_va = q4_ptr[3];
+        }
+        if (gpu_va == 0ULL && q4_ptr &&
+            is_plausible_guest_va(q4_ptr[1]) && q4_ptr[1] < 0x00007FF000000000ULL &&
+            com_is_mem_readable(reinterpret_cast<const void*>(q4_ptr[1]), 64)) {
+            const auto* gtex = reinterpret_cast<const uint64_t*>(q4_ptr[1]);
+            if (is_valid_data_va(gtex[3], a1)) {
+                gpu_va = gtex[3];
+            }
+        }
+        if (gpu_va == 0ULL && q2_ptr) {
+            auto& tr = Dx12ResourceTracker::instance();
+            for (int qi = 2; qi <= 7; ++qi) {
+                Dx12ResolvedResource rr{};
+                if (is_non_stack_va(q2_ptr[qi], a1) && tr.resolve_va(q2_ptr[qi], rr)) {
+                    gpu_va = q2_ptr[qi];
+                    break;
+                }
+            }
+        }
+
+        if (fmt == 0x1688u && width > 0u && height <= 1u) {
+            dim = 1u;
+            stride_or_meta = (width >= 16u && width <= 65536u) ? width : 4096u;
+            srv = {};
+            srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            srv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+            srv.Format = DXGI_FORMAT_R32_TYPELESS;
+            srv.Buffer.FirstElement = 0;
+            srv.Buffer.NumElements = stride_or_meta / 4u;
+            srv.Buffer.StructureByteStride = 0;
+            srv.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
+            has_srv_desc = true;
+        }
+    }
+
+    if (stride_or_meta == 0u) {
+        stride_or_meta = ((width & 0xFFFFu) << 16) | (height & 0xFFFFu);
+    }
+
+    MendozaGuestDesc d{};
+    d.magic_kind = make_guest_desc_magic(GuestDescKind::Slot70);
+    d.gpu_va = gpu_va;
+    d.resource_ptr = res_ptr;
+    d.aux_stride_fmt = pack_aux_stride_fmt(fmt, stride_or_meta);
+
+    d.heap_idx = 0u;
+    uint64_t off = 0;
+    ID3D12Resource* native_res = try_acquire_existing_native(gpu_va, &off, /*allow_promote=*/false);
+    if (native_res) {
+        const uint32_t slot = dm.alloc_persistent_slot();
+        if (slot != 0u) {
+            GuestDescKind written = GuestDescKind::Null;
+            if (dim == 1u && native_res->GetDesc().Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+                uint32_t byte_span = 0;
+                if (has_srv_desc && srv.Buffer.NumElements > 0u) {
+                    const uint64_t elem_b = ((srv.Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW) != 0)
+                        ? 4ULL
+                        : ((stride_or_meta > 0u) ? static_cast<uint64_t>(stride_or_meta) : 4ULL);
+                    const uint64_t total_b = static_cast<uint64_t>(srv.Buffer.NumElements) * elem_b;
+                    byte_span = static_cast<uint32_t>((std::min<uint64_t>)(total_b, 0x3FFFFFFFULL));
+                }
+                if (dm.write_raw_buffer_srv(slot, native_res, off, byte_span)) {
+                    written = GuestDescKind::RawBuf;
+                }
+            } else {
+                written = dm.write_srv(slot, native_res, has_srv_desc ? &srv : nullptr);
+            }
+            if (written != GuestDescKind::Null) {
+                d.magic_kind = make_guest_desc_magic(written);
+                d.heap_idx = slot;
+            }
+        }
+        native_res->Release();
+    }
+    write_guest_desc32(dest_ptr, d);
+}
+
+void guest_copy_descriptors_simple(UINT numDesc,
+                                   D3D12_CPU_DESCRIPTOR_HANDLE dst,
+                                   D3D12_CPU_DESCRIPTOR_HANDLE src,
+                                   D3D12_DESCRIPTOR_HEAP_TYPE /*type*/) {
+    if (numDesc == 0 || !dst.ptr || !src.ptr) return;
+    const size_t bytes = static_cast<size_t>(numDesc) * sizeof(MendozaGuestDesc);
+    void* d = reinterpret_cast<void*>(dst.ptr);
+    const void* s = reinterpret_cast<const void*>(src.ptr);
+    if (com_is_mem_writable(d, bytes) && com_is_mem_readable(s, bytes)) {
+        std::memmove(d, s, bytes);
+    }
+}
+
+void guest_copy_descriptors(UINT numDstRanges, const D3D12_CPU_DESCRIPTOR_HANDLE* dstStarts,
+                            const UINT* dstSizes,
+                            UINT numSrcRanges, const D3D12_CPU_DESCRIPTOR_HANDLE* srcStarts,
+                            const UINT* srcSizes,
+                            D3D12_DESCRIPTOR_HEAP_TYPE /*type*/) {
+    if (!dstStarts || !srcStarts || numDstRanges == 0 || numSrcRanges == 0) return;
+    UINT si = 0, s_off = 0;
+    for (UINT di = 0; di < numDstRanges && si < numSrcRanges; ++di) {
+        const UINT d_cnt = dstSizes ? dstSizes[di] : 1u;
+        UINT d_off = 0;
+        while (d_off < d_cnt && si < numSrcRanges) {
+            const UINT s_cnt = srcSizes ? srcSizes[si] : 1u;
+            const UINT step = (std::min<UINT>)(d_cnt - d_off, s_cnt - s_off);
+            if (step > 0 && dstStarts[di].ptr && srcStarts[si].ptr) {
+                const size_t bytes = static_cast<size_t>(step) * sizeof(MendozaGuestDesc);
+                auto* d = reinterpret_cast<uint8_t*>(dstStarts[di].ptr) +
+                          static_cast<size_t>(d_off) * sizeof(MendozaGuestDesc);
+                const auto* s = reinterpret_cast<const uint8_t*>(srcStarts[si].ptr) +
+                                static_cast<size_t>(s_off) * sizeof(MendozaGuestDesc);
+                if (com_is_mem_writable(d, bytes) && com_is_mem_readable(s, bytes)) {
+                    std::memmove(d, s, bytes);
+                }
+            }
+            d_off += step;
+            s_off += step;
+            if (s_off >= s_cnt) {
+                ++si;
+                s_off = 0;
+            }
+        }
+    }
+}
+
+// ============================================================================
+//  Raw AMD GFX10/RDNA2 Hardware Descriptor Decoders (V# / T# Fallback)
+// ============================================================================
+namespace {
+
+bool could_be_raw_sq_buf_rsrc(const uint32_t words[4]) {
+    if (!words) return false;
+    // GFX10/RDNA2 SQ_BUF_RSRC_WORD3 validation (pure bit checks, zero locks/syscalls):
+    //   [31:28] TYPE(31:30)=0, OOB_SELECT(29:28)=0
+    //   [27:23] Reserved (must be 0 in GFX10)
+    //   [18:12] FORMAT (0 = BUF_DATA_FORMAT_INVALID)
+    //   [11:0]  DST_SEL_X..W (must be non-zero for a valid buffer view)
+    if (((words[3] >> 28) & 0xFu) != 0u ||
+        (words[3] & 0x0F800000u) != 0u ||
+        (words[3] & 0x00000FFFu) == 0u ||
+        (words[1] & 0x8000u) != 0u) {
+        return false;
+    }
+    const uint32_t img_format = (words[3] >> 12) & 0x7Fu;
+    if (img_format == 0u) return false;
+    const uint64_t va = static_cast<uint64_t>(words[0]) |
+                        (static_cast<uint64_t>(words[1] & 0xFFFFu) << 32);
+    const uint32_t num_records = words[2];
+    if (!is_plausible_guest_va(va) || (va & 3ULL) != 0ULL || num_records == 0u) {
+        return false;
+    }
+    return true;
+}
+
+bool could_be_raw_sq_img_rsrc(const uint32_t words[8]) {
+    if (!words) return false;
+    // Pure GFX10 SQ_IMG_RSRC bit checks before touching tracker locks:
+    const uint64_t base256 = static_cast<uint64_t>(words[0]) |
+                             (static_cast<uint64_t>(words[1] & 0xFFu) << 32);
+    const uint64_t va = base256 << 8;
+    const uint32_t width = (words[2] & 0x3FFFu) + 1u;
+    const uint32_t height = ((words[2] >> 14) & 0x3FFFu) + 1u;
+    const uint32_t rsrc_type = (words[3] >> 28) & 0xFu;
+    const uint32_t img_format = (words[1] >> 20) & 0x1FFu;
+    // GFX10 SQ_RSRC_IMG types: 8=1D, 9=2D, 10=3D, 11=Cube, 12=1DArray, 13=2DArray, 14=2DMS, 15=2DMSArray
+    if (!is_plausible_guest_va(va) || rsrc_type < 8u || width > 16384u || height > 16384u) {
+        return false;
+    }
+    if (img_format == 0u || (words[3] & 0x00000FFFu) == 0u) {
+        return false;
+    }
+    return true;
+}
+
+CachedRawDescEntry resolve_raw_desc32_cached(const uint32_t raw_dwords[8], bool record_invalid_stat) {
+    auto& dm = Dx12DescriptorManager::instance();
+    const bool maybe_img = could_be_raw_sq_img_rsrc(raw_dwords);
+    const bool maybe_buf = could_be_raw_sq_buf_rsrc(raw_dwords);
+    if (!maybe_img && !maybe_buf) {
+        if (record_invalid_stat) dm.record_invalid_guest_desc();
+        return {};
+    }
+
+    const uint64_t hash = fnv1a_64_dwords(raw_dwords, 8u) ^ 0x10ULL;
+    {
+        CachedRawDescEntry tls_hit{};
+        if (g_tls_raw_cache.lookup(hash, tls_hit)) {
+            if (tls_hit.slot != 0u) {
+                dm.record_raw_fallback_hit(/*cache_hit=*/true);
+            } else if (record_invalid_stat) {
+                dm.record_invalid_guest_desc();
+            }
+            return tls_hit;
+        }
+        std::lock_guard lk(g_raw_cache_mtx);
+        if (auto it = g_raw_desc_frame_cache.find(hash); it != g_raw_desc_frame_cache.end()) {
+            g_tls_raw_cache.store(hash, it->second);
+            if (it->second.slot != 0u) {
+                dm.record_raw_fallback_hit(/*cache_hit=*/true);
+            } else if (record_invalid_stat) {
+                dm.record_invalid_guest_desc();
+            }
+            return it->second;
+        }
+    }
+
+    auto cache_store_raw = [&](const CachedRawDescEntry& val) {
+        g_tls_raw_cache.store(hash, val);
+        std::lock_guard lk(g_raw_cache_mtx);
+        if (g_raw_desc_frame_cache.size() >= 32768u) g_raw_desc_frame_cache.clear();
+        g_raw_desc_frame_cache[hash] = val;
+    };
+
+    // Single decode pass (avoids double decode between inplace & heap_idx)
+    const DecodedRawImgRsrc img = maybe_img ? decode_raw_sq_img_rsrc(raw_dwords) : DecodedRawImgRsrc{};
+    const DecodedRawBufRsrc buf = (!img.valid && maybe_buf) ? decode_raw_sq_buf_rsrc(raw_dwords) : DecodedRawBufRsrc{};
+    if (!img.valid && !buf.valid) {
+        cache_store_raw(CachedRawDescEntry{});
+        if (record_invalid_stat) dm.record_invalid_guest_desc();
+        return {};
+    }
+
+    const uint32_t dyn_slot = dm.alloc_dynamic_slot();
+    if (dyn_slot == 0u) {
+        if (record_invalid_stat) dm.record_invalid_guest_desc();
+        return {};
+    }
+
+    const uint64_t target_va = img.valid ? img.gpu_va : buf.gpu_va;
+    ID3D12Resource* native_res = try_acquire_existing_native(target_va);
+    if (img.valid) {
+        D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+        srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        srv.Format = img.dxgi_format;
+        srv.ViewDimension = (img.rsrc_type == 10u) ? D3D12_SRV_DIMENSION_TEXTURE3D
+                                                   : D3D12_SRV_DIMENSION_TEXTURE2D;
+        srv.Texture2D.MipLevels = ~0u;
+        const D3D12_SHADER_RESOURCE_VIEW_DESC* srv_ptr =
+            (img.dxgi_format != DXGI_FORMAT_UNKNOWN) ? &srv : nullptr;
+        const GuestDescKind written = dm.write_srv(dyn_slot, native_res, srv_ptr);
+        if (native_res) native_res->Release();
+        if (written == GuestDescKind::Null) {
+            cache_store_raw(CachedRawDescEntry{});
+            if (record_invalid_stat) dm.record_invalid_guest_desc();
+            return {};
+        }
+        CachedRawDescEntry entry{};
+        entry.slot = dyn_slot;
+        entry.kind = GuestDescKind::RawImg;
+        cache_store_raw(entry);
+        dm.record_raw_fallback_hit(/*cache_hit=*/false);
+        return entry;
+    }
+
+    // Raw V# (SQ_BUF_RSRC): always bind as raw ByteAddressBuffer SRV to match HLSL SM 6.6.
+    const uint64_t raw_bytes = (buf.stride > 0u)
+        ? (static_cast<uint64_t>(buf.num_records) * static_cast<uint64_t>(buf.stride))
+        : static_cast<uint64_t>(buf.num_records);
+    const uint64_t byte_len = (std::max<uint64_t>)(raw_bytes, 4ULL);
+    const uint32_t out_w2 = static_cast<uint32_t>((std::min<uint64_t>)(raw_bytes, 0xFFFFFFFFULL));
+    const uint32_t out_w3 = (buf.stride > 0u) ? ((buf.stride & 0x3FFFu) | 0x80000000u) : 0u;
+
+    if (native_res) {
+        Dx12ResolvedResource rr{};
+        uint64_t base_off = 0;
+        uint64_t avail = byte_len;
+        if (Dx12ResourceTracker::instance().resolve_va(target_va, rr) && rr.size_bytes > rr.offset) {
+            base_off = rr.offset;
+            avail = (std::min<uint64_t>)(byte_len, rr.size_bytes - rr.offset);
+        }
+        const uint32_t span = static_cast<uint32_t>((std::min<uint64_t>)(avail, 0x3FFFFFFFULL));
+        const bool ok = dm.write_raw_buffer_srv(dyn_slot, native_res, base_off, span);
+        native_res->Release();
+        if (!ok) {
+            cache_store_raw(CachedRawDescEntry{});
+            if (record_invalid_stat) dm.record_invalid_guest_desc();
+            return {};
+        }
+        CachedRawDescEntry entry{dyn_slot, GuestDescKind::RawBuf, out_w2, out_w3};
+        cache_store_raw(entry);
+        dm.record_raw_fallback_hit(/*cache_hit=*/false);
+        return entry;
+    }
+
+    // Untracked CPU-side / dynamic ring V# buffer: upload readable prefix via Upload Ring
+    // (capped at 64 KiB, matching CBV/lazy fallback, and cached per-frame to prevent
+    // multi-MB redundant uploads per submit).
+    auto& mem = Dx12MemoryManager::instance();
+    const size_t max_upload = static_cast<size_t>((std::min<uint64_t>)(byte_len, 64ULL * 1024ULL));
+    const auto* src_bytes = reinterpret_cast<const uint8_t*>(target_va);
+    size_t upload_bytes = 0u;
+    if (mem.is_initialized() && max_upload > 0u) {
+        upload_bytes = com_probe_readable_bytes(src_bytes, max_upload);
+    }
+    if (upload_bytes > 0u) {
+        const size_t aligned_sz = (upload_bytes + 15u) & ~size_t(15u);
+        const auto slice = mem.allocate_upload(aligned_sz, 256u);
+        if (slice.resource && slice.cpu_ptr) {
+            const size_t copied = com_safe_memcpy_from_guest(slice.cpu_ptr, src_bytes, upload_bytes);
+            if (aligned_sz > copied) {
+                std::memset(static_cast<uint8_t*>(slice.cpu_ptr) + copied, 0, aligned_sz - copied);
+            }
+            const bool srv_ok = (copied > 0u) &&
+                dm.write_raw_buffer_srv(dyn_slot, slice.resource, slice.offset,
+                                        static_cast<uint32_t>(aligned_sz));
+            if (srv_ok) {
+                CachedRawDescEntry entry{dyn_slot, GuestDescKind::RawBuf, out_w2, out_w3};
+                cache_store_raw(entry);
+                dm.record_raw_fallback_hit(/*cache_hit=*/false);
+                return entry;
+            }
+        }
+    }
+
+    cache_store_raw(CachedRawDescEntry{});
+    if (record_invalid_stat) dm.record_invalid_guest_desc();
+    return {};
+}
+
+} // namespace
+
+DecodedRawBufRsrc decode_raw_sq_buf_rsrc(const uint32_t words[4]) {
+    DecodedRawBufRsrc out{};
+    if (!could_be_raw_sq_buf_rsrc(words)) return out;
+    const uint32_t img_format = (words[3] >> 12) & 0x7Fu;
+    const uint64_t va = static_cast<uint64_t>(words[0]) |
+                        (static_cast<uint64_t>(words[1] & 0xFFFFu) << 32);
+    const uint32_t stride = (words[1] >> 16) & 0x3FFFu;
+    const uint32_t num_records = words[2];
+    // Reject float/scalar/CPU-pointer false positives in 4 KB root tables:
+    // tracked GPU/XMem resources are always accepted; untracked CPU-side V#
+    // must reside below PE/system image space (< 0x700000000000) and be readable.
+    Dx12ResolvedResource rr{};
+    const bool tracked = Dx12ResourceTracker::instance().resolve_va(va, rr);
+    if (!tracked) {
+        if (va >= 0x0000700000000000ULL) {
+            return out;
+        }
+        if (!com_is_mem_readable(reinterpret_cast<const void*>(va), 4u)) {
+            return out;
+        }
+    }
+    out.gpu_va = va;
+    out.stride = stride;
+    out.num_records = num_records;
+    out.img_format = img_format;
+    out.dxgi_format = gfx10_img_format_to_dxgi(img_format);
+    out.valid = true;
+    return out;
+}
+
+DecodedRawImgRsrc decode_raw_sq_img_rsrc(const uint32_t words[8]) {
+    DecodedRawImgRsrc out{};
+    if (!could_be_raw_sq_img_rsrc(words)) return out;
+    const uint64_t base256 = static_cast<uint64_t>(words[0]) |
+                             (static_cast<uint64_t>(words[1] & 0xFFu) << 32);
+    const uint64_t va = base256 << 8;
+    const uint32_t width = (words[2] & 0x3FFFu) + 1u;
+    const uint32_t height = ((words[2] >> 14) & 0x3FFFu) + 1u;
+    const uint32_t rsrc_type = (words[3] >> 28) & 0xFu;
+    const uint32_t img_format = (words[1] >> 20) & 0x1FFu;
+    // Reject negative floats (e.g. -1.0f = 0xBF800000 -> rsrc_type=11) or non-image constants
+    // in root tables by requiring the 256B-aligned VA to resolve to a tracked guest texture.
+    Dx12ResolvedResource rr{};
+    if (!Dx12ResourceTracker::instance().resolve_va(va, rr) ||
+        rr.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+        return out;
+    }
+    out.gpu_va = va;
+    out.width = width;
+    out.height = height;
+    out.rsrc_type = rsrc_type;
+    out.img_format = img_format;
+    out.dxgi_format = gfx10_img_format_to_dxgi(img_format & 0x7Fu);
+    out.valid = true;
+    return out;
+}
+
+uint32_t resolve_guest_desc32_to_heap_idx(const uint32_t raw_dwords[8], bool is_sampler) {
+    auto& dm = Dx12DescriptorManager::instance();
+    if (!raw_dwords) {
+        dm.record_invalid_guest_desc();
+        return 0u;
+    }
+
+    MendozaGuestDesc gd{};
+    std::memcpy(&gd, raw_dwords, sizeof(gd));
+    if (has_valid_guest_desc_magic(gd.magic_kind)) {
+        return dm.validate_guest_desc(gd, is_sampler);
+    }
+
+    if (is_sampler) {
+        dm.record_invalid_guest_desc();
+        return 0u;
+    }
+
+    return resolve_raw_desc32_cached(raw_dwords, /*record_invalid_stat=*/true).slot;
+}
+
+bool resolve_guest_desc32_inplace(uint32_t dwords[8], bool is_sampler) {
+    if (!dwords) return false;
+    if (has_valid_guest_desc_magic(dwords[0])) {
+        if (dwords[1] != 0u) {
+            return true;
+        }
+        // Lazy repair for MendozaGuestDesc (Slot70/CreateSRV/CreateCBV/CreateUAV) whose
+        // native resource was not yet promoted when the view was initially created.
+        if (is_sampler) return false;
+        MendozaGuestDesc gd{};
+        std::memcpy(&gd, dwords, sizeof(gd));
+        if (!is_plausible_guest_va(gd.gpu_va)) return false;
+
+        const uint64_t lazy_hash = fnv1a_64_dwords(dwords, 8u) ^ 0x40ULL;
+        {
+            CachedRawDescEntry tls_hit{};
+            if (g_tls_raw_cache.lookup(lazy_hash, tls_hit)) {
+                if (tls_hit.slot == 0u) return false;
+                dwords[0] = make_guest_desc_magic(tls_hit.kind);
+                dwords[1] = tls_hit.slot;
+                return true;
+            }
+            std::lock_guard lk(g_raw_cache_mtx);
+            if (auto it = g_raw_desc_frame_cache.find(lazy_hash); it != g_raw_desc_frame_cache.end()) {
+                g_tls_raw_cache.store(lazy_hash, it->second);
+                if (it->second.slot == 0u) return false;
+                dwords[0] = make_guest_desc_magic(it->second.kind);
+                dwords[1] = it->second.slot;
+                return true;
+            }
+        }
+        auto cache_store_lazy = [&](const CachedRawDescEntry& val) {
+            g_tls_raw_cache.store(lazy_hash, val);
+            std::lock_guard lk(g_raw_cache_mtx);
+            if (g_raw_desc_frame_cache.size() >= 32768u) g_raw_desc_frame_cache.clear();
+            g_raw_desc_frame_cache[lazy_hash] = val;
+        };
+
+        auto& dm = Dx12DescriptorManager::instance();
+        const auto orig_kind = static_cast<GuestDescKind>(gd.magic_kind & 0xFu);
+        const bool want_uav = (orig_kind == GuestDescKind::Uav || orig_kind == GuestDescKind::ImgUav);
+
+        uint64_t off = 0;
+        ID3D12Resource* native_res = try_acquire_existing_native(gd.gpu_va, &off, true);
+        if (native_res) {
+            const uint32_t dyn_slot = dm.alloc_dynamic_slot();
+            GuestDescKind written = GuestDescKind::Null;
+            if (dyn_slot != 0u) {
+                const D3D12_RESOURCE_DESC rdesc = native_res->GetDesc();
+                if (rdesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+                    const bool ok = want_uav
+                        ? dm.write_raw_buffer_uav(dyn_slot, native_res, off, 0u)
+                        : dm.write_raw_buffer_srv(dyn_slot, native_res, off, 0u);
+                    if (ok) written = want_uav ? GuestDescKind::Uav : GuestDescKind::RawBuf;
+                } else {
+                    written = want_uav
+                        ? dm.write_uav(dyn_slot, native_res, nullptr)
+                        : dm.write_srv(dyn_slot, native_res, nullptr);
+                }
+            }
+            native_res->Release();
+            if (written != GuestDescKind::Null) {
+                cache_store_lazy(CachedRawDescEntry{dyn_slot, written, 0u, 0u});
+                dwords[0] = make_guest_desc_magic(written);
+                dwords[1] = dyn_slot;
+                return true;
+            }
+            if (dyn_slot != 0u) {
+                cache_store_lazy(CachedRawDescEntry{});
+            }
+            return false;
+        }
+
+        // Untracked CPU-side CBV/Slot70 buffer fallback via Upload Ring
+        if (!want_uav &&
+            (orig_kind == GuestDescKind::Cbv || orig_kind == GuestDescKind::RawBuf ||
+             orig_kind == GuestDescKind::Slot70 || orig_kind == GuestDescKind::Srv)) {
+            auto& mem = Dx12MemoryManager::instance();
+            const uint32_t hint_sz = static_cast<uint32_t>(gd.aux_stride_fmt >> 32);
+            const size_t want_sz = (hint_sz >= 16u && hint_sz <= 65536u) ? hint_sz : 4096u;
+            const auto* src = reinterpret_cast<const uint8_t*>(gd.gpu_va);
+            const size_t avail = com_probe_readable_bytes(src, want_sz);
+            if (mem.is_initialized() && avail > 0u) {
+                const size_t aligned = (avail + 255u) & ~size_t(255u);
+                const auto slice = mem.allocate_upload(aligned, 256u);
+                const uint32_t dyn_slot = dm.alloc_dynamic_slot();
+                if (slice.resource && slice.cpu_ptr && dyn_slot != 0u) {
+                    const size_t copied = com_safe_memcpy_from_guest(slice.cpu_ptr, src, avail);
+                    if (aligned > copied) {
+                        std::memset(static_cast<uint8_t*>(slice.cpu_ptr) + copied, 0, aligned - copied);
+                    }
+                    if (copied > 0u &&
+                        dm.write_raw_buffer_srv(dyn_slot, slice.resource, slice.offset,
+                                                static_cast<uint32_t>(aligned))) {
+                        cache_store_lazy(CachedRawDescEntry{dyn_slot, GuestDescKind::RawBuf, 0u, 0u});
+                        dwords[0] = make_guest_desc_magic(GuestDescKind::RawBuf);
+                        dwords[1] = dyn_slot;
+                        return true;
+                    }
+                }
+            }
+        }
+        cache_store_lazy(CachedRawDescEntry{});
+        return false;
+    }
+    if (is_sampler) return false;
+
+    const CachedRawDescEntry entry = resolve_raw_desc32_cached(dwords, /*record_invalid_stat=*/false);
+    if (entry.slot == 0u) return false;
+
+    dwords[0] = make_guest_desc_magic(entry.kind);
+    dwords[1] = entry.slot;
+    if (entry.kind == GuestDescKind::RawBuf) {
+        dwords[2] = entry.w2;
+        // Tag bit 31 marks an explicit stride so HLSL never confuses (gpu_va >> 32) from MendozaGuestDesc.
+        dwords[3] = entry.w3;
+    }
+    return true;
+}
+
+} // namespace mendoza::gpu

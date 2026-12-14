@@ -1,0 +1,264 @@
+#pragma once
+// ============================================================================
+//  Mendoza | GTA VI — DX12 Guest Command Recording & Native Execution (M3)
+//  Records RAGE graphics/compute state on MendozaCommandListX (thread-safe
+//  CPU recording) and replays draws, dispatches, clears and SW_4KB_S detile
+//  flushes onto a native ID3D12GraphicsCommandList in ExecuteCommandLists.
+// ============================================================================
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <Windows.h>
+#include <d3d12.h>
+
+#include <array>
+#include <atomic>
+#include <cstdint>
+#include <mutex>
+#include <unordered_map>
+#include <vector>
+
+namespace mendoza::gpu {
+
+struct MendozaCommandListX;
+struct MendozaPipelineStateX;
+struct MendozaRootSignatureX;
+
+/// Per-command-list recorded graphics/compute state & queued GPU ops.
+struct GuestCmdRecordBuffer;
+
+GuestCmdRecordBuffer* create_guest_cmd_record_buffer();
+void                  destroy_guest_cmd_record_buffer(GuestCmdRecordBuffer* buf);
+void                  reset_guest_cmd_record_buffer(GuestCmdRecordBuffer* buf);
+
+// ── State recording entry points called from dx12_cmdlist_x.cpp ─────────────
+void cmd_record_set_pso(MendozaCommandListX* cl, MendozaPipelineStateX* pso);
+void cmd_record_set_root_signature(MendozaCommandListX* cl, bool is_compute, MendozaRootSignatureX* rs);
+void cmd_record_set_topology(MendozaCommandListX* cl, D3D12_PRIMITIVE_TOPOLOGY topo);
+void cmd_record_set_viewports(MendozaCommandListX* cl, UINT count, const D3D12_VIEWPORT* vps);
+void cmd_record_set_scissors(MendozaCommandListX* cl, UINT count, const D3D12_RECT* rects);
+void cmd_record_om_set_render_targets(MendozaCommandListX* cl,
+                                      UINT num_rtvs,
+                                      const D3D12_CPU_DESCRIPTOR_HANDLE* rtv_handles,
+                                      BOOL single_handle_range,
+                                      const D3D12_CPU_DESCRIPTOR_HANDLE* dsv_handle);
+void cmd_record_set_root_32bit_const(MendozaCommandListX* cl,
+                                     bool is_compute,
+                                     UINT param_idx,
+                                     UINT src_data,
+                                     UINT dest_offset);
+void cmd_record_set_root_32bit_consts(MendozaCommandListX* cl,
+                                      bool is_compute,
+                                      UINT param_idx,
+                                      UINT num_values,
+                                      const void* src_data,
+                                      UINT dest_offset);
+void cmd_record_set_root_cbv(MendozaCommandListX* cl,
+                             bool is_compute,
+                             UINT param_idx,
+                             D3D12_GPU_VIRTUAL_ADDRESS va);
+void cmd_record_set_root_srv(MendozaCommandListX* cl,
+                             bool is_compute,
+                             UINT param_idx,
+                             D3D12_GPU_VIRTUAL_ADDRESS va);
+void cmd_record_set_root_uav(MendozaCommandListX* cl,
+                             bool is_compute,
+                             UINT param_idx,
+                             D3D12_GPU_VIRTUAL_ADDRESS va);
+void cmd_record_set_root_table(MendozaCommandListX* cl,
+                               bool is_compute,
+                               UINT param_idx,
+                               D3D12_GPU_DESCRIPTOR_HANDLE gpu_handle);
+void cmd_record_ia_set_index_buffer(MendozaCommandListX* cl, const D3D12_INDEX_BUFFER_VIEW* ibv);
+void cmd_record_ia_set_vertex_buffers(MendozaCommandListX* cl,
+                                      UINT start_slot,
+                                      UINT num_views,
+                                      const D3D12_VERTEX_BUFFER_VIEW* views);
+void cmd_record_clear_rtv(MendozaCommandListX* cl,
+                          D3D12_CPU_DESCRIPTOR_HANDLE rtv,
+                          const FLOAT color[4]);
+void cmd_record_clear_dsv(MendozaCommandListX* cl,
+                          D3D12_CPU_DESCRIPTOR_HANDLE dsv,
+                          D3D12_CLEAR_FLAGS flags,
+                          FLOAT depth,
+                          UINT8 stencil);
+void cmd_record_draw_instanced(MendozaCommandListX* cl,
+                               UINT vertex_count,
+                               UINT instance_count,
+                               UINT start_vertex,
+                               UINT start_instance);
+void cmd_record_draw_indexed_instanced(MendozaCommandListX* cl,
+                                       UINT index_count,
+                                       UINT instance_count,
+                                       UINT start_index,
+                                       INT base_vertex,
+                                       UINT start_instance);
+void cmd_record_dispatch(MendozaCommandListX* cl, UINT gx, UINT gy, UINT gz);
+void cmd_record_dispatch_mesh(MendozaCommandListX* cl, UINT gx, UINT gy, UINT gz);
+void cmd_record_execute_indirect(MendozaCommandListX* cl,
+                                 void* pSig,
+                                 UINT max_count,
+                                 void* pArg,
+                                 UINT64 arg_off,
+                                 void* pCnt,
+                                 UINT64 cnt_off);
+
+struct Dx12ExecStats {
+    uint64_t submits_total         = 0;
+    uint64_t dx12_draws_total      = 0;
+    uint64_t dx12_real_pso_draws   = 0;
+    uint64_t dx12_fallback_draws   = 0;
+    uint64_t dx12_dispatches_total = 0;
+    uint64_t dx12_mesh_dispatches  = 0;
+    uint64_t dx12_indirect_execs   = 0;
+    uint64_t dx12_clears_total     = 0;
+    uint64_t mesh_draws_stubbed    = 0;
+    uint64_t detile_flushes_total  = 0;
+    uint64_t invalid_guest_descs   = 0;
+};
+
+class Dx12CommandExecutor {
+public:
+    static constexpr uint32_t kSlotsInFlight = 3;
+    static constexpr uint32_t kRtvHeapCap    = 1024;
+    static constexpr uint32_t kDsvHeapCap    = 256;
+
+    static Dx12CommandExecutor& instance();
+
+    bool initialize();
+    void shutdown();
+
+    [[nodiscard]] bool is_initialized() const {
+        return initialized_.load(std::memory_order_acquire);
+    }
+
+    /// Execute recorded ops from guest command lists on ctx.direct_queue.
+    void execute_guest_command_lists(UINT num_lists, void* const* pp_lists);
+
+    /// Read and reset per-frame executed native DX12 draw/dispatch counter.
+    uint32_t consume_frame_dx12_draws();
+
+struct Dx12ExecBatchSubTimes {
+    uint64_t total_us     = 0;
+    uint64_t detile_us    = 0;
+    uint64_t wait_us      = 0;
+    uint64_t dirty_buf_us = 0;
+    uint64_t ops_us       = 0;
+};
+
+/// Read and reset per-frame accumulated execute_guest_command_lists() time in microseconds.
+    uint64_t consume_frame_exec_batch_us();
+    Dx12ExecBatchSubTimes consume_frame_exec_batch_subtimes();
+
+    /// Read the GPU-side atomic invalid_guest_desc_count from u0 diagnostic buffer.
+    uint64_t sample_invalid_guest_desc_count();
+
+    [[nodiscard]] Dx12ExecStats stats() const;
+
+private:
+    Dx12CommandExecutor() = default;
+    ~Dx12CommandExecutor() = default;
+
+    void wait_slot_locked(uint32_t slot);
+    void report_device_removed_locked(const char* trigger, uint64_t completed_val, uint64_t target_val, HRESULT fallback_hr);
+    void release_slot_refs_locked(uint32_t slot);
+    void flush_dirty_sw4kbs_locked();
+    ID3D12CommandSignature* get_or_create_native_cmd_sig_locked(uint8_t exec_kind, uint32_t byte_stride);
+
+    struct FixedRootTableSlot {
+        uint64_t va             = 0;
+        uint64_t raw_hash       = 0;
+        uint32_t desc_bytes     = 0;
+        uint16_t active_count   = 0;
+        bool     all_persistent = false;
+        uint64_t persistent_mask[2]{0ULL, 0ULL}; // 128-bit bitset (persistent slot or known-negative)
+        uint8_t  active_indices[128]{};
+        uint32_t raw_dwords[1024]{};
+        uint32_t patched_dwords[1024]{};
+    };
+    struct FrameCachedRootSlot {
+        uint64_t                  raw_hash         = 0;
+        size_t                    size_bytes       = 0;
+        uint32_t                  magic_kind       = 0;
+        uint32_t                  heap_slot        = 0;
+        D3D12_GPU_VIRTUAL_ADDRESS gpu_va           = 0;
+        bool                      from_upload_ring = false;
+        uint32_t                  first_dw         = 0;
+        uint32_t                  mid_dw           = 0;
+    };
+    struct FrameUploadedVbRange {
+        uint64_t                  va            = 0;
+        size_t                    size          = 0;
+        ID3D12Resource*           res           = nullptr;
+        uint64_t                  upload_offset = 0;
+        D3D12_GPU_VIRTUAL_ADDRESS gpu_va        = 0;
+    };
+    static constexpr size_t kRootTableCacheSets       = 512u;
+    static constexpr size_t kRootTableCacheSlots      = kRootTableCacheSets * 2u;
+    static constexpr size_t kMaxFrameRootCacheEntries = 4096u;
+    static constexpr size_t kMaxFrameVbCacheEntries   = 256u;
+    static constexpr size_t kMaxFrameIbCacheEntries   = 512u;
+
+    std::atomic<bool> initialized_{false};
+    std::mutex        exec_mtx_;
+
+    std::vector<FixedRootTableSlot>                        root_table_slots_;
+    std::unordered_map<uint64_t, FrameCachedRootSlot>      frame_root_cache_;
+    std::unordered_map<uint64_t, FrameCachedRootSlot>      frame_table_by_hash_;
+    std::vector<FrameUploadedVbRange>                      frame_vb_ranges_;
+    std::unordered_map<uint64_t, size_t>                   frame_vb_exact_;
+    std::unordered_map<uint64_t, D3D12_GPU_VIRTUAL_ADDRESS> frame_ib_cache_;
+    uint64_t          budget_frame_           = UINT64_MAX;
+    uint64_t          frame_upload_wrap_epoch_ = 0;
+    uint32_t          frame_detiles_used_     = 0;
+    uint32_t          frame_dbufs_used_       = 0;
+    uint64_t          frame_dbuf_bytes_used_  = 0;
+    uint8_t           last_op_kind_           = 0;
+    uint64_t          last_pso_key_           = 0;
+
+    std::array<ID3D12CommandAllocator*, kSlotsInFlight> allocators_{};
+    std::array<uint64_t, kSlotsInFlight>                slot_fences_{};
+    std::array<std::vector<ID3D12Resource*>, kSlotsInFlight> slot_refs_{};
+
+    ID3D12GraphicsCommandList*  cmd_list_       = nullptr;
+    ID3D12GraphicsCommandList6* cmd_list6_      = nullptr;
+    ID3D12Fence*                fence_          = nullptr;
+    HANDLE                      fence_event_    = nullptr;
+    uint64_t                    next_fence_val_ = 1;
+    uint32_t                    slot_idx_       = 0;
+
+    std::unordered_map<uint64_t, ID3D12CommandSignature*> native_cmd_sigs_;
+
+    ID3D12DescriptorHeap*      rtv_heap_       = nullptr;
+    ID3D12DescriptorHeap*      dsv_heap_       = nullptr;
+    UINT                       rtv_stride_     = 0;
+    UINT                       dsv_stride_     = 0;
+    uint32_t                   rtv_cursor_     = 0;
+    uint32_t                   dsv_cursor_     = 0;
+
+    // Bindless diagnostic UAV (u0) & safe non-null dummy CBV/SRV buffer (b1..b4, t0)
+    ID3D12Resource*            diag_uav_buf_   = nullptr;
+    ID3D12Resource*            diag_rb_buf_    = nullptr;
+    ID3D12Resource*            dummy_cbv_buf_  = nullptr;
+
+    std::atomic<uint32_t> frame_dx12_draws_{0};
+    std::atomic<uint64_t> frame_exec_batch_us_{0};
+    std::atomic<uint64_t> frame_exec_detile_us_{0};
+    std::atomic<uint64_t> frame_exec_wait_us_{0};
+    std::atomic<uint64_t> frame_exec_dirty_buf_us_{0};
+    std::atomic<uint64_t> frame_exec_ops_us_{0};
+    std::atomic<uint64_t> submits_total_{0};
+    std::atomic<uint64_t> dx12_draws_total_{0};
+    std::atomic<uint64_t> dx12_real_pso_draws_{0};
+    std::atomic<uint64_t> dx12_fallback_draws_{0};
+    std::atomic<uint64_t> dx12_dispatches_total_{0};
+    std::atomic<uint64_t> dx12_mesh_dispatches_{0};
+    std::atomic<uint64_t> dx12_indirect_execs_{0};
+    std::atomic<uint64_t> dx12_clears_total_{0};
+    std::atomic<uint64_t> mesh_draws_stubbed_{0};
+    std::atomic<uint64_t> detile_flushes_total_{0};
+    std::atomic<uint64_t> invalid_guest_descs_{0};
+};
+
+} // namespace mendoza::gpu

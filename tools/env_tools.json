@@ -1,0 +1,151 @@
+{
+  "schema": 1,
+  "verified_at": "2026-12-05 20:05",
+  "host": {
+    "platform": "win32-x64",
+    "drive": "H:\\",
+    "free_gb": 1466.7,
+    "total_gb": 1863.0,
+    "vram_budget_mb": 7054,
+    "ram_host_gb": 24
+  },
+  "tools": {
+    "vulkan_sdk": {
+      "version": "1.4.363.1",
+      "root": "H:\\Archivos de Programa\\Vulkan SDK",
+      "bin": "H:\\Archivos de Programa\\Vulkan SDK\\Bin",
+      "env_VULKAN_SDK": "H:\\Archivos de Programa\\Vulkan SDK",
+      "validation_layer": "H:\\Archivos de Programa\\Vulkan SDK\\Bin\\VkLayer_khronos_validation.dll",
+      "vulkaninfo": "H:\\Archivos de Programa\\Vulkan SDK\\Bin\\vulkaninfoSDK.exe"
+    },
+    "spirv": {
+      "spirv_val": {
+        "path": "H:\\Archivos de Programa\\Vulkan SDK\\Bin\\spirv-val.exe",
+        "version": "SPIRV-Tools v2026.4 v2026.4-0-gef96ed76",
+        "smoke": "12/12 .spv de cache/shaders_rdna2 validaron con --target-env vulkan1.3"
+      },
+      "spirv_dis": "H:\\Archivos de Programa\\Vulkan SDK\\Bin\\spirv-dis.exe",
+      "spirv_cross": {
+        "path": "H:\\Archivos de Programa\\Vulkan SDK\\Bin\\spirv-cross.exe",
+        "version": "vulkan-sdk-1.4.363.0 (2026-11-02)"
+      },
+      "glslang": {
+        "path": "H:\\Archivos de Programa\\Vulkan SDK\\Bin\\glslangValidator.exe",
+        "version": "11:16.6.0"
+      },
+      "dxc": {
+        "path": "H:\\Archivos de Programa\\Vulkan SDK\\Bin\\dxc.exe",
+        "version": "1.9.0.5512"
+      }
+    },
+    "renderdoc": {
+      "version": "1.47 (b0e1370309f7d7bf986a73830446ca39d9b8c1fd)",
+      "root": "H:\\Archivos de Programa\\RenderDoc\\1.47\\RenderDoc_1.47_64",
+      "renderdoccmd": "H:\\Archivos de Programa\\RenderDoc\\1.47\\RenderDoc_1.47_64\\renderdoccmd.exe",
+      "qrenderdoc": "H:\\Archivos de Programa\\RenderDoc\\1.47\\RenderDoc_1.47_64\\qrenderdoc.exe",
+      "renderdoc_dll": "H:\\Archivos de Programa\\RenderDoc\\1.47\\RenderDoc_1.47_64\\renderdoc.dll",
+      "vulkan_layer_manifest": "H:\\Archivos de Programa\\RenderDoc\\1.47\\RenderDoc_1.47_64\\renderdoc.json",
+      "vulkan_layer_registration": "HKCU\\Software\\Khronos\\Vulkan\\ImplicitLayers (sin admin; VK_LOADER_DEBUG confirma carga)",
+      "capture_trigger": "F12 en la app o API RenderDoc; renderdoccmd capture por si solo no auto-dispara",
+      "python_module": "RenderDoc embebido (PySide2); no requiere Python externo para qrenderdoc"
+    },
+    "gfxreconstruct": {
+      "version": "1.0.5 (4401228)",
+      "root": "H:\\Archivos de Programa\\Vulkan SDK\\Bin",
+      "replay": "H:\\Archivos de Programa\\Vulkan SDK\\Bin\\gfxrecon-replay.exe",
+      "capture_py": "H:\\Archivos de Programa\\Vulkan SDK\\Bin\\gfxrecon-capture.py",
+      "info": "H:\\Archivos de Programa\\Vulkan SDK\\Bin\\gfxrecon-info.exe"
+    },
+    "rga": {
+      "gfx1030_compiler": {
+        "version": "2.9.1.28",
+        "root": "H:\\Archivos de Programa\\RGA\\2.9.1",
+        "rga": "H:\\Archivos de Programa\\RGA\\2.9.1\\rga.exe",
+        "mode": "-s vk-spv-offline -c gfx1030",
+        "smoke": "SPIR-V real -> gfx1030_*_comp.amdisa + stats CSV (Building for gfx1030... succeeded)",
+        "note": "Usar ESTA version para ISA gfx1030/RDNA2. RGA 2.15 ya no compila gfx10."
+      },
+      "modern": {
+        "version": "2.15.0.30",
+        "root": "H:\\Archivos de Programa\\RGA\\2.15",
+        "rga": "H:\\Archivos de Programa\\RGA\\2.15\\rga.exe",
+        "amdgpu_dis": "H:\\Archivos de Programa\\RGA\\2.15\\utils\\lc\\disassembler\\amdgpu-dis.exe",
+        "isa_spec_rdna2": "H:\\Archivos de Programa\\RGA\\2.15\\utils\\isa_spec\\amdgpu_isa_rdna2.xml",
+        "aomp_clang": "H:\\Archivos de Programa\\RGA\\2.15\\utils\\lc\\opencl\\bin\\clang.exe",
+        "aomp_llvm_objdump": "H:\\Archivos de Programa\\RGA\\2.15\\utils\\lc\\opencl\\bin\\llvm-objdump.exe",
+        "compiler_targets": "gfx11/gfx12 (Navi31/32/33); NO gfx1030",
+        "smoke": "clang -target amdgcn-amd-amdhsa -mcpu=gfx1030 -> ELF + llvm-objdump ISA RDNA2 OK"
+      }
+    },
+    "llvm": {
+      "official_windows": {
+        "version": "23.1.7",
+        "root": "H:\\Archivos de Programa\\LLVM\\clang+llvm-23.1.7-x86_64-pc-windows-msvc",
+        "bin": "H:\\Archivos de Programa\\LLVM\\clang+llvm-23.1.7-x86_64-pc-windows-msvc\\bin",
+        "amdgcn": false,
+        "registered_targets": ["aarch64", "arm", "bpf", "nvptx", "riscv", "wasm", "x86"],
+        "note": "Build oficial Windows NO registra amdgcn; no sirve para ISA RDNA2."
+      },
+      "amd_aomp": {
+        "version": "23.0.0git (8f497e0992fb7513f7f78a6f6b6f1056c375e961)",
+        "clang": "H:\\Archivos de Programa\\RGA\\2.15\\utils\\lc\\opencl\\bin\\clang.exe",
+        "llvm_objdump": "H:\\Archivos de Programa\\RGA\\2.15\\utils\\lc\\opencl\\bin\\llvm-objdump.exe",
+        "amdgpu_dis": "H:\\Archivos de Programa\\RGA\\2.15\\utils\\lc\\disassembler\\amdgpu-dis.exe",
+        "amdgcn": true,
+        "smoke": "OpenCL simple -> ELF elf64-amdgpu gfx1030; llvm-objdump -d muestra s_endpgm/global_store"
+      }
+    },
+    "tracy": {
+      "version": "0.15.0 / f2a4f25",
+      "root": "H:\\Archivos de Programa\\Tracy\\0.15.0",
+      "capture": "H:\\Archivos de Programa\\Tracy\\0.15.0\\tracy-capture.exe",
+      "profiler": "H:\\Archivos de Programa\\Tracy\\0.15.0\\tracy-profiler.exe",
+      "csvexport": "H:\\Archivos de Programa\\Tracy\\0.15.0\\tracy-csvexport.exe",
+      "note": "Cliente Tracy.hpp/TracyClient.cpp aun no integrado en el proyecto (vcpkg sin paquetes)."
+    },
+    "nsys": {
+      "found": false,
+      "note": "NVIDIA Nsight Systems ausente de H:\\ y C:\\Program Files\\NVIDIA Corporation."
+    },
+    "python": {
+      "version": "3.12.10 (pip 26.3)",
+      "root": "H:\\Archivos de Programa\\Python312",
+      "python": "H:\\Archivos de Programa\\Python312\\python.exe",
+      "packages": {
+        "Pillow": "13.0.0",
+        "numpy": "2.5.5",
+        "opencv": "5.1.0",
+        "pytesseract": "0.3.13",
+        "rapidocr_onnxruntime": "OK"
+      },
+      "note": "Python auxiliar para vision/OCR. tools/run_test.py sigue usando vcpkg Python 3.15.2 en H:\\Archivos de Programa\\vcpkg\\downloads\\tools\\python\\python-3.15.2-x64\\python.exe."
+    },
+    "vcpkg": {
+      "root": "H:\\Archivos de Programa\\vcpkg",
+      "exe": "H:\\Archivos de Programa\\vcpkg\\vcpkg.exe",
+      "toolchain": "H:\\Archivos de Programa\\vcpkg\\scripts\\buildsystems\\vcpkg.cmake",
+      "python315": "H:\\Archivos de Programa\\vcpkg\\downloads\\tools\\python\\python-3.15.2-x64\\python.exe",
+      "cmake": "H:\\Archivos de Programa\\vcpkg\\downloads\\tools\\cmake-4.4.5-windows\\cmake-4.4.5-windows-x86_64\\bin\\cmake.exe",
+      "ninja": "H:\\Archivos de Programa\\vcpkg\\downloads\\tools\\ninja-1.13.2-windows\\ninja.exe",
+      "note": "Migrado desde ./vcpkg a H:\\Archivos de Programa\\vcpkg (3.162 GB liberados en C:)."
+    },
+    "tesseract": {
+      "version": "5.4.0.20240606",
+      "root": "H:\\Archivos de Programa\\Tesseract-OCR",
+      "exe": "H:\\Archivos de Programa\\Tesseract-OCR\\tesseract.exe",
+      "languages": ["eng", "osd", "spa"],
+      "smoke": "PNG sintetico CONTINUAR 02:07 -> OCR spa OK"
+    },
+    "zstd": {
+      "version": "1.5.7",
+      "exe": "H:\\Archivos de Programa\\zstd\\zstd-v1.5.7-win64\\zstd.exe",
+      "note": "Necesario para .tar.zst de LLVM (--long=30 --memory=2048MB)."
+    }
+  },
+  "usage": {
+    "isa_rdna2": "\"H:\\Archivos de Programa\\RGA\\2.9.1\\rga.exe\" -s vk-spv-offline -c gfx1030 --isa <base> --analysis <base>.csv --comp <shader.spv>",
+    "spirv_validate": "\"H:\\Archivos de Programa\\Vulkan SDK\\Bin\\spirv-val.exe\" --target-env vulkan1.3 <shader.spv>",
+    "renderdoc_capture": "RenderDoc inyecta la capa via HKCU; capturar con F12 o API. renderdoccmd capture no auto-dispara.",
+    "ocr": "\"H:\\Archivos de Programa\\Python312\\python.exe\" -c \"from rapidocr_onnxruntime import RapidOCR; ...\""
+  }
+}

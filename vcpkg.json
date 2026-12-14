@@ -1,0 +1,25 @@
+{
+  "$schema": "https://raw.githubusercontent.com/microsoft/vcpkg-tool/main/docs/vcpkg.schema.json",
+  "name": "mendoza-gtavi",
+  "version-string": "0.1.0",
+  "description": "Mendoza | GTA VI — Xbox Series S to PC Translation Layer (DX12.X → DirectX 12)",
+  "supports": "windows & x64",
+  "dependencies": [
+    "miniaudio",
+    "opus",
+    {
+      "name": "ffmpeg",
+      "features": [ "avcodec" ],
+      "default-features": false
+    },
+    "sdl3",
+    "minhook",
+    "zydis",
+    "spdlog",
+    {
+      "name": "imgui",
+      "features": [ "dx12-binding", "sdl3-binding" ]
+    }
+  ],
+  "builtin-baseline": "ba33ef1a2fb3c6519e819cd767bb8fd1677f1323"
+}

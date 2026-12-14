@@ -1,0 +1,400 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<title>Mendoza Frame Graph Inspector — Módulo 3A</title>
+<style>
+  :root {
+    --bg: #0b0f14; --panel: #131a22; --panel2: #182230; --line: #24303d;
+    --fg: #dbe6f2; --dim: #8ea3b8; --acc: #4ea1ff; --ok: #45d483;
+    --warn: #ffb84d; --bad: #ff5f6d; --mono: ui-monospace, "Cascadia Mono", Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--fg);
+         font: 13px/1.45 system-ui, "Segoe UI", sans-serif; }
+  header { position: sticky; top: 0; z-index: 20; background: rgba(11,15,20,.96);
+           border-bottom: 1px solid var(--line); padding: 10px 16px; display: flex;
+           gap: 18px; align-items: center; flex-wrap: wrap; }
+  h1 { font-size: 15px; margin: 0; letter-spacing: .3px; }
+  h1 span { color: var(--acc); }
+  .pill { background: var(--panel2); border: 1px solid var(--line); border-radius: 999px;
+          padding: 3px 10px; font-family: var(--mono); font-size: 11px; color: var(--dim); }
+  .pill b { color: var(--fg); font-weight: 600; }
+  main { padding: 14px 16px 60px; display: grid; gap: 14px; }
+  #drop { border: 2px dashed var(--line); border-radius: 12px; padding: 42px 20px;
+          text-align: center; color: var(--dim); background: var(--panel); }
+  #drop.hot { border-color: var(--acc); color: var(--fg); }
+  #drop code { color: var(--acc); font-family: var(--mono); }
+  .toolbar { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+  .toolbar input[type=search], .toolbar select {
+    background: var(--panel2); color: var(--fg); border: 1px solid var(--line);
+    border-radius: 8px; padding: 6px 9px; font-family: var(--mono); font-size: 12px; }
+  .toolbar input[type=search] { min-width: 300px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(330px, 1fr)); gap: 12px; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px;
+          overflow: hidden; display: flex; flex-direction: column; }
+  .card.hidden { display: none; }
+  .thumb { background: #05080b; display: block; width: 100%; aspect-ratio: 16/9; object-fit: contain;
+           image-rendering: pixelated; border-bottom: 1px solid var(--line); }
+  .body { padding: 9px 10px; display: grid; gap: 6px; }
+  .row { display: flex; justify-content: space-between; gap: 8px; font-family: var(--mono);
+         font-size: 11.5px; }
+  .row span:first-child { color: var(--dim); }
+  .tag { display: inline-block; border-radius: 5px; padding: 1px 6px; font-size: 10.5px;
+         font-family: var(--mono); border: 1px solid var(--line); background: var(--panel2); }
+  .tag.depth { color: var(--warn); border-color: #4a3a1d; }
+  .tag.hdr { color: #c58cff; border-color: #3b2a52; }
+  .tag.pbb { color: var(--ok); border-color: #1d4a33; }
+  .bar { height: 5px; border-radius: 3px; background: #202b38; overflow: hidden; display: flex; }
+  .bar i { display: block; height: 100%; }
+  .zero { background: var(--bad); }
+  .nan { background: #b45cff; }
+  section.panel { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; }
+  section.panel > h2 { font-size: 12px; text-transform: uppercase; letter-spacing: .8px;
+    color: var(--dim); margin: 0; padding: 9px 12px; border-bottom: 1px solid var(--line); }
+  .scroll { max-height: 420px; overflow: auto; }
+  table { width: 100%; border-collapse: collapse; font-family: var(--mono); font-size: 11.5px; }
+  th, td { padding: 5px 8px; text-align: left; border-bottom: 1px solid #1b242f; white-space: nowrap; }
+  th { position: sticky; top: 0; background: var(--panel2); color: var(--dim); font-weight: 600; }
+  tbody tr:hover { background: #16202b; }
+  tr.sel { background: #1d2c3d !important; outline: 1px solid var(--acc); }
+  .op-CLEAR { color: #7fd1ff; } .op-DRAW { color: var(--ok); } .op-MESH { color: #6affc4; }
+  .op-CS { color: var(--warn); } .op-COPY { color: #b9a2ff; } .op-EI_DROP { color: var(--bad); }
+  .op-PRESENT { color: #fff; }
+  .va { color: var(--acc); }
+  .muted { color: var(--dim); }
+  .chain { padding: 10px 12px; font-family: var(--mono); font-size: 11.5px; line-height: 1.9; }
+  .chain a { color: var(--acc); cursor: pointer; text-decoration: none; }
+  .chain a:hover { text-decoration: underline; }
+  .chain .arrow { color: var(--dim); margin: 0 6px; }
+  .badge-ok { color: var(--ok); } .badge-bad { color: var(--bad); }
+  #status { font-family: var(--mono); font-size: 11px; color: var(--dim); }
+  dialog { background: var(--panel); color: var(--fg); border: 1px solid var(--line);
+           border-radius: 12px; max-width: 92vw; max-height: 92vh; }
+  dialog img { max-width: 88vw; max-height: 78vh; image-rendering: pixelated; display: block; }
+  dialog::backdrop { background: rgba(0,0,0,.75); }
+</style>
+</head>
+<body>
+<header>
+  <h1>Mendoza <span>Frame Graph Inspector</span> · Módulo 3A</h1>
+  <span class="pill">frame <b id="h-frame">—</b></span>
+  <span class="pill">passes <b id="h-passes">—</b></span>
+  <span class="pill">targets <b id="h-targets">—</b></span>
+  <span class="pill">mesh_draws <b id="h-mesh">—</b></span>
+  <span class="pill">vk_draws <b id="h-draws">—</b></span>
+  <span id="status">esperando passes.json…</span>
+</header>
+
+<main>
+  <div id="drop">
+    <p><b>Arrastra aquí la carpeta del frame dump</b> (o suéltala en cualquier punto de la página).</p>
+    <p>También puedes <label for="files" style="color:var(--acc);cursor:pointer;text-decoration:underline">seleccionar archivos</label>
+       — necesito <code>passes.json</code> y los <code>rt_*.png</code>.</p>
+    <input id="files" type="file" multiple accept=".json,.png" style="display:none">
+    <p class="muted" style="margin-bottom:0">Ruta típica: <code>logs/frame_dump/</code></p>
+  </div>
+
+  <div class="toolbar">
+    <input id="q" type="search" placeholder="filtrar: pso=54047, rt=0x15A6…, op=MESH, fmt=97">
+    <select id="sort">
+      <option value="index">orden: índice de dump</option>
+      <option value="zero">orden: % negro desc</option>
+      <option value="writes">orden: write_count desc</option>
+      <option value="area">orden: área desc</option>
+    </select>
+    <select id="only">
+      <option value="all">todos los targets</option>
+      <option value="rendered">solo con writers</option>
+      <option value="depth">solo depth</option>
+      <option value="hdr">solo HDR</option>
+      <option value="black">solo negro puro (zero≥99.5%)</option>
+      <option value="nonfinite">solo con NaN/Inf</option>
+    </select>
+    <span id="count" class="pill">0 targets</span>
+  </div>
+
+  <div id="grid" class="grid"></div>
+
+  <section class="panel">
+    <h2>Cadena de escritura / lectura del target seleccionado</h2>
+    <div id="chain" class="chain muted">Selecciona una tarjeta o fila de pase para inspeccionar la cadena.</div>
+  </section>
+
+  <section class="panel">
+    <h2>Pases del frame (orden cronológico)</h2>
+    <div class="scroll">
+      <table id="passes">
+        <thead><tr>
+          <th>seq</th><th>op</th><th>pso</th><th>hash</th><th>rts</th><th>dsv</th>
+          <th>depth</th><th>vp</th><th>sc</th><th>rs</th><th>srvs</th>
+        </tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+  </section>
+</main>
+
+<dialog id="zoom"><img id="zoomimg" alt="target"></dialog>
+
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const state = { dump: null, images: new Map(), selected: null };
+
+const HDR_FMTS = new Set([97, 122, 64, 83, 100, 103, 109, 76]);
+const FMT_NAME = {
+  37: "R8G8B8A8_UNORM", 43: "R8G8B8A8_SRGB", 44: "B8G8R8A8_UNORM", 50: "B8G8R8A8_SRGB",
+  64: "A2B10G10R10_UNORM", 76: "R16_SFLOAT", 83: "R16G16_SFLOAT", 97: "R16G16B16A16_SFLOAT",
+  100: "R32_SFLOAT", 103: "R32G32_SFLOAT", 109: "R32G32B32A32_SFLOAT",
+  122: "B10G11R11_UFLOAT", 124: "D16_UNORM", 125: "X8_D24_UNORM",
+  126: "D32_SFLOAT", 129: "D24_UNORM_S8", 130: "D32_SFLOAT_S8"
+};
+const CMP_NAME = ["NEVER","LESS","EQUAL","LESS_EQUAL","GREATER","NOT_EQUAL","GREATER_EQUAL","ALWAYS"];
+const hex = (s) => (s || "0x0");
+const shortHex = (s) => { s = hex(s); return s.length > 12 ? s.slice(0, 6) + "…" + s.slice(-4) : s; };
+const pct = (v) => (typeof v === "number" ? v.toFixed(2) + "%" : "—");
+
+function baseName(p) { return (p || "").replace(/\\/g, "/").split("/").pop(); }
+
+function loadDump(json, files) {
+  let dump;
+  try { dump = JSON.parse(json); } catch (e) { $("status").textContent = "passes.json inválido: " + e.message; return; }
+  state.dump = dump;
+  state.selected = null;
+  $("h-frame").textContent = dump.frame_num ?? "—";
+  $("h-passes").textContent = (dump.passes || []).length;
+  $("h-targets").textContent = (dump.targets || []).length;
+  $("h-mesh").textContent = dump.mesh_draws ?? "—";
+  $("h-draws").textContent = dump.vk_draws ?? "—";
+  const missing = (dump.targets || []).filter(t => t.png_file && !state.images.has(baseName(t.png_file))).length;
+  const served = location.protocol.startsWith("http");
+  $("status").textContent = served
+    ? `cargado · ${(dump.targets || []).filter(t => t.dumped).length} PNG servidos desde el directorio`
+    : `cargado · ${state.images.size} imágenes` + (missing ? ` · faltan ${missing} PNG` : " · completo");
+  render();
+}
+
+function imageFor(t) {
+  const b = baseName(t.png_file);
+  if (state.images.has(b)) return state.images.get(b);
+  // Served over HTTP from the dump directory (or opened next to the PNGs).
+  if (t.dumped && b) return { href: b };
+  return null;
+}
+
+function writersOf(handle) {
+  return (state.dump?.passes || []).filter(p => (p.uavs || []).includes(handle) || (p.rts || []).includes(handle));
+}
+function readersOf(handle) {
+  return (state.dump?.passes || []).filter(p => (p.srvs || []).includes(handle));
+}
+
+function targetCard(t, idx) {
+  const el = document.createElement("div");
+  el.className = "card";
+  const hdr = HDR_FMTS.has(t.vk_format);
+  const isBlack = (t.zero_pct ?? 0) >= 99.5;
+  const img = imageFor(t);
+  const thumb = document.createElement("img");
+  thumb.className = "thumb";
+  thumb.loading = "lazy";
+  thumb.alt = `rt ${t.handle} fmt ${t.vk_format}`;
+  if (img) thumb.src = img.href;
+  else thumb.src = "data:image/svg+xml;charset=utf8," + encodeURIComponent(
+    `<svg xmlns="http://www.w3.org/2000/svg" width="320" height="180"><rect width="320" height="180" fill="#05080b"/><text x="160" y="92" fill="#3a4a5c" font-family="monospace" font-size="12" text-anchor="middle">${t.dumped ? "PNG no cargado" : (t.skip_reason || "sin dump")}</text></svg>`);
+  thumb.addEventListener("click", () => { if (img) { $("zoomimg").src = img.href; $("zoom").showModal(); } });
+  el.appendChild(thumb);
+
+  const body = document.createElement("div");
+  body.className = "body";
+  const tags = [];
+  tags.push(`<span class="tag">fmt ${t.vk_format} ${FMT_NAME[t.vk_format] || ""}</span>`);
+  if (t.is_depth) tags.push(`<span class="tag depth">DEPTH</span>`);
+  if (hdr) tags.push(`<span class="tag hdr">HDR</span>`);
+  if (t.is_present_bb) tags.push(`<span class="tag pbb">PRESENT_BB</span>`);
+  const w = writersOf(t.handle).length;
+  body.innerHTML = `
+    <div class="row"><span>rt_${String(idx).padStart(2, "0")}</span><b class="va">${shortHex(t.handle)}</b></div>
+    <div class="row"><span>${t.width}×${t.height}</span><span>${tags.join(" ")}</span></div>
+    <div class="row"><span>writers</span><b>${w} · pso ${t.first_writer_pso || "—"}→${t.last_writer_pso || "—"}</b></div>
+    <div class="row"><span>mean</span><b>${(t.mean_rgb || []).map(v => v.toFixed(1)).join(", ")}</b></div>
+    <div class="row"><span>min / max</span><b>${(t.min_rgb || []).map(v => v.toFixed(0)).join(",")} / ${(t.max_rgb || []).map(v => v.toFixed(0)).join(",")}</b></div>
+    <div class="row"><span>zero / nan_inf</span><b class="${isBlack ? "badge-bad" : ""}">${pct(t.zero_pct)} · ${t.nan_inf_count ?? 0}</b></div>
+    ${t.is_depth ? `<div class="row"><span>depth min/mean/max</span><b>${(t.depth_min ?? 0).toFixed(4)} / ${(t.depth_mean ?? 0).toFixed(4)} / ${(t.depth_max ?? 0).toFixed(4)}</b></div>` : ""}
+    <div class="bar"><i class="zero" style="width:${Math.min(100, t.zero_pct || 0)}%"></i><i class="nan" style="width:${Math.min(100, (t.nan_inf_count || 0) / Math.max(1, t.total_px) * 100)}%"></i></div>
+    ${t.skip_reason ? `<div class="row"><span>skip</span><b class="muted">${t.skip_reason}</b></div>` : ""}
+  `;
+  el.appendChild(body);
+  el.addEventListener("click", () => selectTarget(t));
+  el.dataset.search = [t.handle, t.first_writer_pso, t.last_writer_pso, t.vk_format, t.skip_reason || ""]
+    .join(" ").toLowerCase();
+  el.dataset.zero = t.zero_pct ?? 0;
+  el.dataset.writes = t.write_count ?? 0;
+  el.dataset.area = (t.width || 0) * (t.height || 0);
+  el.dataset.depth = t.is_depth ? 1 : 0;
+  el.dataset.hdr = hdr ? 1 : 0;
+  el.dataset.nonfinite = (t.nan_inf_count || 0) > 0 ? 1 : 0;
+  el.dataset.index = idx;
+  return el;
+}
+
+function render() {
+  const grid = $("grid");
+  grid.innerHTML = "";
+  const targets = state.dump?.targets || [];
+  targets.forEach((t, i) => grid.appendChild(targetCard(t, i)));
+  renderPasses();
+  applyFilters();
+}
+
+function renderPasses() {
+  const tb = $("passes").querySelector("tbody");
+  tb.innerHTML = "";
+  for (const p of (state.dump?.passes || [])) {
+    const tr = document.createElement("tr");
+    tr.dataset.seq = p.seq;
+    const dsv = p.dsv ? shortHex(p.dsv) : (p.dsv_drop_reason && p.dsv_drop_reason !== "n/a" ? p.dsv_drop_reason : "—");
+    const dep = p.op === "DRAW" || p.op === "MESH"
+      ? `${p.depth_en ? "on" : "off"}/${p.depth_wr ? "wr" : "ro"} ${CMP_NAME[p.depth_cmp] || p.depth_cmp}`
+      : "—";
+    const vp = p.vp ? `${Math.round(p.vp[2])}×${Math.round(p.vp[3])}@${Math.round(p.vp[0])},${Math.round(p.vp[1])}` : "—";
+    const sc = p.sc ? `[${p.sc.join(",")}]` : "—";
+    const rs = p.rs_ok === undefined ? "—" : `${p.rs_ok ? "ok" : "MISS"} f=0x${(p.rs_flags || 0).toString(16)} h=${shortHex(p.s23_heap_lo || "0x0")}`;
+    tr.innerHTML = `
+      <td>${p.seq}</td>
+      <td class="op-${p.op}">${p.op}</td>
+      <td>${p.pso || "—"}</td>
+      <td class="muted">${shortHex("0x" + (p.s2 || "").replace(/^0x/, ""))}</td>
+      <td class="va">${(p.rts || []).map(shortHex).join(" ") || "—"}</td>
+      <td class="va">${dsv}</td>
+      <td>${dep}</td>
+      <td>${vp}</td>
+      <td class="muted">${sc}</td>
+      <td>${rs}</td>
+      <td class="va">${(p.srvs || []).map(shortHex).join(" ") || "—"}</td>`;
+    tr.addEventListener("click", () => {
+      $("passes").querySelectorAll("tr.sel").forEach(x => x.classList.remove("sel"));
+      tr.classList.add("sel");
+      if (p.rts && p.rts.length) selectTargetByHandle(p.rts[0]);
+      else if (p.uavs && p.uavs.length) selectTargetByHandle(p.uavs[0]);
+    });
+    tb.appendChild(tr);
+  }
+}
+
+function selectTargetByHandle(handle) {
+  const t = (state.dump?.targets || []).find(x => x.handle === handle);
+  if (t) selectTarget(t);
+}
+
+function selectTarget(t) {
+  state.selected = t.handle;
+  const w = writersOf(t.handle), r = readersOf(t.handle);
+  const link = (p) => `<a data-seq="${p.seq}" class="op-${p.op}">#${p.seq} ${p.op} pso=${p.pso || "—"}</a>`;
+  const fmt = (list) => list.length ? list.slice(0, 24).map(link).join('<span class="arrow">·</span>') +
+      (list.length > 24 ? ` <span class="muted">(+${list.length - 24})</span>` : "") : '<span class="muted">ninguno</span>';
+  $("chain").classList.remove("muted");
+  $("chain").innerHTML = `
+    <div><b class="va">${hex(t.handle)}</b> · ${t.width}×${t.height} · fmt ${t.vk_format} ${FMT_NAME[t.vk_format] || ""}
+      ${t.is_depth ? '<span class="tag depth">DEPTH</span>' : ""}</div>
+    <div><span class="muted">escritores:</span> ${fmt(w)}</div>
+    <div><span class="muted">lectores:</span> ${fmt(r)}</div>
+    <div><span class="muted">negro puro:</span> <b class="${(t.zero_pct ?? 0) >= 99.5 ? "badge-bad" : "badge-ok"}">${pct(t.zero_pct)}</b>
+      · <span class="muted">NaN/Inf:</span> <b class="${(t.nan_inf_count || 0) ? "badge-bad" : "badge-ok"}">${t.nan_inf_count ?? 0}</b>
+      · <span class="muted">uniq_qcol:</span> ${t.uniq_qcol ?? "—"}</div>`;
+  $("chain").querySelectorAll("a[data-seq]").forEach(a => a.addEventListener("click", () => {
+    const tr = $("passes").querySelector(`tbody tr[data-seq="${a.dataset.seq}"]`);
+    if (tr) { tr.scrollIntoView({ block: "center" }); tr.click(); }
+  }));
+  highlightCard(t.handle);
+}
+
+function highlightCard(handle) {
+  document.querySelectorAll(".card").forEach(c => c.style.outline = "");
+  const cards = [...document.querySelectorAll(".card")];
+  const idx = (state.dump?.targets || []).findIndex(t => t.handle === handle);
+  if (idx >= 0 && cards[idx]) {
+    cards[idx].style.outline = "1px solid var(--acc)";
+    cards[idx].scrollIntoView({ block: "nearest" });
+  }
+}
+
+function applyFilters() {
+  const q = $("q").value.trim().toLowerCase();
+  const only = $("only").value;
+  const sort = $("sort").value;
+  const grid = $("grid");
+  const cards = [...grid.children];
+  let shown = 0;
+  for (const c of cards) {
+    const d = c.dataset;
+    let ok = !q || d.search.includes(q) || (q.startsWith("rt=") && d.search.includes(q.slice(3)));
+    if (ok && only === "rendered") ok = Number(d.writes) > 0 || d.search.includes("present_bb");
+    if (ok && only === "depth") ok = d.depth === "1";
+    if (ok && only === "hdr") ok = d.hdr === "1";
+    if (ok && only === "black") ok = Number(d.zero) >= 99.5;
+    if (ok && only === "nonfinite") ok = d.nonfinite === "1";
+    c.classList.toggle("hidden", !ok);
+    if (ok) shown++;
+  }
+  const key = { index: "index", zero: "zero", writes: "writes", area: "area" }[sort];
+  const numeric = sort !== "index";
+  cards.sort((a, b) => numeric
+    ? Number(b.dataset[key]) - Number(a.dataset[key])
+    : Number(a.dataset.index) - Number(b.dataset.index));
+  cards.forEach(c => grid.appendChild(c));
+  $("count").textContent = `${shown} / ${cards.length} targets`;
+}
+
+// ---- Input handling ----
+async function ingestFiles(fileList) {
+  const files = [...fileList];
+  const jsonFile = files.find(f => f.name === "passes.json") || files.find(f => f.name.endsWith(".json"));
+  const pngs = files.filter(f => /\.png$/i.test(f.name));
+  for (const f of pngs) state.images.set(f.name, f);
+  if (!jsonFile) { $("status").textContent = "falta passes.json"; return; }
+  loadDump(await jsonFile.text(), files);
+}
+
+$("files").addEventListener("change", (e) => ingestFiles(e.target.files));
+
+const drop = $("drop");
+["dragenter", "dragover"].forEach(ev => document.addEventListener(ev, (e) => {
+  e.preventDefault(); drop.classList.add("hot");
+}));
+["dragleave", "drop"].forEach(ev => document.addEventListener(ev, (e) => {
+  e.preventDefault(); if (ev === "dragleave" && e.relatedTarget) return; drop.classList.remove("hot");
+}));
+document.addEventListener("drop", async (e) => {
+  e.preventDefault(); drop.classList.remove("hot");
+  const items = e.dataTransfer?.items;
+  const out = [];
+  const walk = async (entry) => {
+    if (entry.isFile) {
+      out.push(await new Promise((res) => entry.file(res)));
+    } else if (entry.isDirectory) {
+      const reader = entry.createReader();
+      const entries = await new Promise((res) => reader.readEntries(res));
+      for (const child of entries) await walk(child);
+    }
+  };
+  if (items) {
+    const entries = [...items].map(i => i.webkitGetAsEntry?.()).filter(Boolean);
+    if (entries.length) {
+      for (const en of entries) await walk(en);
+      if (out.length) return ingestFiles(out);
+    }
+  }
+  if (e.dataTransfer.files?.length) ingestFiles(e.dataTransfer.files);
+});
+
+["q", "sort", "only"].forEach(id => $(id).addEventListener("input", applyFilters));
+
+// Auto-carga si se sirve por HTTP desde el directorio del dump.
+fetch("passes.json").then(r => r.ok ? r.text() : null).then(txt => {
+  if (txt && !state.dump) loadDump(txt, []);
+}).catch(() => {});
+</script>
+</body>
+</html>

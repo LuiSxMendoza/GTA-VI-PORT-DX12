@@ -1,0 +1,562 @@
+// ============================================================================
+//  Mendoza | GTA VI — DX12 Guest Command List Recording (M3)
+// ============================================================================
+
+#include "dx12_cmdlist_record.h"
+
+#include <algorithm>
+#include <cstring>
+
+namespace mendoza::gpu {
+
+GuestCmdRecordBuffer* create_guest_cmd_record_buffer() {
+    auto* b = new GuestCmdRecordBuffer();
+    b->ops.reserve(64);
+    return b;
+}
+
+void destroy_guest_cmd_record_buffer(GuestCmdRecordBuffer* buf) {
+    delete buf;
+}
+
+void reset_guest_cmd_record_buffer(GuestCmdRecordBuffer* buf) {
+    if (!buf) return;
+    std::lock_guard lk(buf->mtx);
+    buf->reset_state_locked();
+    buf->ops.clear();
+}
+
+void cmd_record_set_pso(MendozaCommandListX* cl, MendozaPipelineStateX* pso) {
+    if (!cl || !cl->rec_buf) return;
+    std::lock_guard lk(cl->rec_buf->mtx);
+    if (pso && is_mendoza_com_obj(pso) && pso->kind == ComObjKind::PipelineState) {
+        cl->rec_buf->current_pso_key = pso->pipeline_key;
+        cl->rec_buf->current_is_compute = pso->is_compute;
+        cl->rec_buf->current_is_mesh = pso->is_mesh;
+    } else {
+        cl->rec_buf->current_pso_key = 0;
+        cl->rec_buf->current_is_compute = false;
+        cl->rec_buf->current_is_mesh = false;
+    }
+}
+
+void cmd_record_set_topology(MendozaCommandListX* cl, D3D12_PRIMITIVE_TOPOLOGY topo) {
+    if (!cl || !cl->rec_buf) return;
+    std::lock_guard lk(cl->rec_buf->mtx);
+    cl->rec_buf->topology = topo;
+}
+
+void cmd_record_set_viewports(MendozaCommandListX* cl, UINT count, const D3D12_VIEWPORT* vps) {
+    if (!cl || !cl->rec_buf || count == 0 || !vps) return;
+    if (!com_is_mem_readable(vps, sizeof(D3D12_VIEWPORT))) return;
+    std::lock_guard lk(cl->rec_buf->mtx);
+    cl->rec_buf->viewport = vps[0];
+    cl->rec_buf->has_viewport = true;
+}
+
+void cmd_record_set_scissors(MendozaCommandListX* cl, UINT count, const D3D12_RECT* rects) {
+    if (!cl || !cl->rec_buf || count == 0 || !rects) return;
+    if (!com_is_mem_readable(rects, sizeof(D3D12_RECT))) return;
+    std::lock_guard lk(cl->rec_buf->mtx);
+    cl->rec_buf->scissor = rects[0];
+    cl->rec_buf->has_scissor = true;
+}
+
+void cmd_record_om_set_render_targets(MendozaCommandListX* cl,
+                                      UINT num_rtvs,
+                                      const D3D12_CPU_DESCRIPTOR_HANDLE* rtv_handles,
+                                      BOOL single_handle_range,
+                                      const D3D12_CPU_DESCRIPTOR_HANDLE* dsv_handle) {
+    if (!cl || !cl->rec_buf) return;
+    const uint8_t n = static_cast<uint8_t>((std::min<UINT>)(num_rtvs, 8u));
+    MendozaGuestDesc local_rtvs[8]{};
+    uint8_t valid_rtvs = 0;
+
+    if (n > 0 && rtv_handles && com_is_mem_readable(rtv_handles, sizeof(D3D12_CPU_DESCRIPTOR_HANDLE))) {
+        for (uint8_t i = 0; i < n; ++i) {
+            uint64_t ptr = 0;
+            if (single_handle_range) {
+                ptr = rtv_handles[0].ptr + static_cast<uint64_t>(i) * 32ULL;
+            } else if (com_is_mem_readable(&rtv_handles[i], sizeof(D3D12_CPU_DESCRIPTOR_HANDLE))) {
+                ptr = rtv_handles[i].ptr;
+            }
+            if (read_guest_desc32(ptr, local_rtvs[i])) {
+                valid_rtvs = static_cast<uint8_t>(i + 1u);
+            }
+        }
+    }
+
+    MendozaGuestDesc local_dsv{};
+    bool has_dsv = false;
+    if (dsv_handle && com_is_mem_readable(dsv_handle, sizeof(D3D12_CPU_DESCRIPTOR_HANDLE))) {
+        has_dsv = read_guest_desc32(dsv_handle->ptr, local_dsv);
+    }
+
+    std::lock_guard lk(cl->rec_buf->mtx);
+    cl->rec_buf->num_rtvs = valid_rtvs;
+    std::memcpy(cl->rec_buf->rtvs, local_rtvs, sizeof(local_rtvs));
+    cl->rec_buf->has_dsv = has_dsv;
+    cl->rec_buf->dsv = local_dsv;
+}
+
+namespace {
+
+void resolve_root_param_layout(const std::vector<MendozaRootParamInfo>& params,
+                               UINT param_idx,
+                               bool is_pointer_param,
+                               uint32_t& out_sgpr_off,
+                               uint8_t& out_shader_reg) {
+    out_shader_reg = static_cast<uint8_t>(param_idx & 0xFFu);
+    if (param_idx < params.size()) {
+        out_sgpr_off = params[param_idx].sgpr_offset;
+        out_shader_reg = static_cast<uint8_t>(params[param_idx].shader_reg & 0xFFu);
+        return;
+    }
+    out_sgpr_off = is_pointer_param ? ((param_idx * 2u) & 30u) : ((param_idx * 4u) & 31u);
+}
+
+void upsert_root_binding(RecordedRootBinding (&bindings)[kMaxRecordedRootBindings],
+                         RecordedRootKind kind,
+                         uint32_t sgpr_off,
+                         UINT param_idx,
+                         uint8_t shader_reg,
+                         uint64_t va_or_handle) {
+    if (sgpr_off >= 31u) return;
+    const uint8_t pidx = static_cast<uint8_t>(param_idx & 0xFFu);
+    int free_idx = -1;
+    for (int i = 0; i < static_cast<int>(kMaxRecordedRootBindings); ++i) {
+        if (bindings[i].kind != RecordedRootKind::None && bindings[i].param_idx == pidx) {
+            bindings[i].kind = kind;
+            bindings[i].sgpr_offset = static_cast<uint8_t>(sgpr_off);
+            bindings[i].shader_reg = shader_reg;
+            bindings[i].va_or_handle = va_or_handle;
+            return;
+        }
+        if (free_idx < 0 && bindings[i].kind == RecordedRootKind::None) {
+            free_idx = i;
+        }
+    }
+    if (free_idx >= 0) {
+        bindings[free_idx].kind = kind;
+        bindings[free_idx].sgpr_offset = static_cast<uint8_t>(sgpr_off);
+        bindings[free_idx].param_idx = pidx;
+        bindings[free_idx].shader_reg = shader_reg;
+        bindings[free_idx].va_or_handle = va_or_handle;
+    }
+}
+
+void snapshot_root_bindings(const RecordedRootBinding (&src)[kMaxRecordedRootBindings],
+                            RecordedOp& dst) {
+    uint8_t n = 0;
+    for (uint32_t i = 0; i < kMaxRecordedRootBindings; ++i) {
+        if (src[i].kind != RecordedRootKind::None && src[i].va_or_handle != 0) {
+            dst.root_bindings[n++] = src[i];
+        }
+    }
+    dst.num_root_bindings = n;
+}
+
+} // namespace
+
+void cmd_record_set_root_signature(MendozaCommandListX* cl,
+                                   bool is_compute,
+                                   MendozaRootSignatureX* rs) {
+    if (!cl || !cl->rec_buf) return;
+    std::lock_guard lk(cl->rec_buf->mtx);
+    auto& dst_params = is_compute ? cl->rec_buf->cs_rs_params : cl->rec_buf->gfx_rs_params;
+    auto& dst_binds  = is_compute ? cl->rec_buf->cs_root_bindings : cl->rec_buf->gfx_root_bindings;
+    dst_params.clear();
+    std::memset(dst_binds, 0, sizeof(dst_binds));
+    if (rs && is_mendoza_com_obj(rs) && rs->kind == ComObjKind::RootSignature) {
+        dst_params = rs->params;
+    }
+}
+
+void cmd_record_set_root_32bit_const(MendozaCommandListX* cl,
+                                     bool is_compute,
+                                     UINT param_idx,
+                                     UINT src_data,
+                                     UINT dest_offset) {
+    if (!cl || !cl->rec_buf) return;
+    std::lock_guard lk(cl->rec_buf->mtx);
+    const auto& params = is_compute ? cl->rec_buf->cs_rs_params : cl->rec_buf->gfx_rs_params;
+    uint32_t base_sgpr = 0;
+    uint8_t sreg = 0;
+    resolve_root_param_layout(params, param_idx, false, base_sgpr, sreg);
+    const uint32_t slot = base_sgpr + dest_offset;
+    if (slot < 32u) {
+        (is_compute ? cl->rec_buf->cs_consts : cl->rec_buf->gfx_consts)[slot] = src_data;
+    }
+}
+
+void cmd_record_set_root_32bit_consts(MendozaCommandListX* cl,
+                                      bool is_compute,
+                                      UINT param_idx,
+                                      UINT num_values,
+                                      const void* src_data,
+                                      UINT dest_offset) {
+    if (!cl || !cl->rec_buf || num_values == 0 || !src_data) return;
+    const UINT cnt = (std::min<UINT>)(num_values, 32u);
+    if (!com_is_mem_readable(src_data, static_cast<size_t>(cnt) * sizeof(uint32_t))) return;
+    const auto* vals = static_cast<const uint32_t*>(src_data);
+    std::lock_guard lk(cl->rec_buf->mtx);
+    const auto& params = is_compute ? cl->rec_buf->cs_rs_params : cl->rec_buf->gfx_rs_params;
+    uint32_t base_sgpr = 0;
+    uint8_t sreg = 0;
+    resolve_root_param_layout(params, param_idx, false, base_sgpr, sreg);
+    uint32_t* dst = is_compute ? cl->rec_buf->cs_consts : cl->rec_buf->gfx_consts;
+    for (UINT i = 0; i < cnt; ++i) {
+        const uint32_t slot = base_sgpr + dest_offset + i;
+        if (slot < 32u) {
+            dst[slot] = vals[i];
+        }
+    }
+}
+
+void cmd_record_set_root_cbv(MendozaCommandListX* cl,
+                             bool is_compute,
+                             UINT param_idx,
+                             D3D12_GPU_VIRTUAL_ADDRESS va) {
+    if (!cl || !cl->rec_buf) return;
+    std::lock_guard lk(cl->rec_buf->mtx);
+    const auto& params = is_compute ? cl->rec_buf->cs_rs_params : cl->rec_buf->gfx_rs_params;
+    uint32_t slot = 0;
+    uint8_t sreg = 0;
+    resolve_root_param_layout(params, param_idx, true, slot, sreg);
+    auto& binds = is_compute ? cl->rec_buf->cs_root_bindings : cl->rec_buf->gfx_root_bindings;
+    upsert_root_binding(binds, RecordedRootKind::Cbv, slot, param_idx, sreg, va);
+    if (slot + 1u < 32u) {
+        uint32_t* dst = is_compute ? cl->rec_buf->cs_consts : cl->rec_buf->gfx_consts;
+        dst[slot + 0u] = static_cast<uint32_t>(va & 0xFFFFFFFFULL);
+        dst[slot + 1u] = static_cast<uint32_t>(va >> 32);
+    }
+}
+
+void cmd_record_set_root_srv(MendozaCommandListX* cl,
+                             bool is_compute,
+                             UINT param_idx,
+                             D3D12_GPU_VIRTUAL_ADDRESS va) {
+    if (!cl || !cl->rec_buf) return;
+    std::lock_guard lk(cl->rec_buf->mtx);
+    const auto& params = is_compute ? cl->rec_buf->cs_rs_params : cl->rec_buf->gfx_rs_params;
+    uint32_t slot = 0;
+    uint8_t sreg = 0;
+    resolve_root_param_layout(params, param_idx, true, slot, sreg);
+    auto& binds = is_compute ? cl->rec_buf->cs_root_bindings : cl->rec_buf->gfx_root_bindings;
+    upsert_root_binding(binds, RecordedRootKind::Srv, slot, param_idx, sreg, va);
+    if (slot + 1u < 32u) {
+        uint32_t* dst = is_compute ? cl->rec_buf->cs_consts : cl->rec_buf->gfx_consts;
+        dst[slot + 0u] = static_cast<uint32_t>(va & 0xFFFFFFFFULL);
+        dst[slot + 1u] = static_cast<uint32_t>(va >> 32);
+    }
+}
+
+void cmd_record_set_root_uav(MendozaCommandListX* cl,
+                             bool is_compute,
+                             UINT param_idx,
+                             D3D12_GPU_VIRTUAL_ADDRESS va) {
+    if (!cl || !cl->rec_buf) return;
+    std::lock_guard lk(cl->rec_buf->mtx);
+    const auto& params = is_compute ? cl->rec_buf->cs_rs_params : cl->rec_buf->gfx_rs_params;
+    uint32_t slot = 0;
+    uint8_t sreg = 0;
+    resolve_root_param_layout(params, param_idx, true, slot, sreg);
+    auto& binds = is_compute ? cl->rec_buf->cs_root_bindings : cl->rec_buf->gfx_root_bindings;
+    upsert_root_binding(binds, RecordedRootKind::Uav, slot, param_idx, sreg, va);
+    if (slot + 1u < 32u) {
+        uint32_t* dst = is_compute ? cl->rec_buf->cs_consts : cl->rec_buf->gfx_consts;
+        dst[slot + 0u] = static_cast<uint32_t>(va & 0xFFFFFFFFULL);
+        dst[slot + 1u] = static_cast<uint32_t>(va >> 32);
+    }
+}
+
+void cmd_record_set_root_table(MendozaCommandListX* cl,
+                               bool is_compute,
+                               UINT param_idx,
+                               D3D12_GPU_DESCRIPTOR_HANDLE gpu_handle) {
+    if (!cl || !cl->rec_buf) return;
+    std::lock_guard lk(cl->rec_buf->mtx);
+    const auto& params = is_compute ? cl->rec_buf->cs_rs_params : cl->rec_buf->gfx_rs_params;
+    uint32_t slot = 0;
+    uint8_t sreg = 0;
+    resolve_root_param_layout(params, param_idx, true, slot, sreg);
+    auto& binds = is_compute ? cl->rec_buf->cs_root_bindings : cl->rec_buf->gfx_root_bindings;
+    upsert_root_binding(binds, RecordedRootKind::Table, slot, param_idx, sreg, gpu_handle.ptr);
+    if (slot + 1u < 32u) {
+        uint32_t* dst = is_compute ? cl->rec_buf->cs_consts : cl->rec_buf->gfx_consts;
+        dst[slot + 0u] = static_cast<uint32_t>(gpu_handle.ptr & 0xFFFFFFFFULL);
+        dst[slot + 1u] = static_cast<uint32_t>(gpu_handle.ptr >> 32);
+    }
+}
+
+void cmd_record_ia_set_index_buffer(MendozaCommandListX* cl, const D3D12_INDEX_BUFFER_VIEW* ibv) {
+    if (!cl || !cl->rec_buf || !ibv) return;
+    if (!com_is_mem_readable(ibv, sizeof(*ibv))) return;
+    std::lock_guard lk(cl->rec_buf->mtx);
+    cl->rec_buf->ibv = *ibv;
+}
+
+void cmd_record_ia_set_vertex_buffers(MendozaCommandListX* cl,
+                                      UINT start_slot,
+                                      UINT num_views,
+                                      const D3D12_VERTEX_BUFFER_VIEW* views) {
+    if (!cl || !cl->rec_buf || num_views == 0u || start_slot >= 16u) return;
+    const UINT count = (std::min<UINT>)(num_views, 16u - start_slot);
+    if (views && !com_is_mem_readable(views, static_cast<size_t>(count) * sizeof(D3D12_VERTEX_BUFFER_VIEW))) {
+        return;
+    }
+    std::lock_guard lk(cl->rec_buf->mtx);
+    for (UINT i = 0; i < count; ++i) {
+        const UINT slot = start_slot + i;
+        if (!views) {
+            cl->rec_buf->vbvs[slot] = {};
+            cl->rec_buf->vbv_mask &= static_cast<uint16_t>(~(1u << slot));
+        } else {
+            cl->rec_buf->vbvs[slot] = views[i];
+            if (views[i].BufferLocation != 0ULL && views[i].SizeInBytes > 0u) {
+                cl->rec_buf->vbv_mask |= static_cast<uint16_t>(1u << slot);
+            } else {
+                cl->rec_buf->vbv_mask &= static_cast<uint16_t>(~(1u << slot));
+            }
+        }
+    }
+}
+
+void cmd_record_clear_rtv(MendozaCommandListX* cl,
+                          D3D12_CPU_DESCRIPTOR_HANDLE rtv,
+                          const FLOAT color[4]) {
+    if (!cl || !cl->rec_buf) return;
+    MendozaGuestDesc d{};
+    if (!read_guest_desc32(rtv.ptr, d)) return;
+
+    RecordedOp op{};
+    op.kind = RecordedOpKind::ClearRtv;
+    op.num_rtvs = 1;
+    op.rtvs[0] = d;
+    if (color && com_is_mem_readable(color, sizeof(FLOAT) * 4u)) {
+        std::memcpy(op.clear_color, color, sizeof(FLOAT) * 4u);
+    }
+
+    std::lock_guard lk(cl->rec_buf->mtx);
+    if (cl->rec_buf->ops.size() < kMaxOpsPerCmdList) {
+        cl->rec_buf->ops.push_back(op);
+    }
+}
+
+void cmd_record_clear_dsv(MendozaCommandListX* cl,
+                          D3D12_CPU_DESCRIPTOR_HANDLE dsv,
+                          D3D12_CLEAR_FLAGS flags,
+                          FLOAT depth,
+                          UINT8 stencil) {
+    if (!cl || !cl->rec_buf) return;
+    MendozaGuestDesc d{};
+    if (!read_guest_desc32(dsv.ptr, d)) return;
+
+    RecordedOp op{};
+    op.kind = RecordedOpKind::ClearDsv;
+    op.has_dsv = true;
+    op.dsv = d;
+    op.dsv_flags = flags;
+    op.clear_depth = depth;
+    op.dsv_stencil = stencil;
+
+    std::lock_guard lk(cl->rec_buf->mtx);
+    if (cl->rec_buf->ops.size() < kMaxOpsPerCmdList) {
+        cl->rec_buf->ops.push_back(op);
+    }
+}
+
+void cmd_record_draw_instanced(MendozaCommandListX* cl,
+                               UINT vertex_count,
+                               UINT instance_count,
+                               UINT start_vertex,
+                               UINT start_instance) {
+    if (!cl || !cl->rec_buf || vertex_count == 0 || instance_count == 0) return;
+    std::lock_guard lk(cl->rec_buf->mtx);
+    if (cl->rec_buf->ops.size() >= kMaxOpsPerCmdList) return;
+
+    RecordedOp op{};
+    op.kind = RecordedOpKind::Draw;
+    op.indexed = false;
+    op.pso_key = cl->rec_buf->current_pso_key;
+    op.is_mesh = cl->rec_buf->current_is_mesh;
+    op.count = vertex_count;
+    op.inst_count = instance_count;
+    op.start = start_vertex;
+    op.start_inst = start_instance;
+    op.topo = cl->rec_buf->topology;
+    op.num_rtvs = cl->rec_buf->num_rtvs;
+    std::memcpy(op.rtvs, cl->rec_buf->rtvs, sizeof(op.rtvs));
+    op.has_dsv = cl->rec_buf->has_dsv;
+    op.dsv = cl->rec_buf->dsv;
+    op.vp = cl->rec_buf->viewport;
+    op.has_vp = cl->rec_buf->has_viewport;
+    op.sc = cl->rec_buf->scissor;
+    op.has_sc = cl->rec_buf->has_scissor;
+    op.vbv_mask = cl->rec_buf->vbv_mask;
+    std::memcpy(op.vbvs, cl->rec_buf->vbvs, sizeof(op.vbvs));
+    std::memcpy(op.consts, cl->rec_buf->gfx_consts, sizeof(op.consts));
+    snapshot_root_bindings(cl->rec_buf->gfx_root_bindings, op);
+    cl->rec_buf->ops.push_back(op);
+}
+
+void cmd_record_draw_indexed_instanced(MendozaCommandListX* cl,
+                                       UINT index_count,
+                                       UINT instance_count,
+                                       UINT start_index,
+                                       INT base_vertex,
+                                       UINT start_instance) {
+    if (!cl || !cl->rec_buf || index_count == 0 || instance_count == 0) return;
+    std::lock_guard lk(cl->rec_buf->mtx);
+    if (cl->rec_buf->ops.size() >= kMaxOpsPerCmdList) return;
+
+    RecordedOp op{};
+    op.kind = RecordedOpKind::Draw;
+    op.indexed = true;
+    op.pso_key = cl->rec_buf->current_pso_key;
+    op.is_mesh = cl->rec_buf->current_is_mesh;
+    op.count = index_count;
+    op.inst_count = instance_count;
+    op.start = start_index;
+    op.base_vtx = base_vertex;
+    op.start_inst = start_instance;
+    op.topo = cl->rec_buf->topology;
+    op.num_rtvs = cl->rec_buf->num_rtvs;
+    std::memcpy(op.rtvs, cl->rec_buf->rtvs, sizeof(op.rtvs));
+    op.has_dsv = cl->rec_buf->has_dsv;
+    op.dsv = cl->rec_buf->dsv;
+    op.vp = cl->rec_buf->viewport;
+    op.has_vp = cl->rec_buf->has_viewport;
+    op.sc = cl->rec_buf->scissor;
+    op.has_sc = cl->rec_buf->has_scissor;
+    op.ibv = cl->rec_buf->ibv;
+    op.vbv_mask = cl->rec_buf->vbv_mask;
+    std::memcpy(op.vbvs, cl->rec_buf->vbvs, sizeof(op.vbvs));
+    std::memcpy(op.consts, cl->rec_buf->gfx_consts, sizeof(op.consts));
+    snapshot_root_bindings(cl->rec_buf->gfx_root_bindings, op);
+    cl->rec_buf->ops.push_back(op);
+}
+
+void cmd_record_dispatch(MendozaCommandListX* cl, UINT gx, UINT gy, UINT gz) {
+    if (!cl || !cl->rec_buf || gx == 0 || gy == 0 || gz == 0) return;
+    std::lock_guard lk(cl->rec_buf->mtx);
+    if (cl->rec_buf->ops.size() >= kMaxOpsPerCmdList) return;
+
+    RecordedOp op{};
+    op.kind = RecordedOpKind::Dispatch;
+    op.pso_key = cl->rec_buf->current_pso_key;
+    op.gx = gx;
+    op.gy = gy;
+    op.gz = gz;
+    std::memcpy(op.consts, cl->rec_buf->cs_consts, sizeof(op.consts));
+    snapshot_root_bindings(cl->rec_buf->cs_root_bindings, op);
+    cl->rec_buf->ops.push_back(op);
+}
+
+void cmd_record_dispatch_mesh(MendozaCommandListX* cl, UINT gx, UINT gy, UINT gz) {
+    if (!cl || !cl->rec_buf || gx == 0 || gy == 0 || gz == 0) return;
+    std::lock_guard lk(cl->rec_buf->mtx);
+    if (cl->rec_buf->ops.size() >= kMaxOpsPerCmdList) return;
+
+    RecordedOp op{};
+    op.kind = RecordedOpKind::DispatchMesh;
+    op.is_mesh = true;
+    op.pso_key = cl->rec_buf->current_pso_key;
+    op.gx = gx;
+    op.gy = gy;
+    op.gz = gz;
+    op.num_rtvs = cl->rec_buf->num_rtvs;
+    std::memcpy(op.rtvs, cl->rec_buf->rtvs, sizeof(op.rtvs));
+    op.has_dsv = cl->rec_buf->has_dsv;
+    op.dsv = cl->rec_buf->dsv;
+    op.vp = cl->rec_buf->viewport;
+    op.has_vp = cl->rec_buf->has_viewport;
+    op.sc = cl->rec_buf->scissor;
+    op.has_sc = cl->rec_buf->has_scissor;
+    std::memcpy(op.consts, cl->rec_buf->gfx_consts, sizeof(op.consts));
+    snapshot_root_bindings(cl->rec_buf->gfx_root_bindings, op);
+    cl->rec_buf->ops.push_back(op);
+}
+
+void cmd_record_execute_indirect(MendozaCommandListX* cl,
+                                 void* pSig,
+                                 UINT max_count,
+                                 void* pArg,
+                                 UINT64 arg_off,
+                                 void* pCnt,
+                                 UINT64 cnt_off) {
+    if (!cl || !cl->rec_buf || max_count == 0 || !pArg) return;
+
+    uint64_t arg_va = 0;
+    if (is_mendoza_com_obj(pArg)) {
+        auto* r = static_cast<MendozaResourceX*>(pArg);
+        if (r->kind == ComObjKind::Resource) arg_va = r->gpu_va;
+    }
+    if (!arg_va) return;
+
+    uint64_t cnt_va = 0;
+    if (pCnt && is_mendoza_com_obj(pCnt)) {
+        auto* r = static_cast<MendozaResourceX*>(pCnt);
+        if (r->kind == ComObjKind::Resource) cnt_va = r->gpu_va;
+    }
+
+    IndirectExecKind kind = IndirectExecKind::Unknown;
+    bool has_roots = false;
+    uint32_t stride = 0;
+    uint32_t exec_off = 0;
+    if (pSig && is_mendoza_com_obj(pSig)) {
+        auto* sig = static_cast<MendozaCommandSignatureX*>(pSig);
+        if (sig->kind == ComObjKind::CommandSignature) {
+            kind = sig->exec_kind;
+            has_roots = sig->has_root_args;
+            stride = sig->byte_stride;
+            exec_off = sig->exec_arg_offset;
+        }
+    }
+
+    std::lock_guard lk(cl->rec_buf->mtx);
+    if (cl->rec_buf->ops.size() >= kMaxOpsPerCmdList) return;
+
+    RecordedOp op{};
+    op.kind = RecordedOpKind::ExecuteIndirect;
+    op.pso_key = cl->rec_buf->current_pso_key;
+    op.is_compute = cl->rec_buf->current_is_compute;
+    op.is_mesh = cl->rec_buf->current_is_mesh;
+    if (kind == IndirectExecKind::Unknown) {
+        if (op.is_compute) kind = IndirectExecKind::Dispatch;
+        else if (op.is_mesh) kind = IndirectExecKind::DispatchMesh;
+        else kind = IndirectExecKind::Draw;
+    }
+    op.indirect_kind = kind;
+    op.indirect_has_roots = has_roots;
+    op.indirect_stride = stride;
+    op.indirect_exec_off = exec_off;
+    op.indirect_max_count = max_count;
+    op.indirect_arg_va = arg_va;
+    op.indirect_arg_off = arg_off;
+    op.indirect_cnt_va = cnt_va;
+    op.indirect_cnt_off = cnt_off;
+
+    if (kind == IndirectExecKind::Dispatch) {
+        std::memcpy(op.consts, cl->rec_buf->cs_consts, sizeof(op.consts));
+        snapshot_root_bindings(cl->rec_buf->cs_root_bindings, op);
+    } else {
+        op.topo = cl->rec_buf->topology;
+        op.num_rtvs = cl->rec_buf->num_rtvs;
+        std::memcpy(op.rtvs, cl->rec_buf->rtvs, sizeof(op.rtvs));
+        op.has_dsv = cl->rec_buf->has_dsv;
+        op.dsv = cl->rec_buf->dsv;
+        op.vp = cl->rec_buf->viewport;
+        op.has_vp = cl->rec_buf->has_viewport;
+        op.sc = cl->rec_buf->scissor;
+        op.has_sc = cl->rec_buf->has_scissor;
+        op.ibv = cl->rec_buf->ibv;
+        op.vbv_mask = cl->rec_buf->vbv_mask;
+        std::memcpy(op.vbvs, cl->rec_buf->vbvs, sizeof(op.vbvs));
+        std::memcpy(op.consts, cl->rec_buf->gfx_consts, sizeof(op.consts));
+        snapshot_root_bindings(cl->rec_buf->gfx_root_bindings, op);
+    }
+    cl->rec_buf->ops.push_back(op);
+}
+
+} // namespace mendoza::gpu
