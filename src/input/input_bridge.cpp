@@ -520,6 +520,11 @@ void InputBridge::poll_kbm_locked(bool allow_keys, bool allow_mouse, uint64_t pr
         const char* env = std::getenv("MENDOZA_TEST_ONBOARDING");
         return env && (env[0] == '1' || env[0] == 't' || env[0] == 'T');
     }();
+    // Subtitles are toggled in the SUBTITULOS screen with D-pad Right (A only confirms/continues).
+    static const bool test_subtitles = []() {
+        const char* env = std::getenv("MENDOZA_TEST_SUBTITLES");
+        return env && (env[0] == '1' || env[0] == 't' || env[0] == 'T');
+    }();
     if (test_onboarding) {
         static uint64_t bink_max_seq = 0;
         static uint64_t bink_last_change_frame = 0;
@@ -555,10 +560,11 @@ void InputBridge::poll_kbm_locked(bool allow_keys, bool allow_mouse, uint64_t pr
             if (sec <= 35.0) {
                 struct OnbStep { double t0; double t1; uint16_t btn; const char* name; };
                 static const OnbStep kSteps[] = {
-                    {  1.50,  1.95, kXiA,        "1. INTERFAZ DE NAVEGACION" },
-                    {  3.50,  3.95, kXiA,        "2. TAMANO DEL TEXTO" },
-                    {  5.50,  5.95, kXiA,        "3. SUBTITULOS" },
-                    {  7.50,  7.95, kXiA,        "4. BRILLO" },
+                    {  1.50,  1.95, kXiA,          "1. INTERFAZ DE NAVEGACION" },
+                    {  3.50,  3.95, kXiA,          "2. TAMANO DEL TEXTO" },
+                    {  5.50,  5.95, kXiDpadRight,  "3a. SUBTITULOS: activar (Dpad Right)" },
+                    {  6.20,  6.60, kXiA,          "3b. SUBTITULOS: continuar (A)" },
+                    {  7.50,  7.95, kXiA,          "4. BRILLO" },
                     {  9.50,  9.95, kXiA,        "5. TERMINAR CON LA CONFIGURACION?" },
                     { 12.00, 12.45, kXiDpadDown, "AVISOS LEGALES: Copyright -> Fotosensibilidad" },
                     { 20.50, 20.95, kXiDpadDown, "AVISOS LEGALES: Siguiente > (tras espera 7s+)" },
@@ -573,12 +579,16 @@ void InputBridge::poll_kbm_locked(bool allow_keys, bool allow_mouse, uint64_t pr
                 for (size_t si = 0; si < sizeof(kSteps) / sizeof(kSteps[0]); ++si) {
                     const OnbStep& st = kSteps[si];
                     if (sec < st.t0 || sec > st.t1) continue;
+                    if (!test_subtitles && (st.btn & kXiDpadRight)) continue;
                     const bool press_a = (st.btn & kXiA) != 0;
-                    const bool press_d = (st.btn & kXiDpadDown) != 0;
+                    const bool press_d = ((st.btn & kXiDpadDown) != 0) && !(st.btn & kXiDpadRight);
+                    const bool press_r = (st.btn & kXiDpadRight) != 0;
+                    const bool press_any_dpad = (st.btn & (kXiDpadDown | kXiDpadRight)) != 0;
                     if (!step_done[si]) {
                         step_done[si] = true;
-                        spdlog::info("[OnboardingAuto] step '{}' t={:.2f}s frame={} (A={} Dpad={})",
-                                     st.name, sec, present_frame, press_a ? 1 : 0, press_d ? 1 : 0);
+                        spdlog::info("[OnboardingAuto] step '{}' t={:.2f}s frame={} (A={} Dpad={} Right={})",
+                                     st.name, sec, present_frame, press_a ? 1 : 0,
+                                     press_any_dpad ? 1 : 0, press_r ? 1 : 0);
                     }
                     kb_buttons_ |= st.btn;
                 }

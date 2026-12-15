@@ -28,6 +28,34 @@
 namespace mendoza::gpu {
 
 namespace {
+BinkOverlayMode bink_overlay_mode_from_env_impl();
+} // namespace
+
+const char* bink_overlay_mode_name(BinkOverlayMode m) noexcept {
+    switch (m) {
+        case BinkOverlayMode::ForceOff: return "ForceOff";
+        case BinkOverlayMode::ForceOn:  return "ForceOn";
+        default:                        return "Auto";
+    }
+}
+
+BinkOverlayMode bink_overlay_mode_from_env() noexcept {
+    return bink_overlay_mode_from_env_impl();
+}
+
+bool bink_overlay_replacing_swapchain() noexcept {
+    return Dx12BinkOverlay::instance().bink_replacing();
+}
+
+void Dx12BinkOverlay::cycle_bink_mode() {
+    const uint8_t cur = bink_mode_.load(std::memory_order_relaxed);
+    const uint8_t nxt = static_cast<uint8_t>((static_cast<unsigned>(cur) + 1u) % 3u);
+    bink_mode_.store(nxt, std::memory_order_relaxed);
+    spdlog::info("[Dx12BinkOverlay] BinkOverlayMode -> {}",
+                 bink_overlay_mode_name(static_cast<BinkOverlayMode>(nxt)));
+}
+
+namespace {
 
 template <typename T>
 void safe_release(T*& ptr) {
@@ -49,6 +77,15 @@ bool env_flag(const char* name, bool def_val) {
     const char* v = std::getenv(name);
     if (!v || v[0] == '\0') return def_val;
     return v[0] == '1' || v[0] == 't' || v[0] == 'T' || v[0] == 'y' || v[0] == 'Y';
+}
+
+BinkOverlayMode bink_overlay_mode_from_env_impl() {
+    const char* v = std::getenv("MENDOZA_BINK_OVERLAY_MODE");
+    if (!v || v[0] == '\0') return BinkOverlayMode::Auto;
+    if (v[0] == 'o' || v[0] == 'O') {
+        return (v[1] == 'f' || v[1] == 'F') ? BinkOverlayMode::ForceOff : BinkOverlayMode::ForceOn;
+    }
+    return BinkOverlayMode::Auto;
 }
 
 // Separate SEH helper with no C++ unwind objects in scope
@@ -368,6 +405,9 @@ bool Dx12BinkOverlay::initialize() {
     show_overlay_ = env_flag("MENDOZA_OVERLAY", true);
     verify_enabled_ = env_flag("MENDOZA_VERIFY_BACKBUFFER", true);
     sync_interval_ = env_flag("MENDOZA_VSYNC", true) ? 1u : 0u;
+    bink_mode_.store(static_cast<uint8_t>(bink_overlay_mode_from_env()), std::memory_order_relaxed);
+    spdlog::info("[Dx12BinkOverlay] BinkOverlayMode inicial -> {} (env MENDOZA_BINK_OVERLAY_MODE, F2 rota)",
+                 bink_overlay_mode_name(bink_mode()));
 
     // Create shared shader-visible CBV_SRV_UAV heap (slots 0..2 Bink2, slots 3..63 ImGui)
     D3D12_DESCRIPTOR_HEAP_DESC hd{};
@@ -650,6 +690,8 @@ void Dx12BinkOverlay::pump_sdl_events(uint64_t present_frame) {
         } else if (ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat) {
             if (ev.key.scancode == SDL_SCANCODE_F1) {
                 show_overlay_ = !show_overlay_;
+            } else if (ev.key.scancode == SDL_SCANCODE_F2) {
+                cycle_bink_mode();
             } else if (ev.key.scancode == SDL_SCANCODE_F12) {
                 spdlog::info("[Dx12BinkOverlay] F12 pressed (RenderDoc api_loaded={})",
                              mendoza::diagnostics::rdoc::api_loaded());
@@ -737,9 +779,31 @@ bool Dx12BinkOverlay::render_and_present(uint64_t present_frame,
     const float bg_col[4] = {0.043f, 0.055f, 0.078f, 1.0f};
     cmd->ClearRenderTargetView(rtv, bg_col, 0, nullptr);
 
-    // Query active Bink2 CPU planes
+    // v0.11 Ronda 1: discriminador FMV fullscreen vs TV in-world (pre-skip).
+    // in_active_3d_world usa draws ya consumidos este frame (antes de skip).
+    const bool in_3d_world_now = (dx12_draws >= 500u);
+    mendoza::bink::BinkCandidates bcand{};
+    const bool has_cand = mendoza::bink::get_bink_candidates(in_3d_world_now, bcand);
+    bink_suppressed_count_ = bcand.suppressed_inworld_count;
+    bink_suppressed_w_     = bcand.suppressed_w;
+    bink_suppressed_h_     = bcand.suppressed_h;
     mendoza::bink::BinkFramePlaneInfo bink{};
-    const bool has_bink = mendoza::bink::get_active_frame_planes(bink) &&
+    bool show_bink = false;
+    {
+        const BinkOverlayMode mode = bink_mode();
+        if (mode != BinkOverlayMode::ForceOff && has_cand) {
+            if (mode == BinkOverlayMode::ForceOn) {
+                // ForceOn: dibuja el activo principal (mayor area) aunque sea TV.
+                show_bink = bcand.has_any;
+                if (show_bink) bink = bcand.any;
+            } else {
+                // Auto: solo FMV calificado sustituye el swapchain.
+                show_bink = bcand.has_fmv;
+                if (show_bink) bink = bcand.fmv;
+            }
+        }
+    }
+    const bool has_bink = show_bink &&
                           bink.active && !bink.paused &&
                           bink.y_ptr && bink.cr_ptr && bink.cb_ptr &&
                           bink.y_w > 0 && bink.y_h > 0 && bink.c_w > 0 && bink.c_h > 0;
@@ -798,6 +862,8 @@ bool Dx12BinkOverlay::render_and_present(uint64_t present_frame,
 
     const bool bink_just_changed = (bink_drawn != last_bink_active_);
     last_bink_active_ = bink_drawn;
+    // Candado v0.11: replacing solo si dibujo FMV real (Auto/ForceOn calificado).
+    bink_replacing_.store(bink_drawn, std::memory_order_relaxed);
 
     out_bink_active = bink_drawn;
     out_guest_blitted = guest_blitted;
@@ -816,6 +882,10 @@ bool Dx12BinkOverlay::render_and_present(uint64_t present_frame,
     st.bink_decode_seq = bink.decode_seq;
     st.bink_w = out_bink_w;
     st.bink_h = out_bink_h;
+    st.bink_mode = static_cast<uint8_t>(bink_mode());
+    st.bink_suppressed_count = bink_suppressed_count_;
+    st.bink_suppressed_w     = bink_suppressed_w_;
+    st.bink_suppressed_h     = bink_suppressed_h_;
     st.bink_active = bink_drawn;
     st.guest_blitted = guest_blitted;
     st.iat_hooks = iat_hooks_.load(std::memory_order_relaxed);

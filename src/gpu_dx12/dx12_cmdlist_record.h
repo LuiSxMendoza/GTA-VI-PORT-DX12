@@ -14,8 +14,9 @@
 
 namespace mendoza::gpu {
 
-constexpr uint32_t kMaxOpsPerCmdList = 2048u;
+constexpr uint32_t kMaxOpsPerCmdList = 8192u;
 constexpr uint32_t kMaxRecordedRootBindings = 16u;
+constexpr uint8_t kMaxClearRects = 8u;
 
 enum class RecordedRootKind : uint8_t {
     None  = 0,
@@ -40,6 +41,9 @@ enum class RecordedOpKind : uint8_t {
     Dispatch        = 4,
     DispatchMesh    = 5,
     ExecuteIndirect = 6,
+    DiscardResource = 7,
+    CopyTextureRegion = 8,
+    CopyResource    = 9,
 };
 
 struct RecordedOp {
@@ -84,6 +88,35 @@ struct RecordedOp {
     uint16_t                 vbv_mask = 0;
     uint32_t                 consts[32]{};
     RecordedRootBinding      root_bindings[kMaxRecordedRootBindings]{};
+    // v0.11 E2: Clear rects por valor (0 = full clear; >8 tambien degrada a full en grabacion)
+    uint8_t                  num_clear_rects = 0;
+    D3D12_RECT               clear_rects[kMaxClearRects]{};
+    // v0.11 E2/E3: DiscardResource / Copy observados (solo captura, ejecucion CPU intacta)
+    uint64_t                 res_va = 0;
+    uint64_t                 src_va = 0;
+    uint64_t                 dst_va = 0;
+    uint32_t                 res_w = 0;
+    uint32_t                 res_h = 0;
+    uint32_t                 res_fmt = 0;
+    uint32_t                 src_w = 0;
+    uint32_t                 src_h = 0;
+    uint32_t                 dst_w = 0;
+    uint32_t                 dst_h = 0;
+    uint32_t                 src_fmt = 0;
+    uint32_t                 dst_fmt = 0;
+    bool                     res_is_rt = false;
+    bool                     has_region = false;
+    bool                     from_x_slot = false;
+    // v0.11 R2: copias GPU->GPU nativas grabadas por valor (jamás punteros guest).
+    D3D12_TEXTURE_COPY_TYPE  dst_copy_type   = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    D3D12_TEXTURE_COPY_TYPE  src_copy_type   = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    uint32_t                 dst_subresource = 0;
+    uint32_t                 src_subresource = 0;
+    uint32_t                 dst_x = 0;
+    uint32_t                 dst_y = 0;
+    uint32_t                 dst_z = 0;
+    bool                     has_src_box = false;
+    D3D12_BOX                src_box{};
 };
 
 struct GuestCmdRecordBuffer {

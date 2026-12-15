@@ -69,6 +69,7 @@ struct XboxPsoInfo {
     bool     is_xbox_native = false;
     bool     is_compute     = false;
     bool     is_mesh        = false;
+    bool     is_rectlist_vs = false;
     uint64_t root_signature = 0;
     XboxShaderStageInfo vs{};
     XboxShaderStageInfo ms{};
@@ -110,6 +111,7 @@ struct Rdna2Instruction {
     // Encoding-specific metadata (EXP target/compr/done, VINTRP attr/chan, SMEM offset/base, MIMG dmask)
     uint32_t      extra0       = 0;
     uint32_t      extra1       = 0;
+    bool          is_sdwa      = false;
 };
 
 struct Rdna2DecodedProgram {

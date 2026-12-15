@@ -77,12 +77,34 @@ void cmd_record_ia_set_vertex_buffers(MendozaCommandListX* cl,
                                       const D3D12_VERTEX_BUFFER_VIEW* views);
 void cmd_record_clear_rtv(MendozaCommandListX* cl,
                           D3D12_CPU_DESCRIPTOR_HANDLE rtv,
-                          const FLOAT color[4]);
+                          const FLOAT color[4],
+                          UINT num_rects = 0,
+                          const D3D12_RECT* p_rects = nullptr);
+void cmd_record_discard_resource(MendozaCommandListX* cl, void* p_resource,
+                                 UINT num_regions, const D3D12_SUBRESOURCE_FOOTPRINT* p_regions);
+// v0.11 R2: copias GPU->GPU nativas grabadas por valor (jamás punteros guest).
+void cmd_record_copy_texture_region_gpu(MendozaCommandListX* cl,
+                                        void* p_dst_res, uint64_t dst_base_va,
+                                        D3D12_TEXTURE_COPY_TYPE dst_type, uint32_t dst_subresource,
+                                        UINT dst_x, UINT dst_y, UINT dst_z,
+                                        void* p_src_res, uint64_t src_base_va,
+                                        D3D12_TEXTURE_COPY_TYPE src_type, uint32_t src_subresource,
+                                        bool has_src_box, const D3D12_BOX& src_box);
+void cmd_record_copy_resource_gpu(MendozaCommandListX* cl, void* p_dst_res, void* p_src_res,
+                                  uint64_t dst_base_va, uint64_t src_base_va);
+uint64_t get_record_ops_truncated();
 void cmd_record_clear_dsv(MendozaCommandListX* cl,
                           D3D12_CPU_DESCRIPTOR_HANDLE dsv,
                           D3D12_CLEAR_FLAGS flags,
                           FLOAT depth,
                           UINT8 stencil);
+void cmd_record_clear_dsv_rects(MendozaCommandListX* cl,
+                                D3D12_CPU_DESCRIPTOR_HANDLE dsv,
+                                D3D12_CLEAR_FLAGS flags,
+                                FLOAT depth,
+                                UINT8 stencil,
+                                UINT num_rects,
+                                const D3D12_RECT* p_rects);
 void cmd_record_draw_instanced(MendozaCommandListX* cl,
                                UINT vertex_count,
                                UINT instance_count,
@@ -116,13 +138,27 @@ struct Dx12ExecStats {
     uint64_t mesh_draws_stubbed    = 0;
     uint64_t detile_flushes_total  = 0;
     uint64_t invalid_guest_descs   = 0;
+    // v0.11 E2: descartes exactos de clears + truncamientos de grabacion.
+    uint64_t clr_drop_bad_desc = 0;
+    uint64_t clr_drop_ops_cap  = 0;
+    uint64_t clr_drop_rtv_cap  = 0;
+    uint64_t clr_drop_dsv_cap  = 0;
+    uint64_t clr_drop_no_va    = 0;
+    uint64_t clr_drop_no_nat   = 0;
+    uint64_t clr_drop_no_flag  = 0;
+    uint64_t clr_drop_bad_fmt  = 0;
+    uint64_t ops_truncated     = 0;
+    // v0.11 R2: copias GPU->GPU nativas ejecutadas / omitidas.
+    uint64_t gpu_copy_res_exec = 0;
+    uint64_t gpu_copy_tex_exec = 0;
+    uint64_t gpu_copy_skipped  = 0;
 };
 
 class Dx12CommandExecutor {
 public:
     static constexpr uint32_t kSlotsInFlight = 3;
-    static constexpr uint32_t kRtvHeapCap    = 1024;
-    static constexpr uint32_t kDsvHeapCap    = 256;
+    static constexpr uint32_t kRtvHeapCap    = 6144;
+    static constexpr uint32_t kDsvHeapCap    = 3072;
 
     static Dx12CommandExecutor& instance();
 
@@ -138,6 +174,8 @@ public:
 
     /// Read and reset per-frame executed native DX12 draw/dispatch counter.
     uint32_t consume_frame_dx12_draws();
+    /// Read and reset per-frame mesh dispatch counter (RenderPassGraph trigger).
+    [[nodiscard]] uint32_t consume_frame_mesh_dispatches();
 
 struct Dx12ExecBatchSubTimes {
     uint64_t total_us     = 0;
@@ -243,6 +281,7 @@ private:
     ID3D12Resource*            dummy_cbv_buf_  = nullptr;
 
     std::atomic<uint32_t> frame_dx12_draws_{0};
+    std::atomic<uint32_t> frame_mesh_dispatches_{0};
     std::atomic<uint64_t> frame_exec_batch_us_{0};
     std::atomic<uint64_t> frame_exec_detile_us_{0};
     std::atomic<uint64_t> frame_exec_wait_us_{0};
@@ -259,6 +298,17 @@ private:
     std::atomic<uint64_t> mesh_draws_stubbed_{0};
     std::atomic<uint64_t> detile_flushes_total_{0};
     std::atomic<uint64_t> invalid_guest_descs_{0};
+    std::atomic<uint64_t> clr_drop_bad_desc_{0};
+    std::atomic<uint64_t> clr_drop_ops_cap_{0};
+    std::atomic<uint64_t> clr_drop_rtv_cap_{0};
+    std::atomic<uint64_t> clr_drop_dsv_cap_{0};
+    std::atomic<uint64_t> clr_drop_no_va_{0};
+    std::atomic<uint64_t> clr_drop_no_nat_{0};
+    std::atomic<uint64_t> clr_drop_no_flag_{0};
+    std::atomic<uint64_t> clr_drop_bad_fmt_{0};
+    std::atomic<uint64_t> gpu_copy_res_exec_{0};
+    std::atomic<uint64_t> gpu_copy_tex_exec_{0};
+    std::atomic<uint64_t> gpu_copy_skipped_{0};
 };
 
 } // namespace mendoza::gpu

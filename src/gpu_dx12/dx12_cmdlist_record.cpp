@@ -3,11 +3,47 @@
 // ============================================================================
 
 #include "dx12_cmdlist_record.h"
+#include "dx12_pipeline.h"
 
 #include <algorithm>
+#include <atomic>
+#include <cstdio>
 #include <cstring>
+#include <sstream>
 
 namespace mendoza::gpu {
+
+namespace {
+// v0.11 E2: contador global de truncamientos por cap (verificado en [Dx12M3]).
+std::atomic<uint64_t> g_ops_truncated{0};
+
+bool push_op_checked(GuestCmdRecordBuffer* buf, const RecordedOp& op) {
+    if (buf->ops.size() >= kMaxOpsPerCmdList) {
+        g_ops_truncated.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    buf->ops.push_back(op);
+    return true;
+}
+
+bool res_info(void* p, uint64_t& va, uint32_t& w, uint32_t& h, uint32_t& fmt, bool& is_rt) {
+    va = 0; w = 0; h = 0; fmt = 0; is_rt = false;
+    if (!p || !is_mendoza_com_obj(p)) return false;
+    const auto* r = static_cast<const MendozaResourceX*>(p);
+    if (r->kind != ComObjKind::Resource) return false;
+    va = r->gpu_va;
+    w = static_cast<uint32_t>(r->desc.Width);
+    h = r->desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D ? r->desc.Height : 0u;
+    fmt = static_cast<uint32_t>(r->desc.Format);
+    is_rt = (r->desc.Flags &
+             (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) != 0;
+    return true;
+}
+} // namespace
+
+uint64_t get_record_ops_truncated() {
+    return g_ops_truncated.load(std::memory_order_relaxed);
+}
 
 GuestCmdRecordBuffer* create_guest_cmd_record_buffer() {
     auto* b = new GuestCmdRecordBuffer();
@@ -324,7 +360,9 @@ void cmd_record_ia_set_vertex_buffers(MendozaCommandListX* cl,
 
 void cmd_record_clear_rtv(MendozaCommandListX* cl,
                           D3D12_CPU_DESCRIPTOR_HANDLE rtv,
-                          const FLOAT color[4]) {
+                          const FLOAT color[4],
+                          UINT num_rects,
+                          const D3D12_RECT* p_rects) {
     if (!cl || !cl->rec_buf) return;
     MendozaGuestDesc d{};
     if (!read_guest_desc32(rtv.ptr, d)) return;
@@ -336,11 +374,98 @@ void cmd_record_clear_rtv(MendozaCommandListX* cl,
     if (color && com_is_mem_readable(color, sizeof(FLOAT) * 4u)) {
         std::memcpy(op.clear_color, color, sizeof(FLOAT) * 4u);
     }
+    // v0.11 E2: rects por valor (cap 8; ilegible o >cap -> full clear seguro).
+    if (num_rects > 0 && p_rects && num_rects <= kMaxClearRects &&
+        com_is_mem_readable(p_rects, sizeof(D3D12_RECT) * num_rects)) {
+        std::memcpy(op.clear_rects, p_rects, sizeof(D3D12_RECT) * num_rects);
+        op.num_clear_rects = static_cast<uint8_t>(num_rects);
+    }
 
     std::lock_guard lk(cl->rec_buf->mtx);
-    if (cl->rec_buf->ops.size() < kMaxOpsPerCmdList) {
-        cl->rec_buf->ops.push_back(op);
+    push_op_checked(cl->rec_buf, op);
+}
+
+void cmd_record_clear_dsv_rects(MendozaCommandListX* cl,
+                                D3D12_CPU_DESCRIPTOR_HANDLE dsv,
+                                D3D12_CLEAR_FLAGS flags,
+                                FLOAT depth,
+                                UINT8 stencil,
+                                UINT num_rects,
+                                const D3D12_RECT* p_rects) {
+    if (!cl || !cl->rec_buf) return;
+    MendozaGuestDesc d{};
+    if (!read_guest_desc32(dsv.ptr, d)) return;
+
+    RecordedOp op{};
+    op.kind = RecordedOpKind::ClearDsv;
+    op.has_dsv = true;
+    op.dsv = d;
+    op.dsv_flags = flags;
+    op.clear_depth = depth;
+    op.dsv_stencil = stencil;
+    if (num_rects > 0 && p_rects && num_rects <= kMaxClearRects &&
+        com_is_mem_readable(p_rects, sizeof(D3D12_RECT) * num_rects)) {
+        std::memcpy(op.clear_rects, p_rects, sizeof(D3D12_RECT) * num_rects);
+        op.num_clear_rects = static_cast<uint8_t>(num_rects);
     }
+
+    std::lock_guard lk(cl->rec_buf->mtx);
+    push_op_checked(cl->rec_buf, op);
+}
+
+void cmd_record_discard_resource(MendozaCommandListX* cl, void* p_resource,
+                                 UINT num_regions, const D3D12_SUBRESOURCE_FOOTPRINT* /*p_regions*/) {
+    if (!cl || !cl->rec_buf || !p_resource) return;
+    RecordedOp op{};
+    op.kind = RecordedOpKind::DiscardResource;
+    op.has_region = (num_regions > 0);
+    res_info(p_resource, op.res_va, op.res_w, op.res_h, op.res_fmt, op.res_is_rt);
+    std::lock_guard lk(cl->rec_buf->mtx);
+    push_op_checked(cl->rec_buf, op);
+}
+
+void cmd_record_copy_texture_region_gpu(MendozaCommandListX* cl,
+                                        void* p_dst_res, uint64_t dst_base_va,
+                                        D3D12_TEXTURE_COPY_TYPE dst_type, uint32_t dst_subresource,
+                                        UINT dst_x, UINT dst_y, UINT dst_z,
+                                        void* p_src_res, uint64_t src_base_va,
+                                        D3D12_TEXTURE_COPY_TYPE src_type, uint32_t src_subresource,
+                                        bool has_src_box, const D3D12_BOX& src_box) {
+    if (!cl || !cl->rec_buf) return;
+    RecordedOp op{};
+    op.kind = RecordedOpKind::CopyTextureRegion;
+    op.from_x_slot = true;
+    bool dummy_rt = false;
+    res_info(p_dst_res, op.dst_va, op.dst_w, op.dst_h, op.dst_fmt, dummy_rt);
+    res_info(p_src_res, op.src_va, op.src_w, op.src_h, op.src_fmt, dummy_rt);
+    if (dst_base_va != 0) op.dst_va = dst_base_va;
+    if (src_base_va != 0) op.src_va = src_base_va;
+    op.dst_copy_type   = dst_type;
+    op.src_copy_type   = src_type;
+    op.dst_subresource = dst_subresource;
+    op.src_subresource = src_subresource;
+    op.dst_x = dst_x;
+    op.dst_y = dst_y;
+    op.dst_z = dst_z;
+    op.has_src_box = has_src_box;
+    if (has_src_box) op.src_box = src_box;
+    std::lock_guard lk(cl->rec_buf->mtx);
+    push_op_checked(cl->rec_buf, op);
+}
+
+void cmd_record_copy_resource_gpu(MendozaCommandListX* cl, void* p_dst_res, void* p_src_res,
+                                  uint64_t dst_base_va, uint64_t src_base_va) {
+    if (!cl || !cl->rec_buf) return;
+    RecordedOp op{};
+    op.kind = RecordedOpKind::CopyResource;
+    op.from_x_slot = true;
+    bool dummy_rt = false;
+    res_info(p_dst_res, op.dst_va, op.dst_w, op.dst_h, op.dst_fmt, dummy_rt);
+    res_info(p_src_res, op.src_va, op.src_w, op.src_h, op.src_fmt, dummy_rt);
+    if (dst_base_va != 0) op.dst_va = dst_base_va;
+    if (src_base_va != 0) op.src_va = src_base_va;
+    std::lock_guard lk(cl->rec_buf->mtx);
+    push_op_checked(cl->rec_buf, op);
 }
 
 void cmd_record_clear_dsv(MendozaCommandListX* cl,
@@ -361,9 +486,7 @@ void cmd_record_clear_dsv(MendozaCommandListX* cl,
     op.dsv_stencil = stencil;
 
     std::lock_guard lk(cl->rec_buf->mtx);
-    if (cl->rec_buf->ops.size() < kMaxOpsPerCmdList) {
-        cl->rec_buf->ops.push_back(op);
-    }
+    push_op_checked(cl->rec_buf, op);
 }
 
 void cmd_record_draw_instanced(MendozaCommandListX* cl,
@@ -373,7 +496,7 @@ void cmd_record_draw_instanced(MendozaCommandListX* cl,
                                UINT start_instance) {
     if (!cl || !cl->rec_buf || vertex_count == 0 || instance_count == 0) return;
     std::lock_guard lk(cl->rec_buf->mtx);
-    if (cl->rec_buf->ops.size() >= kMaxOpsPerCmdList) return;
+    if (cl->rec_buf->ops.size() >= kMaxOpsPerCmdList) { g_ops_truncated.fetch_add(1, std::memory_order_relaxed); return; }
 
     RecordedOp op{};
     op.kind = RecordedOpKind::Draw;
@@ -408,7 +531,7 @@ void cmd_record_draw_indexed_instanced(MendozaCommandListX* cl,
                                        UINT start_instance) {
     if (!cl || !cl->rec_buf || index_count == 0 || instance_count == 0) return;
     std::lock_guard lk(cl->rec_buf->mtx);
-    if (cl->rec_buf->ops.size() >= kMaxOpsPerCmdList) return;
+    if (cl->rec_buf->ops.size() >= kMaxOpsPerCmdList) { g_ops_truncated.fetch_add(1, std::memory_order_relaxed); return; }
 
     RecordedOp op{};
     op.kind = RecordedOpKind::Draw;
@@ -440,7 +563,7 @@ void cmd_record_draw_indexed_instanced(MendozaCommandListX* cl,
 void cmd_record_dispatch(MendozaCommandListX* cl, UINT gx, UINT gy, UINT gz) {
     if (!cl || !cl->rec_buf || gx == 0 || gy == 0 || gz == 0) return;
     std::lock_guard lk(cl->rec_buf->mtx);
-    if (cl->rec_buf->ops.size() >= kMaxOpsPerCmdList) return;
+    if (cl->rec_buf->ops.size() >= kMaxOpsPerCmdList) { g_ops_truncated.fetch_add(1, std::memory_order_relaxed); return; }
 
     RecordedOp op{};
     op.kind = RecordedOpKind::Dispatch;
@@ -456,7 +579,7 @@ void cmd_record_dispatch(MendozaCommandListX* cl, UINT gx, UINT gy, UINT gz) {
 void cmd_record_dispatch_mesh(MendozaCommandListX* cl, UINT gx, UINT gy, UINT gz) {
     if (!cl || !cl->rec_buf || gx == 0 || gy == 0 || gz == 0) return;
     std::lock_guard lk(cl->rec_buf->mtx);
-    if (cl->rec_buf->ops.size() >= kMaxOpsPerCmdList) return;
+    if (cl->rec_buf->ops.size() >= kMaxOpsPerCmdList) { g_ops_truncated.fetch_add(1, std::memory_order_relaxed); return; }
 
     RecordedOp op{};
     op.kind = RecordedOpKind::DispatchMesh;
@@ -515,7 +638,7 @@ void cmd_record_execute_indirect(MendozaCommandListX* cl,
     }
 
     std::lock_guard lk(cl->rec_buf->mtx);
-    if (cl->rec_buf->ops.size() >= kMaxOpsPerCmdList) return;
+    if (cl->rec_buf->ops.size() >= kMaxOpsPerCmdList) { g_ops_truncated.fetch_add(1, std::memory_order_relaxed); return; }
 
     RecordedOp op{};
     op.kind = RecordedOpKind::ExecuteIndirect;

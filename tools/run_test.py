@@ -808,6 +808,153 @@ def _foreground_watcher(stop_event: threading.Event, target_exe: str = "game_sca
         pass
 
 
+def _subtitle_band_metrics(png_path: Path) -> dict[str, Any] | None:
+    """Bottom-band subtitle metrics for one verify_frame PNG (no PIL/numpy).
+
+    Band: y in [0.82H, 0.97H), x in [0, 0.75W) (left-of-center, where the
+    in-game subtitle/dialogue strip sits; excludes CONTINUAR/VOLVER prompts).
+    core_pct = % of band pixels with luminance >= 200 (solid text strokes).
+    mid_pct  = % with luminance in [80, 200) (aa/ghost edges). Overlapped
+    (double-drawn) text inflates mid relative to core -> mid/core ratio.
+    Returns None if the file cannot be decoded (Windows GDI+ via ctypes).
+    """
+    if sys.platform != "win32":
+        return None
+    try:
+        return _subtitle_band_metrics_gdiplus(png_path)
+    except Exception:
+        return None
+
+
+def _subtitle_band_metrics_gdiplus(png_path: Path) -> dict[str, Any]:
+    class _StartupInput(ctypes.Structure):
+        _fields_ = [
+            ("Version", ctypes.c_uint32),
+            ("DebugEventCallback", ctypes.c_void_p),
+            ("SuppressBackgroundThread", ctypes.c_uint32),
+            ("SuppressExternalCodecs", ctypes.c_uint32),
+        ]
+
+    class _Rect(ctypes.Structure):
+        _fields_ = [("X", ctypes.c_int), ("Y", ctypes.c_int),
+                    ("Width", ctypes.c_int), ("Height", ctypes.c_int)]
+
+    class _BitmapData(ctypes.Structure):
+        _fields_ = [
+            ("Width", ctypes.c_uint), ("Height", ctypes.c_uint),
+            ("Stride", ctypes.c_int), ("Scan0", ctypes.c_void_p),
+            ("Reserved", ctypes.c_uint), ("Pad", ctypes.c_uint),
+        ]
+
+    gdiplus = ctypes.windll.gdiplus
+    token = ctypes.c_void_p()
+    startup = _StartupInput(1, None, 0, 0)
+    if gdiplus.GdiplusStartup(ctypes.byref(token), ctypes.byref(startup), None) != 0:
+        raise OSError("GdiplusStartup failed")
+    bitmap = ctypes.c_void_p()
+    try:
+        if gdiplus.GdipCreateBitmapFromFile(ctypes.c_wchar_p(str(png_path)), ctypes.byref(bitmap)) != 0:
+            raise OSError("GdipCreateBitmapFromFile failed")
+        w = ctypes.c_uint()
+        h = ctypes.c_uint()
+        if gdiplus.GdipGetImageWidth(bitmap, ctypes.byref(w)) != 0:
+            raise OSError("GdipGetImageWidth failed")
+        if gdiplus.GdipGetImageHeight(bitmap, ctypes.byref(h)) != 0:
+            raise OSError("GdipGetImageHeight failed")
+        width, height = int(w.value), int(h.value)
+        rect = _Rect(0, 0, width, height)
+        bd = _BitmapData()
+        if gdiplus.GdipBitmapLockBits(bitmap, ctypes.byref(rect), 1, 0x0026200A, ctypes.byref(bd)) != 0:
+            raise OSError("GdipBitmapLockBits failed")
+        try:
+            stride = int(bd.Stride)
+            nbytes = abs(stride) * height
+            if stride < 0:
+                base = bd.Scan0 + stride * (height - 1)
+                flip = True
+            else:
+                base = bd.Scan0
+                flip = False
+            buf = (ctypes.c_ubyte * nbytes).from_address(base)
+            data = bytes(buf)
+        finally:
+            gdiplus.GdipBitmapUnlockBits(bitmap, ctypes.byref(bd))
+    finally:
+        if bitmap:
+            gdiplus.GdipDisposeImage(bitmap)
+        gdiplus.GdiplusShutdown(token)
+
+    y0 = int(height * 0.82)
+    y1 = max(y0 + 1, int(height * 0.97))
+    x0 = 0
+    x1 = max(1, int(width * 0.75))
+    core = 0
+    mid = 0
+    total = 0
+    abs_stride = abs(stride)
+    for yy in range(y0, y1):
+        row = height - 1 - yy if flip else yy
+        row_base = row * abs_stride
+        for xx in range(x0, x1):
+            idx = row_base + xx * 4
+            b = data[idx]
+            g = data[idx + 1]
+            r = data[idx + 2]
+            lum = 0.2126 * r + 0.7152 * g + 0.0722 * b
+            # Exclude the known P1 solid-green background RGB(0,231,0): its
+            # luminance (~165) would otherwise count as "mid" ghost pixels.
+            if r < 40 and g > 200 and b < 40:
+                continue
+            total += 1
+            if lum >= 200.0:
+                core += 1
+            elif lum >= 80.0:
+                mid += 1
+    if total == 0:
+        raise OSError("empty subtitle band")
+    core_pct = 100.0 * core / total
+    mid_pct = 100.0 * mid / total
+    return {
+        "file": png_path.name,
+        "core_pct": round(core_pct, 4),
+        "mid_pct": round(mid_pct, 4),
+        "mid_over_core": round(mid_pct / core_pct, 3) if core_pct > 0 else None,
+        "has_text": core_pct >= 0.05,
+    }
+
+
+def verify_subtitles(logs_dir: Path, min_frame: int = 2700) -> dict[str, Any]:
+    """Verify subtitles are visible and NOT overlapped in world verify_frames.
+
+    Present: at least one post-onboarding frame (frame >= 2700, i.e. after the
+    setup screens) with solid text pixels (core_pct >= 0.05) in the bottom band.
+    Not overlapped: every such text frame keeps mid_over_core <= 1.5
+    (double-drawn ghost text inflates the mid band). Pre-world setup/Bink frames
+    are excluded: their ghosted UI text would false-positive the overlap check.
+    """
+    frames: list[dict[str, Any]] = []
+    for png in sorted(logs_dir.glob("verify_frame_*.png")):
+        m = _subtitle_band_metrics(png)
+        if m is None:
+            continue
+        m["frame"] = int(png.stem.rsplit("_", 1)[-1])
+        frames.append(m)
+    world_frames = [f for f in frames if f["frame"] >= min_frame]
+    text_frames = [f for f in world_frames if f["has_text"]]
+    overlapped = [f for f in text_frames if (f["mid_over_core"] or 0.0) > 1.5]
+    return {
+        "checked_frames": len(frames),
+        "world_frames_checked": len(world_frames),
+        "min_frame": min_frame,
+        "frames_with_text": len(text_frames),
+        "frames_overlapped": len(overlapped),
+        "present": len(text_frames) >= 1,
+        "overlapped_files": [f["file"] for f in overlapped],
+        "worst_mid_over_core": max((f["mid_over_core"] or 0.0) for f in text_frames) if text_frames else None,
+        "frames": frames,
+    }
+
+
 def cleanup_logs_dir(logs_dir: Path) -> None:
     """Safely purge previous logs, verify_frame PNGs, and dumps before a test run."""
     if not logs_dir.exists():
@@ -980,6 +1127,7 @@ def main() -> int:
     parser.add_argument("--timeout", type=float, default=None, help="Test timeout in seconds (default: 65, or 90 for --onboarding-to-world).")
     parser.add_argument("--press-a", action="store_true", help="Set MENDOZA_TEST_PRESS_A=1 in environment.")
     parser.add_argument("--onboarding-to-world", action="store_true", help="Set MENDOZA_TEST_ONBOARDING=1 to autonomously traverse Onboarding through CONTINUAR.")
+    parser.add_argument("--subtitles", action="store_true", help="Enable subtitles automatically (D-pad Right on the SUBTITULOS onboarding screen, MENDOZA_TEST_SUBTITLES=1) and verify the bottom band in verify_frame PNGs: >=1 frame with visible subtitle text and no frame with overlapped text (mid/core luminance). Implies onboarding activation only when --onboarding-to-world is also set.")
     parser.add_argument("--renderdoc", action="store_true", help="Launch mendoza_launcher.exe under renderdoccmd capture (--opt-hook-children) and arm the in-app capture at --renderdoc-frame.")
     parser.add_argument("--renderdoc-frame", type=int, default=1200, metavar="N", help="Frame for MENDOZA_RD_CAPTURE_FRAME (default: 1200, right after the 4K Bink2 intro; the 3D gate keeps captures off the loading screen).")
     parser.add_argument("--renderdoc-count", type=int, default=5, metavar="N", help="How many full 3D game frames to capture via StartFrameCapture/EndFrameCapture (MENDOZA_RD_CAPTURE_COUNT, default: 5).")
@@ -1043,6 +1191,8 @@ def main() -> int:
         env["MENDOZA_TEST_PRESS_A"] = "1"
     if args.onboarding_to_world:
         env["MENDOZA_TEST_ONBOARDING"] = "1"
+    if args.subtitles:
+        env["MENDOZA_TEST_SUBTITLES"] = "1"  # D-pad Right on SUBTITULOS (A only continues)
     if args.renderdoc:
         assert rdc_dir is not None
         env["MENDOZA_RD_CAPTURE_FRAME"] = str(args.renderdoc_frame)
@@ -1116,6 +1266,12 @@ def main() -> int:
         early_stop_reason=early_stop_reason,
         resource_telemetry=res_telemetry.summary(),
     )
+
+    if args.subtitles:
+        try:
+            summary["subtitle_check"] = verify_subtitles(LOGS_DIR)
+        except Exception as exc:  # never fail the run because of the visual check
+            summary["subtitle_check"] = {"error": str(exc)}
 
     payload = json.dumps(summary, indent=2, ensure_ascii=False)
     SUMMARY_JSON.write_text(payload + "\n", encoding="utf-8")

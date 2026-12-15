@@ -7,7 +7,9 @@
 #include "dx12_com_wrappers.h"
 
 #include "dx12_cmdlist_draw.h"
+#include "dx12_cmdlist_record.h"
 #include "dx12_memory.h"
+#include "dx12_render_pass_graph.h"
 #include "dx12_resource_tracker.h"
 #include "diagnostics/renderdoc_bridge.h"
 #include "os_vfs/memory_emulation.h"
@@ -35,6 +37,7 @@ std::atomic<uint64_t> g_m2_legacy_barriers{0};
 std::atomic<uint64_t> g_m2_enhanced_barriers{0};
 std::atomic<uint64_t> g_m2_write_value_imm{0};
 std::atomic<uint64_t> g_m2_clear_rtv_dsv{0};
+std::atomic<uint64_t> g_m2_discard_resource{0};
 std::atomic<uint64_t> g_m2_clear_uav{0};
 std::atomic<uint64_t> g_m2_clear_uav_cpu_fills{0};
 std::atomic<uint64_t> g_m2_set_descriptor_heaps{0};
@@ -348,16 +351,83 @@ void __stdcall cmd_copy_buffer_region(void* /*self*/, void* pDst, UINT64 dstOff,
     }
 }
 
-void __stdcall cmd_copy_texture_region(void* /*self*/,
+void __stdcall cmd_copy_texture_region(void* self,
                                        const D3D12_TEXTURE_COPY_LOCATION* pDst,
-                                       UINT /*dstX*/, UINT /*dstY*/, UINT /*dstZ*/,
+                                       UINT dstX, UINT dstY, UINT dstZ,
                                        const D3D12_TEXTURE_COPY_LOCATION* pSrc,
-                                       const D3D12_BOX* /*pSrcBox*/) {
+                                       const D3D12_BOX* pSrcBox) {
     g_m2_copy_texture_region.fetch_add(1, std::memory_order_relaxed);
     if (!pDst || !com_is_mem_readable(pDst, sizeof(*pDst))) return;
     if (!is_mendoza_com_obj(pDst->pResource)) return;
     auto* dst = reinterpret_cast<MendozaResourceX*>(pDst->pResource);
     if (dst->kind != ComObjKind::Resource) return;
+
+    // v0.11 R2: ruta GPU->GPU nativa cuando src ya vive en VRAM y ambos tienen VA.
+    // Se graba la copia por valor (sin punteros guest) para ejecutarla en orden exacto
+    // dentro de Dx12CommandExecutor::execute_guest_command_lists().
+    bool gpu_recorded = false;
+    if (dst->gpu_va != 0 && pSrc && com_is_mem_readable(pSrc, sizeof(*pSrc)) &&
+        is_mendoza_com_obj(pSrc->pResource)) {
+        auto* src = reinterpret_cast<MendozaResourceX*>(pSrc->pResource);
+        const bool copyable_2d =
+            dst->desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
+            src->desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
+            dst->desc.SampleDesc.Count <= 1 && src->desc.SampleDesc.Count <= 1 &&
+            pDst->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX &&
+            pSrc->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        if (copyable_2d && src->kind == ComObjKind::Resource && src != dst && src->gpu_va != 0) {
+            bool box_ok = true;
+            D3D12_BOX src_box{};
+            if (pSrcBox) {
+                if (com_is_mem_readable(pSrcBox, sizeof(*pSrcBox))) {
+                    src_box = *pSrcBox;
+                } else {
+                    box_ok = false;
+                }
+            }
+            auto& tracker = Dx12ResourceTracker::instance();
+            Dx12ResolvedResource srr{}, drr{};
+            if (box_ok && tracker.resolve_va(src->gpu_va, srr) && srr.native_res != nullptr &&
+                tracker.resolve_va(dst->gpu_va, drr) && drr.base_va != 0) {
+                const uint32_t dst_sub = (pDst->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX)
+                    ? pDst->SubresourceIndex : 0u;
+                const uint32_t src_sub = (pSrc->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX)
+                    ? pSrc->SubresourceIndex : 0u;
+                cmd_record_copy_texture_region_gpu(
+                    static_cast<MendozaCommandListX*>(self),
+                    pDst->pResource, drr.base_va, pDst->Type, dst_sub, dstX, dstY, dstZ,
+                    pSrc->pResource, srr.base_va, pSrc->Type, src_sub,
+                    pSrcBox != nullptr, src_box);
+                gpu_recorded = true;
+            }
+        }
+    }
+
+    // Camino CPU intacto solo cuando la copia no se ejecuta en GPU.
+    if (gpu_recorded) return;
+
+    // v0.11 E3: observacion solo durante captura (ejecucion CPU intacta abajo).
+    if (Dx12RenderPassGraph::instance().is_capturing_frame()) {
+        uint64_t dst_va = dst->gpu_va;
+        uint32_t dst_w = static_cast<uint32_t>(dst->desc.Width);
+        uint32_t dst_h = dst->desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+            ? dst->desc.Height : 0u;
+        uint32_t dst_fmt = static_cast<uint32_t>(dst->desc.Format);
+        uint64_t src_va = 0;
+        uint32_t src_w = 0, src_h = 0, src_fmt = 0;
+        if (pSrc && com_is_mem_readable(pSrc, sizeof(*pSrc)) && is_mendoza_com_obj(pSrc->pResource)) {
+            auto* src = reinterpret_cast<MendozaResourceX*>(pSrc->pResource);
+            if (src->kind == ComObjKind::Resource) {
+                src_va = src->gpu_va;
+                src_w = static_cast<uint32_t>(src->desc.Width);
+                src_h = src->desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D ? src->desc.Height : 0u;
+                src_fmt = static_cast<uint32_t>(src->desc.Format);
+            }
+        }
+        Dx12RenderPassGraph::instance().on_copy_observed(true, src_va, dst_va,
+                                                         src_w, src_h, src_fmt,
+                                                         dst_w, dst_h, dst_fmt);
+    }
 
     const bool dst_tiled = (dst->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER);
     if (pSrc && com_is_mem_readable(pSrc, sizeof(*pSrc)) && is_mendoza_com_obj(pSrc->pResource)) {
@@ -393,13 +463,39 @@ void __stdcall cmd_copy_texture_region(void* /*self*/,
     }
 }
 
-void __stdcall cmd_copy_resource(void* /*self*/, void* pDst, void* pSrc) {
+void __stdcall cmd_copy_resource(void* self, void* pDst, void* pSrc) {
     g_m2_copy_resource.fetch_add(1, std::memory_order_relaxed);
     if (!pDst || !pSrc || pDst == pSrc) return;
     if (!is_mendoza_com_obj(pDst) || !is_mendoza_com_obj(pSrc)) return;
     auto* dst = static_cast<MendozaResourceX*>(pDst);
     auto* src = static_cast<MendozaResourceX*>(pSrc);
     if (dst->kind != ComObjKind::Resource || src->kind != ComObjKind::Resource) return;
+
+    // v0.11 R2: si src ya vive en GPU, grabar CopyResource nativo (GPU->GPU) y NO
+    // tocar la RAM del host ni marcar dirty (candado clear_dirty_flag en el ejecutor).
+    bool gpu_recorded = false;
+    if (dst->gpu_va != 0 && src->gpu_va != 0) {
+        auto& tracker = Dx12ResourceTracker::instance();
+        Dx12ResolvedResource srr{}, drr{};
+        if (tracker.resolve_va(src->gpu_va, srr) && srr.native_res != nullptr &&
+            tracker.resolve_va(dst->gpu_va, drr) && drr.base_va != 0) {
+            cmd_record_copy_resource_gpu(static_cast<MendozaCommandListX*>(self), pDst, pSrc,
+                                         drr.base_va, srr.base_va);
+            gpu_recorded = true;
+        }
+    }
+    if (gpu_recorded) return;
+
+    if (Dx12RenderPassGraph::instance().is_capturing_frame()) {
+        Dx12RenderPassGraph::instance().on_copy_observed(
+            false, src->gpu_va, dst->gpu_va,
+            static_cast<uint32_t>(src->desc.Width),
+            src->desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D ? src->desc.Height : 0u,
+            static_cast<uint32_t>(src->desc.Format),
+            static_cast<uint32_t>(dst->desc.Width),
+            dst->desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D ? dst->desc.Height : 0u,
+            static_cast<uint32_t>(dst->desc.Format));
+    }
 
     const uint64_t copy_bytes = (std::min<uint64_t>)(dst->size_bytes, src->size_bytes);
     if (copy_bytes > 0 && copy_bytes <= (64ULL * 1024ULL * 1024ULL) &&
@@ -452,15 +548,24 @@ void __stdcall cmd_set_descriptor_heaps(void* self, UINT numHeaps, void* const* 
 
 void __stdcall cmd_clear_dsv(void* self, D3D12_CPU_DESCRIPTOR_HANDLE dsv,
                              D3D12_CLEAR_FLAGS flags, FLOAT depth, UINT8 stencil,
-                             UINT /*numRects*/, const D3D12_RECT* /*pRects*/) {
+                             UINT numRects, const D3D12_RECT* pRects) {
     g_m2_clear_rtv_dsv.fetch_add(1, std::memory_order_relaxed);
-    cmd_record_clear_dsv(static_cast<MendozaCommandListX*>(self), dsv, flags, depth, stencil);
+    cmd_record_clear_dsv_rects(static_cast<MendozaCommandListX*>(self), dsv, flags, depth,
+                               stencil, numRects, pRects);
 }
 
 void __stdcall cmd_clear_rtv(void* self, D3D12_CPU_DESCRIPTOR_HANDLE rtv,
-                             const FLOAT color[4], UINT /*numRects*/, const D3D12_RECT* /*pRects*/) {
+                             const FLOAT color[4], UINT numRects, const D3D12_RECT* pRects) {
     g_m2_clear_rtv_dsv.fetch_add(1, std::memory_order_relaxed);
-    cmd_record_clear_rtv(static_cast<MendozaCommandListX*>(self), rtv, color);
+    cmd_record_clear_rtv(static_cast<MendozaCommandListX*>(self), rtv, color, numRects, pRects);
+}
+
+// v0.11 E2 slot 55: SOLO observacion (sin Clear sintetico, sin GPU Discard riesgoso).
+void __stdcall cmd_discard_resource(void* self, void* pResource, UINT numRegions,
+                                    const D3D12_SUBRESOURCE_FOOTPRINT* pRegions) {
+    g_m2_discard_resource.fetch_add(1, std::memory_order_relaxed);
+    cmd_record_discard_resource(static_cast<MendozaCommandListX*>(self), pResource,
+                                numRegions, pRegions);
 }
 
 void clear_uav_buffer_cpu_if_small(void* pResource, const uint32_t vals[4]) {
@@ -598,10 +703,11 @@ void* __stdcall cmd_allocate_upload_memory(void* self, UINT64 sizeBytes, UINT64 
                                             MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
 }
 
-void __stdcall cmd_noop_void(void* /*self*/) {}
+template <size_t Slot>
+void __stdcall cmd_noop_void_diag(void* /*self*/, uint64_t /*a1*/, uint64_t /*a2*/) {}
 
 template <size_t Slot>
-HRESULT __stdcall cmd_unimpl(void* /*self*/) {
+HRESULT __stdcall cmd_unimpl(void* /*self*/, uint64_t /*a1*/, uint64_t /*a2*/) {
     static std::atomic<bool> logged{false};
     if (!logged.exchange(true, std::memory_order_relaxed)) {
         spdlog::debug("[ID3D12GraphicsCommandList] Stubbed slot {} (+0x{:X})", Slot, Slot * 8);
@@ -633,10 +739,23 @@ void* const* make_cmd_vtbl_impl(std::index_sequence<Is...>) {
         table[16] = reinterpret_cast<void*>(&cmd_copy_texture_region);
         table[17] = reinterpret_cast<void*>(&cmd_copy_resource);
         // Standard no-op slots not yet needed for M3
-        for (size_t s : {18u, 19u, 23u, 24u, 27u, 28u, 29u, 30u, 31u,
-                         49u, 55u, 56u, 57u, 58u, 59u, 60u, 70u}) {
-            table[s] = reinterpret_cast<void*>(&cmd_noop_void);
-        }
+        table[18] = reinterpret_cast<void*>(&cmd_noop_void_diag<18>);
+        table[19] = reinterpret_cast<void*>(&cmd_noop_void_diag<19>);
+        table[23] = reinterpret_cast<void*>(&cmd_noop_void_diag<23>);
+        table[24] = reinterpret_cast<void*>(&cmd_noop_void_diag<24>);
+        table[27] = reinterpret_cast<void*>(&cmd_noop_void_diag<27>);
+        table[28] = reinterpret_cast<void*>(&cmd_noop_void_diag<28>);
+        table[29] = reinterpret_cast<void*>(&cmd_noop_void_diag<29>);
+        table[30] = reinterpret_cast<void*>(&cmd_noop_void_diag<30>);
+        table[31] = reinterpret_cast<void*>(&cmd_noop_void_diag<31>);
+        table[49] = reinterpret_cast<void*>(&cmd_noop_void_diag<49>);
+        table[56] = reinterpret_cast<void*>(&cmd_noop_void_diag<56>);
+        table[57] = reinterpret_cast<void*>(&cmd_noop_void_diag<57>);
+        table[58] = reinterpret_cast<void*>(&cmd_noop_void_diag<58>);
+        table[59] = reinterpret_cast<void*>(&cmd_noop_void_diag<59>);
+        table[60] = reinterpret_cast<void*>(&cmd_noop_void_diag<60>);
+        table[70] = reinterpret_cast<void*>(&cmd_noop_void_diag<70>);
+        table[55] = reinterpret_cast<void*>(&cmd_discard_resource); // v0.11 DiscardResource
         table[20]  = reinterpret_cast<void*>(&cmd_ia_set_primitive_topology);
         table[21]  = reinterpret_cast<void*>(&cmd_rs_set_viewports);
         table[22]  = reinterpret_cast<void*>(&cmd_rs_set_scissor_rects);
@@ -705,6 +824,7 @@ Dx12M2CmdStats get_dx12_m2_cmd_stats() {
     s.clear_uav            = g_m2_clear_uav.load(std::memory_order_relaxed);
     s.clear_uav_cpu_fills  = g_m2_clear_uav_cpu_fills.load(std::memory_order_relaxed);
     s.set_descriptor_heaps = g_m2_set_descriptor_heaps.load(std::memory_order_relaxed);
+    s.discard_resource     = g_m2_discard_resource.load(std::memory_order_relaxed);
     return s;
 }
 

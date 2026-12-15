@@ -12,6 +12,7 @@
 #include "dx12_framedump.h"
 #include "dx12_memory.h"
 #include "dx12_pipeline.h"
+#include "dx12_render_pass_graph.h"
 #include "dx12_resource_tracker.h"
 #include "dx12_slot70.h"
 #include "dx12_swapchain.h"
@@ -84,6 +85,7 @@ HRESULT d3d12_xbox_create_device(
     Dx12PipelineManager::instance().initialize();
     Dx12CommandExecutor::instance().initialize();
     Dx12FrameDump::instance().initialize();
+    Dx12RenderPassGraph::instance().initialize();
 
     MendozaDeviceX* dev = create_mendoza_device_x();
     *ppDevice = dev;

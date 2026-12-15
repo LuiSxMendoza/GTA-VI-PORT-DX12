@@ -182,6 +182,18 @@ void Dx12BinkOverlay::draw_imgui_hud(const PresentOverlayStats& st) {
                         static_cast<unsigned long long>(vram_used),
                         static_cast<unsigned long long>(st.vram_budget_mb),
                         static_cast<unsigned long long>(ctx_mgr.debug_error_count()));
+            {
+                const char* mode_name = "Auto";
+                if (st.bink_mode == 1u) mode_name = "ForceOff";
+                else if (st.bink_mode == 2u) mode_name = "ForceOn";
+                if (st.bink_suppressed_count > 0u) {
+                    ImGui::Text("Bink2: %s | In-World TV suppressed (%ux%u) x%u",
+                                mode_name, st.bink_suppressed_w, st.bink_suppressed_h,
+                                st.bink_suppressed_count);
+                } else {
+                    ImGui::Text("Bink2: %s", mode_name);
+                }
+            }
             if (st.bink_active) {
                 ImGui::TextColored(ImVec4(0.30f, 1.0f, 0.45f, 1.0f),
                                    "Bink2 Video: ACTIVE (%ux%u, seq=%llu)",

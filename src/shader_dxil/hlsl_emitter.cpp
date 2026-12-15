@@ -1065,7 +1065,8 @@ bool emit_hlsl_sm66(const IrProgram& ir, uint64_t shader_hash, HlslEmitResult& o
         os << "    v[0] = sv_vid;\n"
            << "    v[3] = sv_iid;\n";
     } else if (ir.stage == ShaderStage::Pixel) {
-        os << "    v[2] = asuint(_in.pos.x);\n"
+        os << "    v[1] = (((uint)_in.pos.y & 0xFFFFu) << 16u) | ((uint)_in.pos.x & 0xFFFFu);\n"
+           << "    v[2] = asuint(_in.pos.x);\n"
            << "    v[3] = asuint(_in.pos.y);\n"
            << "    v[4] = asuint(_in.pos.z);\n"
            << "    v[5] = asuint(_in.pos.w);\n";

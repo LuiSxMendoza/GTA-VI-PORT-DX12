@@ -4,6 +4,7 @@
 
 #include "dx12_cmdlist_draw.h"
 
+#include "dx12_bink_overlay.h"
 #include "dx12_cmdlist_record.h"
 #include "dx12_com_wrappers.h"
 #include "dx12_context.h"
@@ -12,6 +13,7 @@
 #include "dx12_framedump.h"
 #include "dx12_memory.h"
 #include "dx12_pipeline.h"
+#include "dx12_render_pass_graph.h"
 #include "dx12_resource_tracker.h"
 #include "dx12_slot70.h"
 #include "../audio/bink_video_bridge.h"
@@ -23,14 +25,16 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace mendoza::gpu {
 
 namespace {
 
-constexpr uint32_t kRtvSlotsPerInFlight   = 320u;
-constexpr uint32_t kDsvSlotsPerInFlight   = 64u;
+constexpr uint32_t kRtvSlotsPerInFlight   = 2048u;
+constexpr uint32_t kDsvSlotsPerInFlight   = 1024u;
 constexpr uint32_t kMaxVerticesPerDraw    = 65536u;
 constexpr uint32_t kMaxInstancesPerDraw   = 64u;
 constexpr uint32_t kMaxDispatchGroupsAxis = 256u;
@@ -156,6 +160,111 @@ void emit_transition(ID3D12GraphicsCommandList* cmd,
     b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
     cmd->ResourceBarrier(1, &b);
 }
+
+// v0.11 R2: familias oficiales de compatibilidad de formato DX12 para copias.
+// Typeless/typed del mismo layout comparten familia; los formatos depth/stencil
+// de 2 planos (p.ej. R32G8X24_TYPELESS) NO son compatibles con 1 plano (R32_TYPELESS).
+uint16_t copy_format_family(DXGI_FORMAT fmt) {
+    switch (fmt) {
+        case DXGI_FORMAT_R32G32B32A32_TYPELESS:
+        case DXGI_FORMAT_R32G32B32A32_FLOAT:
+        case DXGI_FORMAT_R32G32B32A32_UINT:
+        case DXGI_FORMAT_R32G32B32A32_SINT:       return 1;
+        case DXGI_FORMAT_R32G32B32_TYPELESS:
+        case DXGI_FORMAT_R32G32B32_FLOAT:
+        case DXGI_FORMAT_R32G32B32_UINT:
+        case DXGI_FORMAT_R32G32B32_SINT:          return 2;
+        case DXGI_FORMAT_R16G16B16A16_TYPELESS:
+        case DXGI_FORMAT_R16G16B16A16_FLOAT:
+        case DXGI_FORMAT_R16G16B16A16_UNORM:
+        case DXGI_FORMAT_R16G16B16A16_UINT:
+        case DXGI_FORMAT_R16G16B16A16_SNORM:
+        case DXGI_FORMAT_R16G16B16A16_SINT:       return 3;
+        case DXGI_FORMAT_R32G32_TYPELESS:
+        case DXGI_FORMAT_R32G32_FLOAT:
+        case DXGI_FORMAT_R32G32_UINT:
+        case DXGI_FORMAT_R32G32_SINT:             return 4;
+        case DXGI_FORMAT_R32G8X24_TYPELESS:
+        case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
+        case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS:
+        case DXGI_FORMAT_X32_TYPELESS_G8X24_UINT: return 5;
+        case DXGI_FORMAT_R10G10B10A2_TYPELESS:
+        case DXGI_FORMAT_R10G10B10A2_UNORM:
+        case DXGI_FORMAT_R10G10B10A2_UINT:        return 6;
+        case DXGI_FORMAT_R11G11B10_FLOAT:         return 7;
+        case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+        case DXGI_FORMAT_R8G8B8A8_UNORM:
+        case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+        case DXGI_FORMAT_R8G8B8A8_UINT:
+        case DXGI_FORMAT_R8G8B8A8_SNORM:
+        case DXGI_FORMAT_R8G8B8A8_SINT:           return 8;
+        case DXGI_FORMAT_B8G8R8A8_TYPELESS:
+        case DXGI_FORMAT_B8G8R8A8_UNORM:
+        case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:     return 9;
+        case DXGI_FORMAT_R16G16_TYPELESS:
+        case DXGI_FORMAT_R16G16_FLOAT:
+        case DXGI_FORMAT_R16G16_UNORM:
+        case DXGI_FORMAT_R16G16_UINT:
+        case DXGI_FORMAT_R16G16_SNORM:
+        case DXGI_FORMAT_R16G16_SINT:             return 10;
+        case DXGI_FORMAT_R32_TYPELESS:
+        case DXGI_FORMAT_D32_FLOAT:
+        case DXGI_FORMAT_R32_FLOAT:
+        case DXGI_FORMAT_R32_UINT:
+        case DXGI_FORMAT_R32_SINT:                return 11;
+        case DXGI_FORMAT_R24G8_TYPELESS:
+        case DXGI_FORMAT_D24_UNORM_S8_UINT:
+        case DXGI_FORMAT_R24_UNORM_X8_TYPELESS:
+        case DXGI_FORMAT_X24_TYPELESS_G8_UINT:    return 12;
+        case DXGI_FORMAT_R16_TYPELESS:
+        case DXGI_FORMAT_R16_FLOAT:
+        case DXGI_FORMAT_D16_UNORM:
+        case DXGI_FORMAT_R16_UNORM:
+        case DXGI_FORMAT_R16_UINT:
+        case DXGI_FORMAT_R16_SNORM:
+        case DXGI_FORMAT_R16_SINT:                return 13;
+        case DXGI_FORMAT_R8G8_TYPELESS:
+        case DXGI_FORMAT_R8G8_UNORM:
+        case DXGI_FORMAT_R8G8_UINT:
+        case DXGI_FORMAT_R8G8_SNORM:
+        case DXGI_FORMAT_R8G8_SINT:               return 14;
+        case DXGI_FORMAT_R8_TYPELESS:
+        case DXGI_FORMAT_R8_UNORM:
+        case DXGI_FORMAT_R8_UINT:
+        case DXGI_FORMAT_R8_SNORM:
+        case DXGI_FORMAT_R8_SINT:                 return 15;
+        case DXGI_FORMAT_A8_UNORM:                return 16;
+        case DXGI_FORMAT_R1_UNORM:                return 17;
+        default:                                  return 0;
+    }
+}
+
+uint8_t copy_format_planes(DXGI_FORMAT fmt) {
+    switch (fmt) {
+        case DXGI_FORMAT_R32G8X24_TYPELESS:
+        case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
+        case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS:
+        case DXGI_FORMAT_X32_TYPELESS_G8X24_UINT:
+        case DXGI_FORMAT_R24G8_TYPELESS:
+        case DXGI_FORMAT_D24_UNORM_S8_UINT:
+        case DXGI_FORMAT_R24_UNORM_X8_TYPELESS:
+        case DXGI_FORMAT_X24_TYPELESS_G8_UINT:
+            return 2;
+        default:
+            return 1;
+    }
+}
+
+bool copy_formats_compatible(DXGI_FORMAT src, DXGI_FORMAT dst,
+                             uint8_t& src_planes, uint8_t& dst_planes) {
+    src_planes = copy_format_planes(src);
+    dst_planes = copy_format_planes(dst);
+    if (src == dst) return true;
+    const uint16_t fs = copy_format_family(src);
+    const uint16_t fd = copy_format_family(dst);
+    return fs != 0 && fs == fd;
+}
+
 
 struct PendingPassSnapshot {
     const char*           kind = "DRAW";
@@ -563,7 +672,16 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
         }
     }
 
-    if (batch.empty()) return;
+    // v0.11 E3: abrir captura por submit si este frame es el objetivo.
+    const bool rpg_submit = Dx12RenderPassGraph::instance().is_capturing_frame();
+    if (rpg_submit) {
+        Dx12RenderPassGraph::instance().on_submit_begin(num_lists);
+    }
+
+    if (batch.empty()) {
+        if (rpg_submit) Dx12RenderPassGraph::instance().on_submit_end();
+        return;
+    }
 
     struct ScopedExecTimer {
         std::atomic<uint64_t>& acc;
@@ -647,10 +765,23 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
     const bool fd_enabled = Dx12FrameDump::instance().is_enabled();
     const bool want_fd = Dx12FrameDump::instance().is_capturing_passes() &&
                          (batch_draw_ops >= fd_min_draws);
-    // [R2-Candado1] While full-screen Bink2 video is actively decoding and replaces the guest blit,
-    // skip ONLY graphics Draw/DrawIndexed ops (and their root/VB/CBV uploads) while preserving all
-    // Compute Dispatch, Copy*, barriers, Clear* and fence completions needed by RAGE.
-    const bool skip_hidden_gfx_draws = mendoza::bink::is_bink_video_active() && !fd_enabled;
+    // v0.11 candado estricto: skip SOLO si el overlay dibujo un FMV real sustituyendo el
+    // swapchain (Auto/ForceOn calificado). NUNCA con TV in-world, ForceOff, fd_enabled
+    // ni RenderPassGraph capturando. La actividad 3D pre-skip se calcula del batch grabado.
+    uint32_t recorded_mesh_ops = 0, recorded_indirect_ops = 0, recorded_gfx_draws = 0;
+    for (const auto& rop : batch) {
+        if (rop.kind == RecordedOpKind::DispatchMesh) ++recorded_mesh_ops;
+        else if (rop.kind == RecordedOpKind::ExecuteIndirect) ++recorded_indirect_ops;
+        else if (rop.kind == RecordedOpKind::Draw) ++recorded_gfx_draws;
+    }
+    const bool in_active_3d_world_preskip =
+        (recorded_mesh_ops > 0u || recorded_gfx_draws >= 500u);
+    mendoza::bink::BinkCandidates bcand_preskip{};
+    mendoza::bink::get_bink_candidates(in_active_3d_world_preskip, bcand_preskip);
+    const bool rpg_capturing_now = Dx12RenderPassGraph::instance().is_capturing_frame();
+    const bool skip_hidden_gfx_draws =
+        bink_overlay_replacing_swapchain() && !fd_enabled && !rpg_capturing_now &&
+        bcand_preskip.has_fmv;
     std::vector<PendingPassSnapshot> snapshots;
 
     uint32_t executed_ops = 0;
@@ -673,6 +804,81 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
     vb_tbl_cache.reserve(32);
     std::unordered_map<uint64_t, D3D12_GPU_VIRTUAL_ADDRESS> ib_cache;
     ib_cache.reserve(16);
+    // v0.11 E2: cache RTV por submit (base_va,fmt,is_ms) -> handle CPU.
+    std::unordered_map<uint64_t, D3D12_CPU_DESCRIPTOR_HANDLE> rtv_handle_cache;
+    rtv_handle_cache.reserve(256);
+    std::unordered_map<uint64_t, D3D12_CPU_DESCRIPTOR_HANDLE> dsv_handle_cache;
+    dsv_handle_cache.reserve(256);
+    auto rtv_cache_key = [](uint64_t va, DXGI_FORMAT fmt, bool is_ms) -> uint64_t {
+        return va ^ (static_cast<uint64_t>(fmt) * 0x9E3779B97F4A7C15ULL) ^
+               (is_ms ? 0xA5A5A5A5A5A5A5A5ULL : 0ULL);
+    };
+    // v0.11 R1b: registro deduplicado por VA para no_flag/bad_fmt (max 64 VAs).
+    static std::unordered_set<uint64_t> g_clr_drop_logged_vas;
+    static std::mutex g_clr_drop_logged_mtx;
+    auto log_clr_drop_once = [&](const char* kind, const char* reason, uint64_t va,
+                                 const D3D12_RESOURCE_DESC& rd, uint32_t view_fmt) {
+        bool first = false;
+        {
+            std::lock_guard lk(g_clr_drop_logged_mtx);
+            if (g_clr_drop_logged_vas.size() < 64 &&
+                g_clr_drop_logged_vas.insert(va).second) {
+                first = true;
+            }
+        }
+        if (first) {
+            spdlog::info("[Dx12ClrDrop] kind={} reason={} va=0x{:X} {}x{} dim={} rd_fmt={} view_fmt={} rd_flags=0x{:X}",
+                         kind, reason, va,
+                         static_cast<uint32_t>(rd.Width), rd.Height,
+                         static_cast<uint32_t>(rd.Dimension),
+                         static_cast<uint32_t>(rd.Format), view_fmt,
+                         static_cast<uint32_t>(rd.Flags));
+        }
+    };
+    // v0.11 R2: registro deduplicado de copias GPU->GPU omitidas (max 64 pares).
+    static std::unordered_set<uint64_t> g_copy_skip_logged;
+    static std::mutex g_copy_skip_logged_mtx;
+    auto log_copy_skip_once = [&](const RecordedOp& o, const char* reason) {
+        const uint64_t key = o.src_va ^ (o.dst_va * 0x9E3779B97F4A7C15ULL) ^
+                             (o.kind == RecordedOpKind::CopyResource ? 0x1111ULL : 0x2222ULL);
+        bool first = false;
+        {
+            std::lock_guard lk(g_copy_skip_logged_mtx);
+            if (g_copy_skip_logged.size() < 64 && g_copy_skip_logged.insert(key).second) {
+                first = true;
+            }
+        }
+        if (first) {
+            spdlog::info("[Dx12CopySkip] kind={} reason={} src_va=0x{:X} dst_va=0x{:X} "
+                         "src_wxh={}x{} dst_wxh={}x{} src_fmt={} dst_fmt={}",
+                         o.kind == RecordedOpKind::CopyResource ? "COPY_RESOURCE" : "COPY_TEXTURE_REGION",
+                         reason,
+                         static_cast<unsigned long long>(o.src_va),
+                         static_cast<unsigned long long>(o.dst_va),
+                         o.src_w, o.src_h, o.dst_w, o.dst_h, o.src_fmt, o.dst_fmt);
+        }
+    };
+    auto sanitize_clear_rects = [](const RecordedOp& o, uint32_t w, uint32_t h,
+                                   D3D12_RECT* out_rects, UINT& out_num) {
+        out_num = 0;
+        if (o.num_clear_rects == 0) return;
+        const uint8_t n = (std::min<uint8_t>)(o.num_clear_rects, kMaxClearRects);
+        for (uint8_t i = 0; i < n; ++i) {
+            D3D12_RECT r = o.clear_rects[i];
+            r.left = (std::max<LONG>)(r.left, 0);
+            r.top = (std::max<LONG>)(r.top, 0);
+            r.right = (std::min<LONG>)(r.right, static_cast<LONG>(w));
+            r.bottom = (std::min<LONG>)(r.bottom, static_cast<LONG>(h));
+            if (r.right > r.left && r.bottom > r.top) {
+                out_rects[out_num++] = r;
+            }
+        }
+    };
+    auto rpg_record = [&](const RecordedOp& o, const RpgOpRecord& rec) {
+        if (rpg_capturing_now) {
+            Dx12RenderPassGraph::instance().record_op(o, rec);
+        }
+    };
 
     auto keep_ref = [&](ID3D12Resource* r) {
         if (r) slot_refs_[slot].push_back(r);
@@ -1534,33 +1740,81 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
         if (op.kind == RecordedOpKind::ClearRtv) {
             ++diag_clr;
             ScopedUsAcc clr_acc(want_diag, diag_clr_us);
-            if (rtv_cursor_ >= rtv_limit) continue;
+            RpgOpRecord rpg_rec{};
+            rpg_rec.num_rects = op.num_clear_rects;
+            std::memcpy(rpg_rec.clear_color, op.clear_color, sizeof(op.clear_color));
+            auto fail_clr = [&](const char* reason, std::atomic<uint64_t>& counter) {
+                counter.fetch_add(1, std::memory_order_relaxed);
+                rpg_rec.executed = false;
+                rpg_rec.reason = reason;
+                rpg_record(op, rpg_rec);
+            };
             uint64_t base_va = 0;
-            if (!resolve_guest_desc_base_va(op.rtvs[0], base_va)) continue;
+            if (!resolve_guest_desc_base_va(op.rtvs[0], base_va)) {
+                fail_clr("bad_desc", clr_drop_bad_desc_);
+                continue;
+            }
+            rpg_rec.rt_va = base_va;
             ID3D12Resource* nat = tracker.acquire_native_resource(base_va, D3D12_RESOURCE_STATE_COMMON, true);
-            if (!nat) continue;
+            if (!nat) {
+                fail_clr("no_nat", clr_drop_no_nat_);
+                continue;
+            }
             keep_ref(nat);
 
             const D3D12_RESOURCE_DESC rd = nat->GetDesc();
+            rpg_rec.rd_format = static_cast<uint32_t>(rd.Format);
+            rpg_rec.rd_flags = static_cast<uint32_t>(rd.Flags);
+            rpg_rec.view_format = static_cast<uint32_t>(op.rtvs[0].aux_stride_fmt & 0xFFFFFFFFu);
+            rpg_rec.width = static_cast<uint32_t>(rd.Width);
+            rpg_rec.height = rd.Height;
             if (rd.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
                 (rd.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) == 0) {
+                log_clr_drop_once("RTV", "no_flag", base_va, rd, rpg_rec.view_format);
+                fail_clr("no_flag", clr_drop_no_flag_);
                 continue;
             }
             const DXGI_FORMAT fmt = Dx12PipelineManager::sanitize_rtv_format(rd.Format);
-            if (fmt == DXGI_FORMAT_UNKNOWN) continue;
+            if (fmt == DXGI_FORMAT_UNKNOWN) {
+                log_clr_drop_once("RTV", "bad_fmt", base_va, rd, rpg_rec.view_format);
+                fail_clr("bad_fmt", clr_drop_bad_fmt_);
+                continue;
+            }
+            rpg_rec.format = static_cast<uint32_t>(fmt);
+            rpg_rec.width = static_cast<uint32_t>(rd.Width);
+            rpg_rec.height = rd.Height;
 
-            const auto prev_state = tracker.get_resource_state(base_va);
-            emit_transition(cmd_list_, nat, prev_state, D3D12_RESOURCE_STATE_RENDER_TARGET);
-            tracker.set_resource_state(base_va, D3D12_RESOURCE_STATE_RENDER_TARGET);
+            const bool is_ms = rd.SampleDesc.Count > 1;
+            const uint64_t ckey = rtv_cache_key(base_va, fmt, is_ms);
+            D3D12_CPU_DESCRIPTOR_HANDLE h{};
+            if (auto cit = rtv_handle_cache.find(ckey); cit != rtv_handle_cache.end()) {
+                h = cit->second;
+            } else {
+                if (rtv_cursor_ >= rtv_limit) {
+                    fail_clr("rtv_cap", clr_drop_rtv_cap_);
+                    continue;
+                }
+                const auto prev_state = tracker.get_resource_state(base_va);
+                emit_transition(cmd_list_, nat, prev_state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                tracker.set_resource_state(base_va, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                h = rtv_heap_->GetCPUDescriptorHandleForHeapStart();
+                h.ptr += static_cast<SIZE_T>(rtv_cursor_++) * rtv_stride_;
+                D3D12_RENDER_TARGET_VIEW_DESC rtvd{};
+                rtvd.Format = fmt;
+                rtvd.ViewDimension = is_ms
+                    ? D3D12_RTV_DIMENSION_TEXTURE2DMS : D3D12_RTV_DIMENSION_TEXTURE2D;
+                ctx.device->CreateRenderTargetView(nat, &rtvd, h);
+                rtv_handle_cache.emplace(ckey, h);
+            }
 
-            D3D12_CPU_DESCRIPTOR_HANDLE h = rtv_heap_->GetCPUDescriptorHandleForHeapStart();
-            h.ptr += static_cast<SIZE_T>(rtv_cursor_++) * rtv_stride_;
-            D3D12_RENDER_TARGET_VIEW_DESC rtvd{};
-            rtvd.Format = fmt;
-            rtvd.ViewDimension = (rd.SampleDesc.Count > 1)
-                ? D3D12_RTV_DIMENSION_TEXTURE2DMS : D3D12_RTV_DIMENSION_TEXTURE2D;
-            ctx.device->CreateRenderTargetView(nat, &rtvd, h);
-            cmd_list_->ClearRenderTargetView(h, op.clear_color, 0, nullptr);
+            D3D12_RECT rects[kMaxClearRects]{};
+            UINT num_rects = 0;
+            sanitize_clear_rects(op, static_cast<uint32_t>(rd.Width), rd.Height, rects, num_rects);
+            rpg_rec.num_rects = num_rects;
+            cmd_list_->ClearRenderTargetView(h, op.clear_color, num_rects,
+                                             num_rects > 0 ? rects : nullptr);
+            rpg_rec.executed = true;
+            rpg_record(op, rpg_rec);
 
             dx12_clears_total_.fetch_add(1, std::memory_order_relaxed);
             ++executed_ops;
@@ -1573,37 +1827,272 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
         } else if (op.kind == RecordedOpKind::ClearDsv) {
             ++diag_clr;
             ScopedUsAcc clr_acc(want_diag, diag_clr_us);
-            if (dsv_cursor_ >= dsv_limit) continue;
+            RpgOpRecord rpg_rec{};
+            rpg_rec.num_rects = op.num_clear_rects;
+            rpg_rec.clear_depth = op.clear_depth;
+            auto fail_clr_dsv = [&](const char* reason, std::atomic<uint64_t>& counter) {
+                counter.fetch_add(1, std::memory_order_relaxed);
+                rpg_rec.executed = false;
+                rpg_rec.reason = reason;
+                rpg_record(op, rpg_rec);
+            };
             uint64_t base_va = 0;
-            if (!resolve_guest_desc_base_va(op.dsv, base_va)) continue;
+            if (!resolve_guest_desc_base_va(op.dsv, base_va)) {
+                fail_clr_dsv("bad_desc", clr_drop_bad_desc_);
+                continue;
+            }
+            rpg_rec.rt_va = base_va;
             ID3D12Resource* nat = tracker.acquire_native_resource(base_va, D3D12_RESOURCE_STATE_COMMON, true);
-            if (!nat) continue;
+            if (!nat) {
+                fail_clr_dsv("no_nat", clr_drop_no_nat_);
+                continue;
+            }
             keep_ref(nat);
 
             const D3D12_RESOURCE_DESC rd = nat->GetDesc();
+            rpg_rec.rd_format = static_cast<uint32_t>(rd.Format);
+            rpg_rec.rd_flags = static_cast<uint32_t>(rd.Flags);
+            rpg_rec.view_format = static_cast<uint32_t>(op.dsv.aux_stride_fmt & 0xFFFFFFFFu);
+            rpg_rec.width = static_cast<uint32_t>(rd.Width);
+            rpg_rec.height = rd.Height;
             if (rd.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
                 (rd.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) == 0) {
+                log_clr_drop_once("DSV", "no_flag", base_va, rd, rpg_rec.view_format);
+                fail_clr_dsv("no_flag", clr_drop_no_flag_);
                 continue;
             }
             const DXGI_FORMAT fmt = Dx12PipelineManager::sanitize_dsv_format(rd.Format);
-            if (fmt == DXGI_FORMAT_UNKNOWN) continue;
+            if (fmt == DXGI_FORMAT_UNKNOWN) {
+                log_clr_drop_once("DSV", "bad_fmt", base_va, rd, rpg_rec.view_format);
+                fail_clr_dsv("bad_fmt", clr_drop_bad_fmt_);
+                continue;
+            }
+            rpg_rec.format = static_cast<uint32_t>(fmt);
+            rpg_rec.width = static_cast<uint32_t>(rd.Width);
+            rpg_rec.height = rd.Height;
 
-            const auto prev_state = tracker.get_resource_state(base_va);
-            emit_transition(cmd_list_, nat, prev_state, D3D12_RESOURCE_STATE_DEPTH_WRITE);
-            tracker.set_resource_state(base_va, D3D12_RESOURCE_STATE_DEPTH_WRITE);
-
-            D3D12_CPU_DESCRIPTOR_HANDLE h = dsv_heap_->GetCPUDescriptorHandleForHeapStart();
-            h.ptr += static_cast<SIZE_T>(dsv_cursor_++) * dsv_stride_;
-            D3D12_DEPTH_STENCIL_VIEW_DESC dsvd{};
-            dsvd.Format = fmt;
-            dsvd.ViewDimension = (rd.SampleDesc.Count > 1)
-                ? D3D12_DSV_DIMENSION_TEXTURE2DMS : D3D12_DSV_DIMENSION_TEXTURE2D;
-            ctx.device->CreateDepthStencilView(nat, &dsvd, h);
+            const bool is_ms_dsv = rd.SampleDesc.Count > 1;
+            const uint64_t dkey = rtv_cache_key(base_va, fmt, is_ms_dsv);
+            D3D12_CPU_DESCRIPTOR_HANDLE h{};
+            if (auto dit = dsv_handle_cache.find(dkey); dit != dsv_handle_cache.end()) {
+                h = dit->second;
+                const auto prev_state = tracker.get_resource_state(base_va);
+                if (prev_state != D3D12_RESOURCE_STATE_DEPTH_WRITE) {
+                    emit_transition(cmd_list_, nat, prev_state, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+                    tracker.set_resource_state(base_va, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+                }
+            } else {
+                if (dsv_cursor_ >= dsv_limit) {
+                    fail_clr_dsv("dsv_cap", clr_drop_dsv_cap_);
+                    continue;
+                }
+                const auto prev_state = tracker.get_resource_state(base_va);
+                emit_transition(cmd_list_, nat, prev_state, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+                tracker.set_resource_state(base_va, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+                h = dsv_heap_->GetCPUDescriptorHandleForHeapStart();
+                h.ptr += static_cast<SIZE_T>(dsv_cursor_++) * dsv_stride_;
+                D3D12_DEPTH_STENCIL_VIEW_DESC dsvd{};
+                dsvd.Format = fmt;
+                dsvd.ViewDimension = is_ms_dsv
+                    ? D3D12_DSV_DIMENSION_TEXTURE2DMS : D3D12_DSV_DIMENSION_TEXTURE2D;
+                ctx.device->CreateDepthStencilView(nat, &dsvd, h);
+                dsv_handle_cache.emplace(dkey, h);
+            }
             const D3D12_CLEAR_FLAGS cf = (op.dsv_flags & (D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL))
                 ? op.dsv_flags : D3D12_CLEAR_FLAG_DEPTH;
-            cmd_list_->ClearDepthStencilView(h, cf, op.clear_depth, op.dsv_stencil, 0, nullptr);
+            D3D12_RECT rects[kMaxClearRects]{};
+            UINT num_rects = 0;
+            sanitize_clear_rects(op, static_cast<uint32_t>(rd.Width), rd.Height, rects, num_rects);
+            rpg_rec.num_rects = num_rects;
+            cmd_list_->ClearDepthStencilView(h, cf, op.clear_depth, op.dsv_stencil, num_rects,
+                                             num_rects > 0 ? rects : nullptr);
+            rpg_rec.executed = true;
+            rpg_record(op, rpg_rec);
 
             dx12_clears_total_.fetch_add(1, std::memory_order_relaxed);
+            ++executed_ops;
+        } else if (op.kind == RecordedOpKind::DiscardResource) {
+            RpgOpRecord rec{};
+            rec.res_va = op.res_va;
+            rec.width = op.res_w;
+            rec.height = op.res_h;
+            rec.res_fmt = op.res_fmt;
+            rec.res_is_rt = op.res_is_rt;
+            rec.has_region = op.has_region;
+            rec.executed = false;
+            rec.reason = "observed_only";
+            rpg_record(op, rec);
+        } else if (op.kind == RecordedOpKind::CopyTextureRegion ||
+                   op.kind == RecordedOpKind::CopyResource) {
+            RpgOpRecord rec{};
+            rec.src_va = op.src_va;
+            rec.dst_va = op.dst_va;
+            rec.src_w = op.src_w; rec.src_h = op.src_h; rec.src_fmt = op.src_fmt;
+            rec.dst_w = op.dst_w; rec.dst_h = op.dst_h; rec.dst_fmt = op.dst_fmt;
+            rec.executed = false;
+
+            auto skip_copy = [&](const char* reason) {
+                log_copy_skip_once(op, reason);
+                gpu_copy_skipped_.fetch_add(1, std::memory_order_relaxed);
+                rec.reason = reason;
+                rpg_record(op, rec);
+            };
+
+            if (op.src_va == 0 || op.dst_va == 0 || op.src_va == op.dst_va) {
+                skip_copy("invalid_va");
+                continue;
+            }
+            ID3D12Resource* nat_src = tracker.acquire_native_resource(
+                op.src_va, D3D12_RESOURCE_STATE_COMMON, false);
+            if (!nat_src) {
+                skip_copy("src_not_promoted");
+                continue;
+            }
+            keep_ref(nat_src);
+            rec.src_gpu_promoted = true;
+
+            ID3D12Resource* nat_dst = tracker.acquire_native_resource(
+                op.dst_va, D3D12_RESOURCE_STATE_COMMON, true);
+            if (!nat_dst) {
+                skip_copy("dst_no_native");
+                continue;
+            }
+            keep_ref(nat_dst);
+            rec.dst_gpu_promoted = true;
+
+            if (nat_src == nat_dst) {
+                skip_copy("same_native_res");
+                continue;
+            }
+
+            Dx12ResolvedResource srr{}, drr{};
+            const uint64_t src_base_va = (tracker.resolve_va(op.src_va, srr) && srr.base_va != 0)
+                ? srr.base_va : op.src_va;
+            const uint64_t dst_base_va = (tracker.resolve_va(op.dst_va, drr) && drr.base_va != 0)
+                ? drr.base_va : op.dst_va;
+
+            const D3D12_RESOURCE_DESC sd = nat_src->GetDesc();
+            const D3D12_RESOURCE_DESC dd = nat_dst->GetDesc();
+            rec.src_w = static_cast<uint32_t>(sd.Width);
+            rec.src_h = (sd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D) ? sd.Height : 0u;
+            rec.src_fmt = static_cast<uint32_t>(sd.Format);
+            rec.dst_w = static_cast<uint32_t>(dd.Width);
+            rec.dst_h = (dd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D) ? dd.Height : 0u;
+            rec.dst_fmt = static_cast<uint32_t>(dd.Format);
+
+            uint8_t src_planes = 1, dst_planes = 1;
+            const bool fmt_compat = copy_formats_compatible(sd.Format, dd.Format, src_planes, dst_planes);
+            if (!fmt_compat || src_planes != dst_planes) {
+                skip_copy("incompatible_planes_fmt");
+                continue;
+            }
+
+            if (op.kind == RecordedOpKind::CopyResource) {
+                if (sd.Dimension == D3D12_RESOURCE_DIMENSION_UNKNOWN ||
+                    sd.Dimension != dd.Dimension ||
+                    sd.Width != dd.Width ||
+                    sd.Height != dd.Height ||
+                    sd.DepthOrArraySize != dd.DepthOrArraySize ||
+                    sd.MipLevels != dd.MipLevels ||
+                    sd.SampleDesc.Count != dd.SampleDesc.Count) {
+                    skip_copy("dim_mismatch");
+                    continue;
+                }
+            } else {
+                if (op.src_copy_type != D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX ||
+                    op.dst_copy_type != D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX ||
+                    sd.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
+                    dd.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
+                    sd.SampleDesc.Count != 1 || dd.SampleDesc.Count != 1) {
+                    skip_copy("unsupported_copy_tex_desc");
+                    continue;
+                }
+                const UINT src_mips = sd.MipLevels ? sd.MipLevels : 1u;
+                const UINT dst_mips = dd.MipLevels ? dd.MipLevels : 1u;
+                const UINT src_arr  = sd.DepthOrArraySize ? sd.DepthOrArraySize : 1u;
+                const UINT dst_arr  = dd.DepthOrArraySize ? dd.DepthOrArraySize : 1u;
+                const UINT src_total_sub = src_mips * src_arr * static_cast<UINT>(src_planes);
+                const UINT dst_total_sub = dst_mips * dst_arr * static_cast<UINT>(dst_planes);
+                if (op.src_subresource >= src_total_sub || op.dst_subresource >= dst_total_sub) {
+                    skip_copy("subresource_oob");
+                    continue;
+                }
+                const UINT src_plane = op.src_subresource / (src_mips * src_arr);
+                const UINT dst_plane = op.dst_subresource / (dst_mips * dst_arr);
+                if (src_plane != dst_plane) {
+                    skip_copy("plane_slice_mismatch");
+                    continue;
+                }
+                const UINT src_mip = op.src_subresource % src_mips;
+                const UINT dst_mip = op.dst_subresource % dst_mips;
+                const UINT src_mip_w = (std::max<UINT>)(1u, static_cast<UINT>(sd.Width >> src_mip));
+                const UINT src_mip_h = (std::max<UINT>)(1u, static_cast<UINT>(sd.Height >> src_mip));
+                const UINT dst_mip_w = (std::max<UINT>)(1u, static_cast<UINT>(dd.Width >> dst_mip));
+                const UINT dst_mip_h = (std::max<UINT>)(1u, static_cast<UINT>(dd.Height >> dst_mip));
+                if (op.has_src_box) {
+                    if (op.src_box.left >= op.src_box.right ||
+                        op.src_box.top >= op.src_box.bottom ||
+                        op.src_box.front >= op.src_box.back ||
+                        op.src_box.right > src_mip_w ||
+                        op.src_box.bottom > src_mip_h ||
+                        op.src_box.back > 1u) {
+                        skip_copy("src_box_oob");
+                        continue;
+                    }
+                    const uint64_t cw = static_cast<uint64_t>(op.src_box.right - op.src_box.left);
+                    const uint64_t ch = static_cast<uint64_t>(op.src_box.bottom - op.src_box.top);
+                    const uint64_t cd = static_cast<uint64_t>(op.src_box.back - op.src_box.front);
+                    if (static_cast<uint64_t>(op.dst_x) + cw > dst_mip_w ||
+                        static_cast<uint64_t>(op.dst_y) + ch > dst_mip_h ||
+                        static_cast<uint64_t>(op.dst_z) + cd > 1ULL) {
+                        skip_copy("dst_box_oob");
+                        continue;
+                    }
+                } else {
+                    if (static_cast<uint64_t>(op.dst_x) + src_mip_w > dst_mip_w ||
+                        static_cast<uint64_t>(op.dst_y) + src_mip_h > dst_mip_h ||
+                        op.dst_z != 0) {
+                        skip_copy("dst_region_oob");
+                        continue;
+                    }
+                }
+            }
+
+            transition_stale_rts_to_srv(nullptr, 0);
+            invalidate_draw_state();
+
+            const auto prev_src_st = tracker.get_resource_state(src_base_va);
+            const auto prev_dst_st = tracker.get_resource_state(dst_base_va);
+            emit_transition(cmd_list_, nat_src, prev_src_st, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            tracker.set_resource_state(src_base_va, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            emit_transition(cmd_list_, nat_dst, prev_dst_st, D3D12_RESOURCE_STATE_COPY_DEST);
+            tracker.set_resource_state(dst_base_va, D3D12_RESOURCE_STATE_COPY_DEST);
+
+            if (op.kind == RecordedOpKind::CopyResource) {
+                cmd_list_->CopyResource(nat_dst, nat_src);
+                gpu_copy_res_exec_.fetch_add(1, std::memory_order_relaxed);
+            } else {
+                D3D12_TEXTURE_COPY_LOCATION dst_loc{};
+                dst_loc.pResource = nat_dst;
+                dst_loc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+                dst_loc.SubresourceIndex = op.dst_subresource;
+                D3D12_TEXTURE_COPY_LOCATION src_loc{};
+                src_loc.pResource = nat_src;
+                src_loc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+                src_loc.SubresourceIndex = op.src_subresource;
+                cmd_list_->CopyTextureRegion(&dst_loc, op.dst_x, op.dst_y, op.dst_z,
+                                             &src_loc, op.has_src_box ? &op.src_box : nullptr);
+                gpu_copy_tex_exec_.fetch_add(1, std::memory_order_relaxed);
+            }
+
+            emit_transition(cmd_list_, nat_src, D3D12_RESOURCE_STATE_COPY_SOURCE, prev_src_st);
+            tracker.set_resource_state(src_base_va, prev_src_st);
+            emit_transition(cmd_list_, nat_dst, D3D12_RESOURCE_STATE_COPY_DEST, prev_dst_st);
+            tracker.set_resource_state(dst_base_va, prev_dst_st);
+            tracker.clear_dirty_flag(dst_base_va);
+
+            rec.executed = true;
+            rpg_record(op, rec);
             ++executed_ops;
         } else if (op.kind == RecordedOpKind::Draw) {
             if (skip_hidden_gfx_draws) {
@@ -1617,7 +2106,10 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
 
             const D3D12_PRIMITIVE_TOPOLOGY safe_topo = sanitize_topology(op.topo);
             const uint8_t cur_topo_type = static_cast<uint8_t>(topology_to_type(safe_topo));
-            const uint8_t cur_is_rectlist = (!op.indexed && op.topo == static_cast<D3D12_PRIMITIVE_TOPOLOGY>(17)) ? 1u : 0u;
+            const uint8_t cur_is_rectlist =
+                (!op.indexed &&
+                 (op.topo == static_cast<D3D12_PRIMITIVE_TOPOLOGY>(17) ||
+                  Dx12PipelineManager::instance().pso_prefers_rectlist(op.pso_key))) ? 1u : 0u;
 
             bool same_rt_dsv = false;
             if (prev_draw_valid &&
@@ -1717,7 +2209,7 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
                     prev_rt_targets.emplace_back(bound_rtv_vas[k], bound_rtv_res[k]);
                 }
 
-                if (op.has_dsv && dsv_cursor_ < dsv_limit) {
+                if (op.has_dsv) {
                     uint64_t dsv_va = 0;
                     if (resolve_guest_desc_base_va(op.dsv, dsv_va)) {
                         ID3D12Resource* nat = tracker.acquire_native_resource(
@@ -1732,24 +2224,35 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
                                 dfmt != DXGI_FORMAT_UNKNOWN &&
                                 (rt_sig.num_rtvs == 0 || sc == rt_sig.sample_count)) {
                                 const auto prev_state = tracker.get_resource_state(dsv_va);
-                                emit_transition(cmd_list_, nat, prev_state, D3D12_RESOURCE_STATE_DEPTH_WRITE);
-                                tracker.set_resource_state(dsv_va, D3D12_RESOURCE_STATE_DEPTH_WRITE);
-
-                                bound_dsv = dsv_heap_->GetCPUDescriptorHandleForHeapStart();
-                                bound_dsv.ptr += static_cast<SIZE_T>(dsv_cursor_++) * dsv_stride_;
-                                D3D12_DEPTH_STENCIL_VIEW_DESC dsvd{};
-                                dsvd.Format = dfmt;
-                                dsvd.ViewDimension = (sc > 1)
-                                    ? D3D12_DSV_DIMENSION_TEXTURE2DMS : D3D12_DSV_DIMENSION_TEXTURE2D;
-                                ctx.device->CreateDepthStencilView(nat, &dsvd, bound_dsv);
-
-                                rt_sig.dsv_format = dfmt;
-                                if (rt_sig.num_rtvs == 0) {
-                                    rt0_w = static_cast<uint32_t>(rd.Width);
-                                    rt0_h = rd.Height;
-                                    rt_sig.sample_count = sc;
+                                if (prev_state != D3D12_RESOURCE_STATE_DEPTH_WRITE) {
+                                    emit_transition(cmd_list_, nat, prev_state, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+                                    tracker.set_resource_state(dsv_va, D3D12_RESOURCE_STATE_DEPTH_WRITE);
                                 }
-                                has_valid_dsv = true;
+
+                                const bool is_ms_dsv = sc > 1;
+                                const uint64_t dkey = rtv_cache_key(dsv_va, dfmt, is_ms_dsv);
+                                if (auto dit = dsv_handle_cache.find(dkey); dit != dsv_handle_cache.end()) {
+                                    bound_dsv = dit->second;
+                                    has_valid_dsv = true;
+                                } else if (dsv_cursor_ < dsv_limit) {
+                                    bound_dsv = dsv_heap_->GetCPUDescriptorHandleForHeapStart();
+                                    bound_dsv.ptr += static_cast<SIZE_T>(dsv_cursor_++) * dsv_stride_;
+                                    D3D12_DEPTH_STENCIL_VIEW_DESC dsvd{};
+                                    dsvd.Format = dfmt;
+                                    dsvd.ViewDimension = is_ms_dsv
+                                        ? D3D12_DSV_DIMENSION_TEXTURE2DMS : D3D12_DSV_DIMENSION_TEXTURE2D;
+                                    ctx.device->CreateDepthStencilView(nat, &dsvd, bound_dsv);
+                                    dsv_handle_cache.emplace(dkey, bound_dsv);
+                                    has_valid_dsv = true;
+                                }
+                                if (has_valid_dsv) {
+                                    rt_sig.dsv_format = dfmt;
+                                    if (rt_sig.num_rtvs == 0) {
+                                        rt0_w = static_cast<uint32_t>(rd.Width);
+                                        rt0_h = rd.Height;
+                                        rt_sig.sample_count = sc;
+                                    }
+                                }
                             }
                         }
                     }
@@ -1925,6 +2428,61 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
             if (!drew_indexed) {
                 cmd_list_->DrawInstanced(vtx_cnt, inst_cnt, op.start, op.start_inst);
             }
+            if (rpg_capturing_now) {
+                RpgOpRecord rec{};
+                rec.pso_key = op.pso_key;
+                rec.is_fallback = is_fallback;
+                rec.topo = static_cast<uint32_t>(op.topo);
+                rec.topo_name = rpg_topology_name(rec.topo);
+                rec.vertex_count = drew_indexed ? 0u : vtx_cnt;
+                rec.index_count = drew_indexed ? vtx_cnt : 0u;
+                rec.instance_count = inst_cnt;
+                rec.cull_mode = 0;
+                {
+                    const auto ph = pipe_mgr.pso_stage_hashes(op.pso_key);
+                    if (ph.valid) {
+                        rec.vs_hash = ph.vs_hash; rec.ms_hash = ph.ms_hash;
+                        rec.ps_hash = ph.ps_hash; rec.cs_hash = ph.cs_hash;
+                    }
+                    D3D12_BLEND_DESC bd{};
+                    D3D12_DEPTH_STENCIL_DESC dd{};
+                    if (pipe_mgr.guest_blend_ds_desc(op.pso_key, &bd, &dd)) {
+                        rec.blend_enable_rt0 = bd.RenderTarget[0].BlendEnable != FALSE;
+                        rec.blend_src = bd.RenderTarget[0].SrcBlend;
+                        rec.blend_dst = bd.RenderTarget[0].DestBlend;
+                        rec.blend_op = bd.RenderTarget[0].BlendOp;
+                        rec.depth_enable = dd.DepthEnable != FALSE;
+                        rec.depth_write = dd.DepthWriteMask == D3D12_DEPTH_WRITE_MASK_ALL;
+                    }
+                }
+                rec.num_rtvs = rt_sig.num_rtvs;
+                for (uint8_t k = 0; k < rt_sig.num_rtvs && k < 8u; ++k) {
+                    uint64_t bva = 0;
+                    if (resolve_guest_desc_base_va(op.rtvs[k], bva)) {
+                        rec.rt_vas[k] = bva;
+                    }
+                    rec.rt_fmts[k] = static_cast<uint32_t>(rt_sig.rtv_formats[k]);
+                    rec.rt_ws[k] = (k == 0) ? rt0_w : 0u;
+                    rec.rt_hs[k] = (k == 0) ? rt0_h : 0u;
+                }
+                if (has_valid_dsv) {
+                    rec.has_dsv = true;
+                    uint64_t dva = 0;
+                    if (op.has_dsv && resolve_guest_desc_base_va(op.dsv, dva)) rec.dsv_va = dva;
+                    rec.dsv_fmt = static_cast<uint32_t>(rt_sig.dsv_format);
+                    rec.dsv_w = rt0_w;
+                    rec.dsv_h = rt0_h;
+                }
+                rec.has_vp = true;
+                rec.vp_x = vp.TopLeftX; rec.vp_y = vp.TopLeftY;
+                rec.vp_w = vp.Width; rec.vp_h = vp.Height;
+                rec.vp_min = vp.MinDepth; rec.vp_max = vp.MaxDepth;
+                rec.has_sc = true;
+                rec.sc_left = sc.left; rec.sc_top = sc.top;
+                rec.sc_right = sc.right; rec.sc_bottom = sc.bottom;
+                rec.executed = true;
+                rpg_record(op, rec);
+            }
             last_op_kind_ = static_cast<uint8_t>(op.kind);
             last_pso_key_ = op.pso_key;
 
@@ -1982,6 +2540,20 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
             const UINT gy = (std::clamp<UINT>)(op.gy, 1u, kMaxDispatchGroupsAxis);
             const UINT gz = (std::clamp<UINT>)(op.gz, 1u, kMaxDispatchGroupsAxis);
             cmd_list_->Dispatch(gx, gy, gz);
+            if (rpg_capturing_now) {
+                RpgOpRecord rec{};
+                rec.pso_key = op.pso_key;
+                rec.is_fallback = is_fallback;
+                rec.gx = gx; rec.gy = gy; rec.gz = gz;
+                rec.cull_mode = 0;
+                const auto ph = pipe_mgr.pso_stage_hashes(op.pso_key);
+                if (ph.valid) {
+                    rec.vs_hash = ph.vs_hash; rec.ms_hash = ph.ms_hash;
+                    rec.ps_hash = ph.ps_hash; rec.cs_hash = ph.cs_hash;
+                }
+                rec.executed = true;
+                rpg_record(op, rec);
+            }
             last_op_kind_ = static_cast<uint8_t>(op.kind);
             last_pso_key_ = op.pso_key;
 
@@ -2064,7 +2636,7 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
 
             D3D12_CPU_DESCRIPTOR_HANDLE bound_dsv{};
             bool has_valid_dsv = false;
-            if (op.has_dsv && dsv_cursor_ < dsv_limit) {
+            if (op.has_dsv) {
                 uint64_t dsv_va = 0;
                 if (resolve_guest_desc_base_va(op.dsv, dsv_va)) {
                     ID3D12Resource* nat = tracker.acquire_native_resource(
@@ -2079,24 +2651,35 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
                             dfmt != DXGI_FORMAT_UNKNOWN &&
                             (rt_sig.num_rtvs == 0 || sc == rt_sig.sample_count)) {
                             const auto prev_state = tracker.get_resource_state(dsv_va);
-                            emit_transition(cmd_list_, nat, prev_state, D3D12_RESOURCE_STATE_DEPTH_WRITE);
-                            tracker.set_resource_state(dsv_va, D3D12_RESOURCE_STATE_DEPTH_WRITE);
-
-                            bound_dsv = dsv_heap_->GetCPUDescriptorHandleForHeapStart();
-                            bound_dsv.ptr += static_cast<SIZE_T>(dsv_cursor_++) * dsv_stride_;
-                            D3D12_DEPTH_STENCIL_VIEW_DESC dsvd{};
-                            dsvd.Format = dfmt;
-                            dsvd.ViewDimension = (sc > 1)
-                                ? D3D12_DSV_DIMENSION_TEXTURE2DMS : D3D12_DSV_DIMENSION_TEXTURE2D;
-                            ctx.device->CreateDepthStencilView(nat, &dsvd, bound_dsv);
-
-                            rt_sig.dsv_format = dfmt;
-                            if (rt_sig.num_rtvs == 0) {
-                                rt0_w = static_cast<uint32_t>(rd.Width);
-                                rt0_h = rd.Height;
-                                rt_sig.sample_count = sc;
+                            if (prev_state != D3D12_RESOURCE_STATE_DEPTH_WRITE) {
+                                emit_transition(cmd_list_, nat, prev_state, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+                                tracker.set_resource_state(dsv_va, D3D12_RESOURCE_STATE_DEPTH_WRITE);
                             }
-                            has_valid_dsv = true;
+
+                            const bool is_ms_dsv = sc > 1;
+                            const uint64_t dkey = rtv_cache_key(dsv_va, dfmt, is_ms_dsv);
+                            if (auto dit = dsv_handle_cache.find(dkey); dit != dsv_handle_cache.end()) {
+                                bound_dsv = dit->second;
+                                has_valid_dsv = true;
+                            } else if (dsv_cursor_ < dsv_limit) {
+                                bound_dsv = dsv_heap_->GetCPUDescriptorHandleForHeapStart();
+                                bound_dsv.ptr += static_cast<SIZE_T>(dsv_cursor_++) * dsv_stride_;
+                                D3D12_DEPTH_STENCIL_VIEW_DESC dsvd{};
+                                dsvd.Format = dfmt;
+                                dsvd.ViewDimension = is_ms_dsv
+                                    ? D3D12_DSV_DIMENSION_TEXTURE2DMS : D3D12_DSV_DIMENSION_TEXTURE2D;
+                                ctx.device->CreateDepthStencilView(nat, &dsvd, bound_dsv);
+                                dsv_handle_cache.emplace(dkey, bound_dsv);
+                                has_valid_dsv = true;
+                            }
+                            if (has_valid_dsv) {
+                                rt_sig.dsv_format = dfmt;
+                                if (rt_sig.num_rtvs == 0) {
+                                    rt0_w = static_cast<uint32_t>(rd.Width);
+                                    rt0_h = rd.Height;
+                                    rt_sig.sample_count = sc;
+                                }
+                            }
                         }
                     }
                 }
@@ -2166,10 +2749,61 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
             const UINT gy = (std::clamp<UINT>)(op.gy, 1u, kMaxDispatchGroupsAxis);
             const UINT gz = (std::clamp<UINT>)(op.gz, 1u, kMaxDispatchGroupsAxis);
             cmd_list6_->DispatchMesh(gx, gy, gz);
+            if (rpg_capturing_now) {
+                RpgOpRecord rec{};
+                rec.pso_key = op.pso_key;
+                rec.is_fallback = is_fallback;
+                rec.topo = 0u;
+                rec.topo_name = "MESH";
+                rec.gx = gx; rec.gy = gy; rec.gz = gz;
+                rec.cull_mode = 0;
+                {
+                    const auto ph = pipe_mgr.pso_stage_hashes(op.pso_key);
+                    if (ph.valid) {
+                        rec.vs_hash = ph.vs_hash; rec.ms_hash = ph.ms_hash;
+                        rec.ps_hash = ph.ps_hash; rec.cs_hash = ph.cs_hash;
+                    }
+                    D3D12_BLEND_DESC bd{};
+                    D3D12_DEPTH_STENCIL_DESC dd{};
+                    if (pipe_mgr.guest_blend_ds_desc(op.pso_key, &bd, &dd)) {
+                        rec.blend_enable_rt0 = bd.RenderTarget[0].BlendEnable != FALSE;
+                        rec.blend_src = bd.RenderTarget[0].SrcBlend;
+                        rec.blend_dst = bd.RenderTarget[0].DestBlend;
+                        rec.blend_op = bd.RenderTarget[0].BlendOp;
+                        rec.depth_enable = dd.DepthEnable != FALSE;
+                        rec.depth_write = dd.DepthWriteMask == D3D12_DEPTH_WRITE_MASK_ALL;
+                    }
+                }
+                rec.num_rtvs = rt_sig.num_rtvs;
+                for (uint8_t k = 0; k < rt_sig.num_rtvs && k < 8u; ++k) {
+                    rec.rt_vas[k] = bound_rtv_vas[k];
+                    rec.rt_fmts[k] = static_cast<uint32_t>(rt_sig.rtv_formats[k]);
+                    rec.rt_ws[k] = (k == 0) ? rt0_w : 0u;
+                    rec.rt_hs[k] = (k == 0) ? rt0_h : 0u;
+                }
+                if (has_valid_dsv) {
+                    rec.has_dsv = true;
+                    uint64_t dva = 0;
+                    if (op.has_dsv && resolve_guest_desc_base_va(op.dsv, dva)) rec.dsv_va = dva;
+                    rec.dsv_fmt = static_cast<uint32_t>(rt_sig.dsv_format);
+                    rec.dsv_w = rt0_w;
+                    rec.dsv_h = rt0_h;
+                }
+                rec.has_vp = true;
+                rec.vp_x = vp.TopLeftX; rec.vp_y = vp.TopLeftY;
+                rec.vp_w = vp.Width; rec.vp_h = vp.Height;
+                rec.vp_min = vp.MinDepth; rec.vp_max = vp.MaxDepth;
+                rec.has_sc = true;
+                rec.sc_left = sc.left; rec.sc_top = sc.top;
+                rec.sc_right = sc.right; rec.sc_bottom = sc.bottom;
+                rec.executed = true;
+                rpg_record(op, rec);
+            }
             last_op_kind_ = static_cast<uint8_t>(op.kind);
             last_pso_key_ = op.pso_key;
 
             dx12_mesh_dispatches_.fetch_add(1, std::memory_order_relaxed);
+            frame_mesh_dispatches_.fetch_add(1, std::memory_order_relaxed);
             dx12_draws_total_.fetch_add(1, std::memory_order_relaxed);
             if (is_fallback) {
                 dx12_fallback_draws_.fetch_add(1, std::memory_order_relaxed);
@@ -2285,7 +2919,7 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
 
                 D3D12_CPU_DESCRIPTOR_HANDLE bound_dsv{};
                 bool has_valid_dsv = false;
-                if (op.has_dsv && dsv_cursor_ < dsv_limit) {
+                if (op.has_dsv) {
                     uint64_t dsv_va = 0;
                     if (resolve_guest_desc_base_va(op.dsv, dsv_va)) {
                         ID3D12Resource* nat = tracker.acquire_native_resource(
@@ -2300,24 +2934,35 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
                                 dfmt != DXGI_FORMAT_UNKNOWN &&
                                 (rt_sig.num_rtvs == 0 || sc == rt_sig.sample_count)) {
                                 const auto prev_state = tracker.get_resource_state(dsv_va);
-                                emit_transition(cmd_list_, nat, prev_state, D3D12_RESOURCE_STATE_DEPTH_WRITE);
-                                tracker.set_resource_state(dsv_va, D3D12_RESOURCE_STATE_DEPTH_WRITE);
-
-                                bound_dsv = dsv_heap_->GetCPUDescriptorHandleForHeapStart();
-                                bound_dsv.ptr += static_cast<SIZE_T>(dsv_cursor_++) * dsv_stride_;
-                                D3D12_DEPTH_STENCIL_VIEW_DESC dsvd{};
-                                dsvd.Format = dfmt;
-                                dsvd.ViewDimension = (sc > 1)
-                                    ? D3D12_DSV_DIMENSION_TEXTURE2DMS : D3D12_DSV_DIMENSION_TEXTURE2D;
-                                ctx.device->CreateDepthStencilView(nat, &dsvd, bound_dsv);
-
-                                rt_sig.dsv_format = dfmt;
-                                if (rt_sig.num_rtvs == 0) {
-                                    rt0_w = static_cast<uint32_t>(rd.Width);
-                                    rt0_h = rd.Height;
-                                    rt_sig.sample_count = sc;
+                                if (prev_state != D3D12_RESOURCE_STATE_DEPTH_WRITE) {
+                                    emit_transition(cmd_list_, nat, prev_state, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+                                    tracker.set_resource_state(dsv_va, D3D12_RESOURCE_STATE_DEPTH_WRITE);
                                 }
-                                has_valid_dsv = true;
+
+                                const bool is_ms_dsv = sc > 1;
+                                const uint64_t dkey = rtv_cache_key(dsv_va, dfmt, is_ms_dsv);
+                                if (auto dit = dsv_handle_cache.find(dkey); dit != dsv_handle_cache.end()) {
+                                    bound_dsv = dit->second;
+                                    has_valid_dsv = true;
+                                } else if (dsv_cursor_ < dsv_limit) {
+                                    bound_dsv = dsv_heap_->GetCPUDescriptorHandleForHeapStart();
+                                    bound_dsv.ptr += static_cast<SIZE_T>(dsv_cursor_++) * dsv_stride_;
+                                    D3D12_DEPTH_STENCIL_VIEW_DESC dsvd{};
+                                    dsvd.Format = dfmt;
+                                    dsvd.ViewDimension = is_ms_dsv
+                                        ? D3D12_DSV_DIMENSION_TEXTURE2DMS : D3D12_DSV_DIMENSION_TEXTURE2D;
+                                    ctx.device->CreateDepthStencilView(nat, &dsvd, bound_dsv);
+                                    dsv_handle_cache.emplace(dkey, bound_dsv);
+                                    has_valid_dsv = true;
+                                }
+                                if (has_valid_dsv) {
+                                    rt_sig.dsv_format = dfmt;
+                                    if (rt_sig.num_rtvs == 0) {
+                                        rt0_w = static_cast<uint32_t>(rd.Width);
+                                        rt0_h = rd.Height;
+                                        rt_sig.sample_count = sc;
+                                    }
+                                }
                             }
                         }
                     }
@@ -2334,7 +2979,8 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
                 if (!handles_valid || (has_valid_dsv && bound_dsv.ptr == 0)) continue;
 
                 rt_sig.is_rectlist = (!use_mesh && ik == IndirectExecKind::Draw &&
-                                      op.topo == static_cast<D3D12_PRIMITIVE_TOPOLOGY>(17)) ? 1u : 0u;
+                                      (op.topo == static_cast<D3D12_PRIMITIVE_TOPOLOGY>(17) ||
+                                       Dx12PipelineManager::instance().pso_prefers_rectlist(op.pso_key))) ? 1u : 0u;
 
                 ID3D12PipelineState* pso = use_mesh
                     ? pipe_mgr.resolve_mesh_pso(op.pso_key, rt_sig, &is_fallback)
@@ -2576,6 +3222,41 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
             }
 
             if (did_exec) {
+                if (rpg_capturing_now) {
+                    RpgOpRecord rec{};
+                    rec.pso_key = op.pso_key;
+                    rec.is_fallback = is_fallback;
+                    rec.topo = static_cast<uint32_t>(op.topo);
+                    rec.topo_name = (ik == IndirectExecKind::DispatchMesh)
+                        ? "MESH" : rpg_topology_name(rec.topo);
+                    rec.instance_count = op.indirect_max_count;
+                    rec.cull_mode = 0;
+                    {
+                        const auto ph = pipe_mgr.pso_stage_hashes(op.pso_key);
+                        if (ph.valid) {
+                            rec.vs_hash = ph.vs_hash; rec.ms_hash = ph.ms_hash;
+                            rec.ps_hash = ph.ps_hash; rec.cs_hash = ph.cs_hash;
+                        }
+                        D3D12_BLEND_DESC bd{};
+                        D3D12_DEPTH_STENCIL_DESC dd{};
+                        if (pipe_mgr.guest_blend_ds_desc(op.pso_key, &bd, &dd)) {
+                            rec.blend_enable_rt0 = bd.RenderTarget[0].BlendEnable != FALSE;
+                            rec.blend_src = bd.RenderTarget[0].SrcBlend;
+                            rec.blend_dst = bd.RenderTarget[0].DestBlend;
+                            rec.blend_op = bd.RenderTarget[0].BlendOp;
+                            rec.depth_enable = dd.DepthEnable != FALSE;
+                            rec.depth_write = dd.DepthWriteMask == D3D12_DEPTH_WRITE_MASK_ALL;
+                        }
+                    }
+                    if (rt0_va != 0) {
+                        rec.num_rtvs = 1;
+                        rec.rt_vas[0] = rt0_va;
+                        rec.rt_ws[0] = rt0_w;
+                        rec.rt_hs[0] = rt0_h;
+                    }
+                    rec.executed = true;
+                    rpg_record(op, rec);
+                }
                 last_op_kind_ = static_cast<uint8_t>(op.kind);
                 last_pso_key_ = op.pso_key;
                 dx12_indirect_execs_.fetch_add(1, std::memory_order_relaxed);
@@ -2588,6 +3269,7 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
                 } else {
                     if (ik == IndirectExecKind::DispatchMesh) {
                         dx12_mesh_dispatches_.fetch_add(1, std::memory_order_relaxed);
+                        frame_mesh_dispatches_.fetch_add(1, std::memory_order_relaxed);
                     }
                     dx12_draws_total_.fetch_add(1, std::memory_order_relaxed);
                     if (is_fallback) {
@@ -2690,6 +3372,12 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
             }
         }
     }
+
+    if (rpg_submit) Dx12RenderPassGraph::instance().on_submit_end();
+}
+
+uint32_t Dx12CommandExecutor::consume_frame_mesh_dispatches() {
+    return frame_mesh_dispatches_.exchange(0, std::memory_order_relaxed);
 }
 
 uint32_t Dx12CommandExecutor::consume_frame_dx12_draws() {
@@ -2729,6 +3417,7 @@ uint64_t Dx12CommandExecutor::sample_invalid_guest_desc_count() {
 
 Dx12ExecStats Dx12CommandExecutor::stats() const {
     Dx12ExecStats s{};
+    // v0.11: contadores de descarte (carga fuera del bloque principal para no tocar logica)
     s.submits_total         = submits_total_.load(std::memory_order_relaxed);
     s.dx12_draws_total      = dx12_draws_total_.load(std::memory_order_relaxed);
     s.dx12_real_pso_draws   = dx12_real_pso_draws_.load(std::memory_order_relaxed);
@@ -2741,6 +3430,18 @@ Dx12ExecStats Dx12CommandExecutor::stats() const {
     s.detile_flushes_total  = detile_flushes_total_.load(std::memory_order_relaxed);
     s.invalid_guest_descs   = invalid_guest_descs_.load(std::memory_order_relaxed) +
                               Dx12DescriptorManager::instance().invalid_guest_desc_count();
+    s.clr_drop_bad_desc = clr_drop_bad_desc_.load(std::memory_order_relaxed);
+    s.clr_drop_ops_cap  = clr_drop_ops_cap_.load(std::memory_order_relaxed);
+    s.clr_drop_rtv_cap  = clr_drop_rtv_cap_.load(std::memory_order_relaxed);
+    s.clr_drop_dsv_cap  = clr_drop_dsv_cap_.load(std::memory_order_relaxed);
+    s.clr_drop_no_va    = clr_drop_no_va_.load(std::memory_order_relaxed);
+    s.clr_drop_no_nat   = clr_drop_no_nat_.load(std::memory_order_relaxed);
+    s.clr_drop_no_flag  = clr_drop_no_flag_.load(std::memory_order_relaxed);
+    s.clr_drop_bad_fmt  = clr_drop_bad_fmt_.load(std::memory_order_relaxed);
+    s.ops_truncated     = get_record_ops_truncated();
+    s.gpu_copy_res_exec = gpu_copy_res_exec_.load(std::memory_order_relaxed);
+    s.gpu_copy_tex_exec = gpu_copy_tex_exec_.load(std::memory_order_relaxed);
+    s.gpu_copy_skipped  = gpu_copy_skipped_.load(std::memory_order_relaxed);
     return s;
 }
 

@@ -117,6 +117,26 @@ public:
     /// Lock-free notification from PresentX (never blocks or serializes on the present thread).
     void notify_frame_present(uint64_t frame, bool bink_active);
 
+    struct PsoHashes {
+        uint64_t vs_hash = 0;
+        uint64_t ms_hash = 0;
+        uint64_t ps_hash = 0;
+        uint64_t cs_hash = 0;
+        bool     valid   = false;
+    };
+
+    /// v0.11 read-only: stage hashes registrados para un pso_key (RenderPassGraph).
+    [[nodiscard]] PsoHashes pso_stage_hashes(uint64_t pso_key) const;
+
+    /// v0.11 read-only: blend/depth guests registrados (RenderPassGraph). Sin claves: false.
+    [[nodiscard]] bool guest_blend_ds_desc(uint64_t pso_key,
+                                          D3D12_BLEND_DESC* out_blend,
+                                          D3D12_DEPTH_STENCIL_DESC* out_ds) const;
+
+    /// v0.11 read-only: true si el VS del PSO sintetiza un rect RECTLIST desde SV_VertexID
+    /// (detectado estructuralmente al registrar; no depende de hashes).
+    [[nodiscard]] bool pso_prefers_rectlist(uint64_t pso_key) const;
+
     [[nodiscard]] Dx12PipelineStats stats() const;
 
 private:

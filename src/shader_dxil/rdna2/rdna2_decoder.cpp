@@ -1208,6 +1208,7 @@ bool decode_rdna2_shader(const XboxShaderStageInfo& stage_info, Rdna2DecodedProg
                     : make_vgpr(w1 & 0xFFu, out.max_vgpr);
                 inst.extra0 = 1u;
                 inst.extra1 = w1;
+                inst.is_sdwa = true;
             } else if (s0 == 0xFAu || s0 == 0xE9u || s0 == 0xEAu) { // DPP16/DPP8 (2 dwords)
                 inst.dword_count = 2;
                 inst.src[0] = make_vgpr(w1 & 0xFFu, out.max_vgpr);
@@ -1239,6 +1240,7 @@ bool decode_rdna2_shader(const XboxShaderStageInfo& stage_info, Rdna2DecodedProg
                     : make_vgpr(v1, out.max_vgpr);
                 inst.extra0 = 1u;
                 inst.extra1 = w1;
+                inst.is_sdwa = true;
             } else if (s0 == 0xFAu || s0 == 0xE9u || s0 == 0xEAu) {
                 inst.dword_count = 2;
                 inst.src[0] = make_vgpr(w1 & 0xFFu, out.max_vgpr);
@@ -1272,6 +1274,7 @@ bool decode_rdna2_shader(const XboxShaderStageInfo& stage_info, Rdna2DecodedProg
                     : make_vgpr(v1, out.max_vgpr);
                 inst.extra0 = 1u;
                 inst.extra1 = w1;
+                inst.is_sdwa = true;
             } else if (s0 == 0xFAu || s0 == 0xE9u || s0 == 0xEAu) { // DPP16/DPP8 (2 dwords)
                 inst.dword_count = 2;
                 inst.src[0] = make_vgpr(w1 & 0xFFu, out.max_vgpr);

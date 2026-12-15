@@ -30,11 +30,24 @@ struct PresentOverlayStats {
     uint64_t bink_decode_seq     = 0;
     uint32_t bink_w              = 0;
     uint32_t bink_h              = 0;
+    uint8_t  bink_mode           = 0; // BinkOverlayMode
+    uint32_t bink_suppressed_count = 0;
+    uint32_t bink_suppressed_w     = 0;
+    uint32_t bink_suppressed_h     = 0;
     bool     bink_active         = false;
     bool     guest_blitted       = false;
     uint64_t iat_hooks           = 0;
     uint64_t vram_budget_mb      = 7054;
 };
+
+enum class BinkOverlayMode : uint8_t { Auto = 0, ForceOff = 1, ForceOn = 2 };
+
+const char* bink_overlay_mode_name(BinkOverlayMode m) noexcept;
+BinkOverlayMode bink_overlay_mode_from_env() noexcept;
+
+/// True solo si el overlay dibujo un FMV calificado sustituyendo el blit del swapchain
+/// (Auto/ForceOn sobre FMV). Lo lee el executor para el candado de skip de draws.
+bool bink_overlay_replacing_swapchain() noexcept;
 
 class Dx12BinkOverlay {
 public:
@@ -68,6 +81,13 @@ public:
     void set_iat_hook_count(uint64_t count) { iat_hooks_.store(count, std::memory_order_relaxed); }
     void set_vram_budget_mb(uint64_t mb) { vram_budget_mb_.store(mb, std::memory_order_relaxed); }
     void toggle_overlay() { show_overlay_ = !show_overlay_; }
+    void cycle_bink_mode();
+    [[nodiscard]] BinkOverlayMode bink_mode() const noexcept {
+        return static_cast<BinkOverlayMode>(bink_mode_.load(std::memory_order_relaxed));
+    }
+    [[nodiscard]] bool bink_replacing() const noexcept {
+        return bink_replacing_.load(std::memory_order_relaxed);
+    }
 
     /// ImGui SRV descriptor allocator callbacks (slots 3..kSrvHeapSize-1).
     void alloc_imgui_srv(D3D12_CPU_DESCRIPTOR_HANDLE* out_cpu,
@@ -128,6 +148,12 @@ private:
     uint64_t              last_uploaded_seq_ = 0;
     bool                  bink_textures_ready_ = false;
     bool                  last_bink_active_    = false;
+
+    std::atomic<uint8_t>  bink_mode_{static_cast<uint8_t>(BinkOverlayMode::Auto)};
+    std::atomic<bool>     bink_replacing_{false};
+    uint32_t              bink_suppressed_count_ = 0;
+    uint32_t              bink_suppressed_w_     = 0;
+    uint32_t              bink_suppressed_h_     = 0;
 
     bool                  imgui_ready_      = false;
     bool                  initialized_      = false;

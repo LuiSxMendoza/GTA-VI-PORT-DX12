@@ -168,8 +168,25 @@ bool parse_xbox_pso(const uint64_t* raw_qwords, uint32_t qword_count, XboxPsoInf
     if (cands.empty()) return false;
 
     out.is_xbox_native = true;
+    // A tiny early "Unknown" stage (e.g. a 2-instruction S_INST_PREFETCH; S_ENDPGM stub)
+    // carries no graphics exports and must not mask a real Mesh shader that lives in the
+    // documented q[13] slot. Only a non-stub early candidate keeps the legacy CS-only rule.
+    auto is_empty_stub = [](const RawCandidate& c) -> bool {
+        if (c.stage != ShaderStage::Unknown) return false;
+        XboxShaderStageInfo tmp{};
+        tmp.stage = ShaderStage::Unknown;
+        tmp.code_ptr = c.code_ptr;
+        tmp.code_size = c.code_sz;
+        tmp.prologue_bytes = c.prologue;
+        Rdna2DecodedProgram prog{};
+        if (!decode_rdna2_shader(tmp, prog)) return true;
+        return prog.instructions.size() <= 4u &&
+               !prog.exports_pos0 && !prog.exports_prim && !prog.has_gs_alloc_req &&
+               prog.mrt_export_mask == 0u && prog.param_export_mask == 0u;
+    };
     const bool early_cs_only =
         !cands.empty() && cands[0].stage == ShaderStage::Unknown && cands[0].idx <= 12u &&
+        !is_empty_stub(cands[0]) &&
         std::none_of(cands.begin(), cands.end(), [](const RawCandidate& c) {
             return c.idx < 13u &&
                    (c.stage == ShaderStage::Vertex || c.stage == ShaderStage::Pixel || c.stage == ShaderStage::Mesh);
@@ -199,7 +216,10 @@ bool parse_xbox_pso(const uint64_t* raw_qwords, uint32_t qword_count, XboxPsoInf
 
     for (const auto& c : cands) {
         if (early_cs_only && c.idx >= 13u) continue;
-        if (c.stage != ShaderStage::Unknown && c.idx > kMaxGraphicsStageIdx) continue;
+        // A real Mesh shader at q[13] (or any documented slot) must be accepted even if
+        // the early q[5] slot held an empty stub that classified as Unknown/CS.
+        if (c.stage != ShaderStage::Unknown && c.stage != ShaderStage::Mesh && c.idx > kMaxGraphicsStageIdx) continue;
+        if (c.stage == ShaderStage::Mesh && c.idx > 16u) continue;
         XboxShaderStageInfo st{};
         st.header_ptr     = c.hdr_ptr;
         st.header_size    = c.hdr_sz;
@@ -222,6 +242,47 @@ bool parse_xbox_pso(const uint64_t* raw_qwords, uint32_t qword_count, XboxPsoInf
             out.cs = st;
             if (!has_gfx_exports) {
                 out.is_compute = true;
+            }
+        }
+    }
+
+    // Structural RECTLIST detection (no hash hardcoding): an Xbox graphics PSO whose VS
+    // synthesizes a fullscreen rect from SV_VertexID (3 vertices TL/BL/TR) with zero vertex
+    // buffer / SMEM / image inputs, zero param exports and a single EXP_POS0. Such pipelines
+    // are authored for VGT RECTLIST semantics even when the guest stream calls
+    // IASetPrimitiveTopology(TRIANGLELIST), so the draw executor must bind the "G3R2" GS.
+    if (!out.is_mesh && out.vs.code_ptr && out.vs.code_size > 0) {
+        XboxShaderStageInfo vs_info{};
+        vs_info.stage = ShaderStage::Vertex;
+        vs_info.code_ptr = out.vs.code_ptr;
+        vs_info.code_size = out.vs.code_size;
+        vs_info.prologue_bytes = out.vs.prologue_bytes;
+        Rdna2DecodedProgram vprog{};
+        if (decode_rdna2_shader(vs_info, vprog) && vprog.exports_pos0 &&
+            !vprog.exports_prim && !vprog.has_gs_alloc_req &&
+            vprog.param_export_mask == 0u && vprog.mrt_export_mask == 0u &&
+            vprog.vbuf_loads == 0u && vprog.smem_loads == 0u && vprog.image_samples == 0u &&
+            vprog.max_vgpr <= 8u) {
+            uint32_t pos_exports = 0;
+            bool reads_vtx_id = false;
+            bool has_pos0 = false;
+            for (const auto& inst : vprog.instructions) {
+                if (inst.encoding == Rdna2Encoding::EXP && inst.opcode == 12u) {
+                    ++pos_exports;
+                    has_pos0 = true;
+                }
+                if (inst.encoding == Rdna2Encoding::VOP1 || inst.encoding == Rdna2Encoding::VOP2 ||
+                    inst.encoding == Rdna2Encoding::VOP3) {
+                    for (uint32_t si = 0u; si < inst.src_count; ++si) {
+                        if (inst.src[si].kind == Rdna2Operand::Kind::VGPR &&
+                            inst.src[si].reg == 0u) {
+                            reads_vtx_id = true;
+                        }
+                    }
+                }
+            }
+            if (has_pos0 && pos_exports == 1u && reads_vtx_id) {
+                out.is_rectlist_vs = true;
             }
         }
     }

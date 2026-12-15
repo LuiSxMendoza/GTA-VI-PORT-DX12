@@ -1562,24 +1562,81 @@ struct BinkActiveMovie {
     uint32_t  c_pitch      = 0;
     uint32_t  active_slot  = 0;
     uint64_t  decode_seq   = 0;
+    uint32_t  hdr_flags    = 0; // hdr[8] (bnk+0x20); bit0=1 => TV in-world
+    uint64_t  last_decode_tick_ms = 0;
     bool      active       = false;
     bool      paused       = false;
     std::array<BinkPlaneSlot, 4> slots{};
 };
 
 static std::mutex g_bink_movie_mtx;
-static BinkActiveMovie g_bink_movie;
+// v0.11 Ronda 1: hasta 8 handles bnk concurrentes (FMV + TVs in-world en paralelo).
+static constexpr size_t kMaxBinkMovies = 8;
+static std::array<BinkActiveMovie, kMaxBinkMovies> g_bink_movies{};
+
+// Atomicos globales recomputados desde la tabla (declarados antes de su uso).
+static std::atomic<uintptr_t> g_bink_active_bnk{0};
+static std::atomic<bool> g_bink_video_playing{false};
+static std::atomic<uint32_t> g_bink_active_width{0};
+static std::atomic<uint64_t> g_bink_decode_seq_atomic{0};
+static std::atomic<uint64_t> g_bink_last_decode_tick_ms{0};
+
+static BinkActiveMovie* bink_find_locked(uintptr_t bnk) {
+    if (bnk == 0) return nullptr;
+    for (auto& m : g_bink_movies) {
+        if (m.bnk == bnk) return &m;
+    }
+    return nullptr;
+}
+
+static BinkActiveMovie* bink_find_or_alloc_locked(uintptr_t bnk) {
+    if (BinkActiveMovie* found = bink_find_locked(bnk)) return found;
+    for (auto& m : g_bink_movies) {
+        if (m.bnk == 0 || !m.active) return &m;
+    }
+    // Tabla llena: reutiliza el slot inactivo mas antiguo (menor seq).
+    BinkActiveMovie* best = nullptr;
+    for (auto& m : g_bink_movies) {
+        if (!m.active && (!best || m.decode_seq < best->decode_seq)) best = &m;
+    }
+    return best;
+}
+
+static uint32_t bink_read_hdr_flags(uintptr_t bnk) {
+    uint32_t hdr[9]{};
+    if (bnk && safe_read_u32_array(reinterpret_cast<const void*>(bnk), hdr, 9)) {
+        return hdr[8];
+    }
+    return 0;
+}
+
+// Recomputa atomicos globales desde la tabla (mayor area activa decodificando).
+static void bink_recompute_globals_locked() {
+    const BinkActiveMovie* best = nullptr;
+    uint64_t best_area = 0;
+    for (const auto& m : g_bink_movies) {
+        if (!m.active || m.paused || m.decode_seq == 0) continue;
+        const uint64_t area = static_cast<uint64_t>(m.y_w) * m.y_h;
+        if (area > best_area) { best_area = area; best = &m; }
+    }
+    if (best) {
+        g_bink_video_playing.store(true, std::memory_order_release);
+        g_bink_active_width.store(best->y_w, std::memory_order_release);
+        g_bink_decode_seq_atomic.store(best->decode_seq, std::memory_order_release);
+        g_bink_last_decode_tick_ms.store(best->last_decode_tick_ms, std::memory_order_release);
+        g_bink_active_bnk.store(best->bnk, std::memory_order_release);
+    } else {
+        g_bink_video_playing.store(false, std::memory_order_release);
+        g_bink_active_width.store(0, std::memory_order_release);
+        g_bink_last_decode_tick_ms.store(0, std::memory_order_release);
+    }
+}
 static std::atomic<uint32_t> g_bink_started_threads_mask{0};
 
 static std::atomic<uint64_t> g_bink_skip_calls{0};
 static std::atomic<uint64_t> g_bink_skip_yes{0};
 static std::atomic<uint64_t> g_bink_wait_calls{0};
 static std::atomic<uint64_t> g_bink_wait_yes{0};
-static std::atomic<uintptr_t> g_bink_active_bnk{0};
-static std::atomic<bool> g_bink_video_playing{false};
-static std::atomic<uint32_t> g_bink_active_width{0};
-static std::atomic<uint64_t> g_bink_decode_seq_atomic{0};
-static std::atomic<uint64_t> g_bink_last_decode_tick_ms{0};
 
 static thread_local int g_bink_in_close = 0;
 static thread_local int g_bink_in_pause = 0;
@@ -1632,19 +1689,20 @@ static void WINAPI Hooked_BinkClose(void* bnk) {
     uintptr_t cur = reinterpret_cast<uintptr_t>(bnk);
     {
         std::lock_guard lk(g_bink_movie_mtx);
-        if (cur != 0 && g_bink_movie.bnk == cur) {
-            g_bink_movie.active = false;
-            g_bink_movie.paused = false;
-            g_bink_movie.bnk = 0;
-            g_bink_movie.fb_set = 0;
-            g_bink_video_playing.store(false, std::memory_order_release);
-            g_bink_active_width.store(0, std::memory_order_release);
-            g_bink_decode_seq_atomic.store(0, std::memory_order_release);
-            g_bink_last_decode_tick_ms.store(0, std::memory_order_release);
-            g_bink_last_y_ptr.store(0, std::memory_order_relaxed);
-            g_bink_last_y_pitch.store(0, std::memory_order_relaxed);
-            g_bink_last_y_h.store(0, std::memory_order_relaxed);
-            g_bink_last_fb_set.store(0, std::memory_order_relaxed);
+        if (cur != 0) {
+            // Libera solo el slot del handle cerrado (sin tocar otros clips abiertos).
+            if (BinkActiveMovie* m = bink_find_locked(cur)) {
+                *m = BinkActiveMovie{};
+            }
+            bink_recompute_globals_locked();
+            bool any_active = false;
+            for (const auto& mm : g_bink_movies) any_active = any_active || mm.active;
+            if (!any_active) {
+                g_bink_last_y_ptr.store(0, std::memory_order_relaxed);
+                g_bink_last_y_pitch.store(0, std::memory_order_relaxed);
+                g_bink_last_y_h.store(0, std::memory_order_relaxed);
+                g_bink_last_fb_set.store(0, std::memory_order_relaxed);
+            }
         }
     }
     const bool is_active = (cur != 0) && g_bink_active_bnk.compare_exchange_strong(cur, 0, std::memory_order_relaxed);
@@ -1663,10 +1721,11 @@ static int32_t WINAPI Hooked_BinkPause(void* bnk, int32_t pause) {
     const int32_t r = g_orig_bink_pause(bnk, pause);
     if (bnk) {
         std::lock_guard lk(g_bink_movie_mtx);
-        if (g_bink_movie.active && g_bink_movie.bnk == reinterpret_cast<uintptr_t>(bnk)) {
-            g_bink_movie.paused = (pause != 0);
-            g_bink_video_playing.store(g_bink_movie.active && !g_bink_movie.paused,
-                                       std::memory_order_release);
+        if (BinkActiveMovie* m = bink_find_locked(reinterpret_cast<uintptr_t>(bnk))) {
+            if (m->active) {
+                m->paused = (pause != 0);
+                bink_recompute_globals_locked();
+            }
         }
     }
     if (g_bink_in_close == 0) {
@@ -1764,7 +1823,8 @@ static int32_t WINAPI Hooked_BinkDoFrameAsyncMulti(void* bnk, uint32_t* threads,
         bool is_4k_movie = false;
         {
             std::lock_guard lk(g_bink_movie_mtx);
-            is_4k_movie = g_bink_movie.active && g_bink_movie.bnk == reinterpret_cast<uintptr_t>(bnk) && g_bink_movie.y_w >= 1920;
+            const BinkActiveMovie* m = bink_find_locked(reinterpret_cast<uintptr_t>(bnk));
+            is_4k_movie = m && m->active && m->y_w >= 1920;
         }
         if (is_4k_movie) {
             const uint32_t mask = g_bink_started_threads_mask.load(std::memory_order_relaxed);
@@ -1897,29 +1957,32 @@ static void WINAPI Hooked_BinkRegisterFrameBuffers(void* bnk, void* set) {
                 const uint32_t c_pitch = (c_lo >= c_w) ? c_lo : ((c_w + 255u) & ~255u);
                 std::lock_guard lk(g_bink_movie_mtx);
                 const uintptr_t new_bnk = reinterpret_cast<uintptr_t>(bnk);
-                if (g_bink_movie.bnk != new_bnk) {
-                    g_bink_movie.decode_seq = 0;
-                    g_bink_decode_seq_atomic.store(0, std::memory_order_release);
-                    g_bink_last_decode_tick_ms.store(0, std::memory_order_release);
+                BinkActiveMovie* slot = bink_find_or_alloc_locked(new_bnk);
+                if (slot) {
+                    if (slot->bnk != new_bnk) {
+                        slot->decode_seq = 0;
+                        slot->last_decode_tick_ms = 0;
+                    }
+                    *slot = BinkActiveMovie{};
+                    slot->bnk          = new_bnk;
+                    slot->fb_set       = reinterpret_cast<uintptr_t>(set);
+                    slot->total_frames = total;
+                    slot->y_w          = y_w;
+                    slot->y_h          = y_h;
+                    slot->y_pitch      = y_pitch;
+                    slot->c_w          = c_w;
+                    slot->c_h          = c_h;
+                    slot->c_pitch      = c_pitch;
+                    slot->active_slot  = fnum % total;
+                    slot->slots        = parsed;
+                    slot->active       = true;
+                    slot->paused       = false;
+                    slot->hdr_flags    = bink_read_hdr_flags(new_bnk);
+                    bink_recompute_globals_locked();
+                    spdlog::info("[Bink2-API] Tracked movie bnk=0x{:X} total={} Y={}x{}(pitch={}) C={}x{}(pitch={}) hdr=0x{:X} s0=[Y=0x{:X} Cr=0x{:X} Cb=0x{:X}]",
+                                 slot->bnk, total, y_w, y_h, y_pitch, c_w, c_h, c_pitch, slot->hdr_flags,
+                                 parsed[0].y_ptr, parsed[0].cr_ptr, parsed[0].cb_ptr);
                 }
-                g_bink_movie.bnk          = new_bnk;
-                g_bink_movie.fb_set       = reinterpret_cast<uintptr_t>(set);
-                g_bink_movie.total_frames = total;
-                g_bink_movie.y_w          = y_w;
-                g_bink_movie.y_h          = y_h;
-                g_bink_movie.y_pitch      = y_pitch;
-                g_bink_movie.c_w          = c_w;
-                g_bink_movie.c_h          = c_h;
-                g_bink_movie.c_pitch      = c_pitch;
-                g_bink_movie.active_slot  = fnum % total;
-                g_bink_movie.slots        = parsed;
-                g_bink_movie.active       = true;
-                g_bink_movie.paused       = false;
-                g_bink_active_width.store(y_w, std::memory_order_release);
-                g_bink_video_playing.store(true, std::memory_order_release);
-                spdlog::info("[Bink2-API] Tracked main movie bnk=0x{:X} total={} Y={}x{}(pitch={}) C={}x{}(pitch={}) s0=[Y=0x{:X} Cr=0x{:X} Cb=0x{:X}]",
-                             g_bink_movie.bnk, total, y_w, y_h, y_pitch, c_w, c_h, c_pitch,
-                             parsed[0].y_ptr, parsed[0].cr_ptr, parsed[0].cb_ptr);
             }
         }
     }
@@ -1988,26 +2051,26 @@ static int32_t WINAPI Hooked_BinkDoFrameAsyncWait(void* bnk, int32_t us) {
     uint64_t seq_now = 0;
     if (r == 1 && bnk) {
         std::lock_guard lk(g_bink_movie_mtx);
-        if (g_bink_movie.active && g_bink_movie.bnk == reinterpret_cast<uintptr_t>(bnk) && g_bink_movie.total_frames > 0) {
+        BinkActiveMovie* m = bink_find_locked(reinterpret_cast<uintptr_t>(bnk));
+        if (m && m->active && m->total_frames > 0) {
             uint32_t hdr[6]{};
-            if (g_bink_movie.fb_set && safe_read_u32_array(reinterpret_cast<const void*>(g_bink_movie.fb_set), hdr, 6)) {
-                g_bink_movie.active_slot = hdr[5] % g_bink_movie.total_frames;
+            if (m->fb_set && safe_read_u32_array(reinterpret_cast<const void*>(m->fb_set), hdr, 6)) {
+                m->active_slot = hdr[5] % m->total_frames;
             }
-            g_bink_movie.decode_seq++;
-            g_bink_movie.paused = false;
-            g_bink_active_width.store(g_bink_movie.y_w, std::memory_order_release);
-            g_bink_decode_seq_atomic.store(g_bink_movie.decode_seq, std::memory_order_release);
-            g_bink_video_playing.store(true, std::memory_order_release);
-            g_bink_last_decode_tick_ms.store(GetTickCount64(), std::memory_order_release);
-            slot_now = g_bink_movie.active_slot;
-            seq_now  = g_bink_movie.decode_seq;
-            cur_y    = g_bink_movie.slots[slot_now].y_ptr;
-            cur_cr   = g_bink_movie.slots[slot_now].cr_ptr;
-            cur_cb   = g_bink_movie.slots[slot_now].cb_ptr;
-            cur_yp   = g_bink_movie.y_pitch;
-            cur_yh   = g_bink_movie.y_h;
-            cur_cp   = g_bink_movie.c_pitch;
-            cur_ch   = g_bink_movie.c_h;
+            m->decode_seq++;
+            m->paused = false;
+            m->hdr_flags = bink_read_hdr_flags(m->bnk);
+            m->last_decode_tick_ms = GetTickCount64();
+            bink_recompute_globals_locked();
+            slot_now = m->active_slot;
+            seq_now  = m->decode_seq;
+            cur_y    = m->slots[slot_now].y_ptr;
+            cur_cr   = m->slots[slot_now].cr_ptr;
+            cur_cb   = m->slots[slot_now].cb_ptr;
+            cur_yp   = m->y_pitch;
+            cur_yh   = m->y_h;
+            cur_cp   = m->c_pitch;
+            cur_ch   = m->c_h;
         }
     }
     static std::atomic<uint32_t> n{0};
@@ -3224,29 +3287,122 @@ std::unordered_map<std::string, void*> get_xaudio2_stub_map() {
 
 namespace mendoza::bink {
 
-bool get_active_frame_planes(BinkFramePlaneInfo& out) {
-    std::lock_guard lk(mendoza::audio::g_bink_movie_mtx);
-    const auto& m = mendoza::audio::g_bink_movie;
-    if (!m.active || m.total_frames == 0 || m.decode_seq == 0) {
-        out = {};
-        return false;
-    }
+namespace {
+
+BinkFramePlaneInfo bink_fill_info(const audio::BinkActiveMovie& m) {
+    BinkFramePlaneInfo info{};
+    if (m.total_frames == 0) return info;
     const uint32_t slot = m.active_slot % m.total_frames;
-    out.y_ptr        = m.slots[slot].y_ptr;
-    out.cr_ptr       = m.slots[slot].cr_ptr;
-    out.cb_ptr       = m.slots[slot].cb_ptr;
-    out.y_w          = m.y_w;
-    out.y_h          = m.y_h;
-    out.y_pitch      = m.y_pitch;
-    out.c_w          = m.c_w;
-    out.c_h          = m.c_h;
-    out.c_pitch      = m.c_pitch;
-    out.frame_slot   = slot;
-    out.total_frames = m.total_frames;
-    out.decode_seq   = m.decode_seq;
-    out.active       = true;
-    out.paused       = m.paused;
-    return (out.y_ptr >= 0x10000ULL && out.cr_ptr >= 0x10000ULL && out.cb_ptr >= 0x10000ULL);
+    info.bnk                 = m.bnk;
+    info.y_ptr        = m.slots[slot].y_ptr;
+    info.cr_ptr       = m.slots[slot].cr_ptr;
+    info.cb_ptr       = m.slots[slot].cb_ptr;
+    info.y_w          = m.y_w;
+    info.y_h          = m.y_h;
+    info.y_pitch      = m.y_pitch;
+    info.c_w          = m.c_w;
+    info.c_h          = m.c_h;
+    info.c_pitch      = m.c_pitch;
+    info.frame_slot   = slot;
+    info.total_frames = m.total_frames;
+    info.decode_seq   = m.decode_seq;
+    info.hdr_flags            = m.hdr_flags;
+    info.last_decode_tick_ms  = m.last_decode_tick_ms;
+    info.active       = m.active;
+    info.paused       = m.paused;
+    return info;
+}
+
+bool bink_planes_valid_atomic(const BinkFramePlaneInfo& i) {
+    // Mejor esfuerzo sin I/O: solo rangos genericos ya conocidos de la tabla.
+    return i.active && !i.paused && i.decode_seq > 0 && i.total_frames > 0 &&
+           i.y_ptr >= 0x10000ULL && i.cr_ptr >= 0x10000ULL && i.cb_ptr >= 0x10000ULL &&
+           i.y_w > 0 && i.y_h > 0;
+}
+
+bool bink_is_fmv_candidate(const BinkFramePlaneInfo& i, bool in_active_3d_world, uint64_t now_ms) {
+    if (!bink_planes_valid_atomic(i)) return false;
+    if (i.last_decode_tick_ms == 0) return false;
+    if (now_ms < i.last_decode_tick_ms) return false;
+    if ((now_ms - i.last_decode_tick_ms) > 500ULL) return false;
+    if ((i.hdr_flags & 0x1u) != 0u) return false; // TV 0x44453 / vertical 0x444D3
+    const bool big = (i.y_w >= 2560u && i.y_h >= 1440u);
+    const bool fhd = (i.y_w >= 1920u && i.y_h >= 1080u && !in_active_3d_world);
+    return big || fhd;
+}
+
+bool bink_area_fresher(const BinkFramePlaneInfo& a, const BinkFramePlaneInfo& b) {
+    const uint64_t area_a = static_cast<uint64_t>(a.y_w) * a.y_h;
+    const uint64_t area_b = static_cast<uint64_t>(b.y_w) * b.y_h;
+    if (area_a != area_b) return area_a > area_b;
+    return a.last_decode_tick_ms > b.last_decode_tick_ms;
+}
+
+} // namespace
+
+bool get_active_frame_planes(BinkFramePlaneInfo& out) {
+    BinkCandidates cand{};
+    const bool ok = get_bink_candidates(false, cand);
+    out = cand.has_any ? cand.any : BinkFramePlaneInfo{};
+    out.active_movie_count        = cand.active_movie_count;
+    out.suppressed_inworld_count  = cand.suppressed_inworld_count;
+    out.suppressed_w              = cand.suppressed_w;
+    out.suppressed_h              = cand.suppressed_h;
+    return ok && out.y_ptr >= 0x10000ULL && out.cr_ptr >= 0x10000ULL && out.cb_ptr >= 0x10000ULL;
+}
+
+bool get_bink_candidates(bool in_active_3d_world, BinkCandidates& out) {
+    std::lock_guard lk(mendoza::audio::g_bink_movie_mtx);
+    const uint64_t now_ms = GetTickCount64();
+    out = {};
+    uint32_t active_count = 0;
+    for (const auto& m : mendoza::audio::g_bink_movies) {
+        if (!m.active) continue;
+        ++active_count;
+        BinkFramePlaneInfo info = bink_fill_info(m);
+        info.active_movie_count = active_count;
+        if (!bink_planes_valid_atomic(info)) continue;
+        if (!out.has_any || bink_area_fresher(info, out.any)) {
+            out.any = info;
+            out.has_any = true;
+        }
+        if (bink_is_fmv_candidate(info, in_active_3d_world, now_ms)) {
+            if (!out.has_fmv || bink_area_fresher(info, out.fmv)) {
+                out.fmv = info;
+                out.has_fmv = true;
+            }
+        }
+    }
+    out.active_movie_count = active_count;
+    // Suprimidos: activos decodificando que NO califican como FMV (TVs in-world).
+    uint32_t suppressed = 0;
+    uint32_t sup_w = 0, sup_h = 0;
+    uint64_t sup_area = 0;
+    for (const auto& m : mendoza::audio::g_bink_movies) {
+        if (!m.active) continue;
+        BinkFramePlaneInfo info = bink_fill_info(m);
+        if (!bink_planes_valid_atomic(info)) continue;
+        if (bink_is_fmv_candidate(info, in_active_3d_world, now_ms)) continue;
+        ++suppressed;
+        const uint64_t area = static_cast<uint64_t>(info.y_w) * info.y_h;
+        if (area > sup_area) { sup_area = area; sup_w = info.y_w; sup_h = info.y_h; }
+    }
+    out.suppressed_inworld_count = suppressed;
+    out.suppressed_w = sup_w;
+    out.suppressed_h = sup_h;
+    if (out.has_any) {
+        out.any.active_movie_count = active_count;
+        out.any.suppressed_inworld_count = suppressed;
+        out.any.suppressed_w = sup_w;
+        out.any.suppressed_h = sup_h;
+    }
+    if (out.has_fmv) {
+        out.fmv.active_movie_count = active_count;
+        out.fmv.suppressed_inworld_count = suppressed;
+        out.fmv.suppressed_w = sup_w;
+        out.fmv.suppressed_h = sup_h;
+    }
+    return out.has_any;
 }
 
 bool is_bink_video_active() noexcept {

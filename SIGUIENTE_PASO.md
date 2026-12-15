@@ -1,6 +1,7 @@
 # Siguiente Paso Recomendado — Hoja de Ataque `v0.11-dx12`
 
-Base de partida verificada: **`stable v0.10-dx12`** (`kLifterAbiHash = 0x4D330007u`, `0` errores `RelWithDebInfo`, `mendoza_dxil_microtest 4/4 PASS`, `0` errores `DEBUG=1`, Bink2 4K `15.00 s`, mundo 3D activo en `f=6 840` con créditos reales y minimapa `(N)`).
+Base de partida verificada: **`pre-v0.11-dx12`** (`kLifterAbiHash = 0x4D330008u`, `0` errores `RelWithDebInfo`, `mendoza_dxil_microtest 4/4 PASS`, Gate 1 `DEBUG=1` `61.9 FPS` con `0` errores D3D12, Bink2 4K `15.00 s`, corte diagonal `BL→TR` eliminado, `mesh = 122` con `mesh_stub = 0`, `rtv_cap = 0` / `dsv_cap = 0` / `ops_trunc = 0`, `CopyResource` GPU→GPU activo y subtítulos limpios).
+Estado Ronda 2c (`v0.11-dx12`, cierre de Fase 2): tras la auditoría forense de Ronda 2b (`render_pass_graph_f4797.json` + desensamblado DXIL de `PS_6553`), se descartaron las falsas pistas de `ExecuteIndirect` (ya resuelve `resolve_mesh_pso`/`resolve_graphics_pso`) y blend de `#6553` (upscaler 5-tap + blue-noise dither opaco); el objetivo inmediato es desatascar `comp = 1 265` por prioridad del frame activo, capturar `[RenderPassGraph]` en frame 3D caliente (`f >= 5100`) para erradicar el verde de `Post0` (`#3343`), destapar G-Buffer/`SceneColor` (`nz% > 0%`) y blindar FMVs `2560×1440` (`hdr_flags bit 0 == 0`) contra el veto 3D.
 
 ---
 
@@ -11,10 +12,15 @@ Base de partida verificada: **`stable v0.10-dx12`** (`kLifterAbiHash = 0x4D33000
   - En R12 (`r12_world3d.png`, `90.8%` fallback, `16.4 FPS`), los créditos iniciales y el minimapa `(N)` se muestran nítidos sobre un fondo verde sólido `RGB(0, 231, 0)`.
   - En R13 (`r13_world3d.png`, `43.9%` shaders reales, `4.4 FPS`), el texto de los créditos continúa recto/horizontal, pero un **triángulo negro gigante diagonal fullscreen** corta la mitad superior izquierda de la pantalla y aparecen **dos capas de texto encimadas** sobre el fondo `RGB(0, 231, 0)`.
   - Al subir shaders reales a `43.9%`, `exec_batch` 3D sube a `286–350 ms` (`wait ≈ 100 ms` GPU + `ops ≈ 160 ms` CPU).
-- **Archivos implicados:** `src/gpu_dx12/dx12_cmdlist_draw.cpp`, `src/gpu_dx12/dx12_guest_blit.cpp`, `src/gpu_dx12/dx12_pipeline.cpp`, `src/shader_dxil/hlsl_emitter.cpp`.
-- **Acción recomendada:**
-  1. Inspeccionar con `Dx12FrameDump` los pases del frame 3D real (R13) para identificar: (a) qué pase escribe o deja sin componer el fondo `RGB(0, 231, 0)` (p. ej. conversión YUV→RGB con plano UV en `0`, clear o RT destino equivocado), y (b) qué draw/PSO genera el triángulo negro diagonal fullscreen (`RECTLIST`, `CullMode`, o constantes de usuario del VS).
-  2. Tras corregir los pases fullscreen/geometría degenerada, re-medir `wait` (GPU) y desglosar `ops` (`resolve_graphics_pso` vs grabación) para recuperar `>= 15–30 FPS` con shaders reales.
+- **Causas raíz corregidas (tras auditoría Ronda 2b → ataque Ronda 2c):**
+  - **Cola fría DXC (`comp = 1 265`):** `dx12_cmdlist_draw.cpp:2985-2987` ya resuelve `resolve_mesh_pso`/`resolve_graphics_pso` en `ExecuteIndirect`, pero tras el bump ABI `0x4D330008` la cola fría compila sin prioridad por frecuencia activa del frame (`f=4797` disparó con `mesh = 7`, y en `f=5400` quedan `comp = 1 265` PSOs en cola), dejando G-Buffer `0x1f52d30000` y `SceneColor` `0x1c5a2a0000` en `nz% = 0%`.
+  - **Verde `(0,207,0)`/`(0,80,0)` en `Post0` (`0x1f56bf0000`):** `#3352` (`PS_6553`) es un upscaler 5-tap + blue-noise dither opaco validado en DXIL (`blend=False` es correcto); el verde entra desde `Post0` al compilar `#3343` (`pso=0x4d1059d845da1042`) a partir de `f >= 4899`.
+  - **Falso veto Bink2 `2560×1440`:** clips Art Deco fullscreen (`hdr_flags bit 0 == 0`, `>= 2560×1440`) fueron marcados puntualmente como `In-World TV suppressed` por actividad 3D.
+- **Archivos implicados:** `src/gpu_dx12/dx12_pipeline.cpp`, `src/gpu_dx12/dx12_pipeline_cache.cpp`, `src/gpu_dx12/dx12_render_pass_graph.{h,cpp}`, `src/gpu_dx12/dx12_bink_overlay.cpp`.
+- **Acción recomendada (Ronda 2c — Cierre de Fase 2 `v0.11-dx12`):**
+  1. Mantener `kLifterAbiHash = 0x4D330008u` intacto (reutilizar los `914` DXIL ya cacheados), auditar la causa de `comp = 1 265` y priorizar la cola por frecuencia de uso en el frame activo (máxima prioridad a G-Buffer, `SceneColor` y `Post0` `#3343`) para llevar G-Buffer y `SceneColor` a `real > 50%` y `nz% > 0%`.
+  2. Añadir disparo `MENDOZA_RENDERPASS_GRAPH_MIN_REAL_MESH` / `offset_3d >= 150` (`f >= 5100`) para capturar RPG caliente, aislar y corregir la causa exacta del verde en `Post0` (`#3343`) sin añadir blend a `#6553`.
+  3. Blindar FMVs fullscreen `(hdr_flags & 1) == 0 && y_w >= 2560 && y_h >= 1440` en `dx12_bink_overlay.cpp` contra el veto 3D.
 
 ### P2 — Localizar `DB_DEPTH_CONTROL` en blobs RDNA2 `0x4005D800` para habilitar Depth/Stencil 3D real
 - **Síntoma exacto:** la ruta estándar `D3D12_GRAPHICS_PIPELINE_STATE_DESC` activa profundidad correctamente (`3` PSOs `dsv_fmt=20`), pero en blobs Scarlett `0x4005D800` el barrido de `1 057` filas de R13 no encontró un dword inequívoco, por lo que `has_ds_desc` permanece `false`.

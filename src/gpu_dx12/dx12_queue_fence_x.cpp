@@ -14,6 +14,7 @@
 #include "dx12_framedump.h"
 #include "dx12_memory.h"
 #include "dx12_pipeline.h"
+#include "dx12_render_pass_graph.h"
 #include "dx12_resource_tracker.h"
 #include "dx12_slot70.h"
 #include "dx12_swapchain.h"
@@ -284,7 +285,7 @@ void log_m2_telemetry_snapshot(uint64_t frame) {
         "tracker(live={} promoted={} dirty={} unmap={}) | "
         "desc(sm66={} persist={}/{} dyn_pk={} samp={} slot70={} srv={} uav={} cbv={}) | "
         "detile(ready={} signed={} cached={} disp={} xg={} dstor={}) | "
-        "cmds(cpyBuf={} cpyTex={} cpyRes={} cpyMem={} bar={} ebar={} wvi={} clrUav={}[cpu={}] clrRt={} setHeap={})",
+        "cmds(cpyBuf={} cpyTex={} cpyRes={} cpyMem={} bar={} ebar={} wvi={} clrUav={}[cpu={}] clrRt={} setHeap={} discard={})",
         frame,
         ms.upload_ring_size_bytes / (1024ULL * 1024ULL), ms.upload_bytes_total,
         ms.default_heap_count, ms.vram_last_mb, ms.vram_budget_mb, ms.vram_peak_mb, ms.evicted_resources,
@@ -296,19 +297,26 @@ void log_m2_telemetry_snapshot(uint64_t frame) {
         det.dispatches_total, det.xg_hooks_seen, det.dstorage_dirty_seen,
         cs.copy_buffer_region, cs.copy_texture_region, cs.copy_resource, cs.copy_mem_to_mem,
         cs.legacy_barriers, cs.enhanced_barriers, cs.write_value_imm,
-        cs.clear_uav, cs.clear_uav_cpu_fills, cs.clear_rtv_dsv, cs.set_descriptor_heaps);
+        cs.clear_uav, cs.clear_uav_cpu_fills, cs.clear_rtv_dsv, cs.set_descriptor_heaps,
+        cs.discard_resource);
     const auto ps  = Dx12PipelineManager::instance().stats();
     const auto ex  = Dx12CommandExecutor::instance().stats();
     spdlog::info(
         "[Dx12M3] frame={} | pso(reg={} gfx={} cs={} mesh={} mesh_stub={} comp={} fail={} lib_hit={} lib_store={} fb={}) | "
-        "dxil(ok={} cache={} fail={}) | exec(sub={} draws={} real={} fb={} disp={} mesh={} ind={} clr={} detile={} inv_desc={})",
+        "dxil(ok={} cache={} fail={}) | exec(sub={} draws={} real={} fb={} disp={} mesh={} ind={} clr={} detile={} inv_desc={}) | "
+        "clr_drop(bad_desc={} ops_cap={} rtv_cap={} dsv_cap={} no_va={} no_nat={} no_flag={} bad_fmt={} ops_trunc={}) | "
+        "copy(res={} tex={} skip={})",
         frame,
         ps.pso_registered, ps.pso_gfx_ready, ps.pso_cs_ready, ps.pso_mesh_ready, ps.pso_mesh_stubbed,
         ps.pso_compiling, ps.pso_failed, ps.library_hits, ps.library_stores, ps.fallback_uses,
         ps.dxil_ok, ps.dxil_cache_hits, ps.dxil_failed,
         ex.submits_total, ex.dx12_draws_total, ex.dx12_real_pso_draws, ex.dx12_fallback_draws,
         ex.dx12_dispatches_total, ex.dx12_mesh_dispatches, ex.dx12_indirect_execs,
-        ex.dx12_clears_total, ex.detile_flushes_total, ex.invalid_guest_descs);
+        ex.dx12_clears_total, ex.detile_flushes_total, ex.invalid_guest_descs,
+        ex.clr_drop_bad_desc, ex.clr_drop_ops_cap, ex.clr_drop_rtv_cap, ex.clr_drop_dsv_cap,
+        ex.clr_drop_no_va, ex.clr_drop_no_nat, ex.clr_drop_no_flag,
+        ex.clr_drop_bad_fmt, ex.ops_truncated,
+        ex.gpu_copy_res_exec, ex.gpu_copy_tex_exec, ex.gpu_copy_skipped);
 }
 
 // Xbox Scarlett CommandQueue slot 31 (+0xF8): WaitFrameEventX / InsertWaitOnPresent.
@@ -338,6 +346,8 @@ HRESULT __stdcall queue_present_x(void* /*self*/,
     const uint32_t draws = consume_frame_guest_draws();
     g_last_frame_draws.store(draws, std::memory_order_relaxed);
     const uint32_t dx12_draws = Dx12CommandExecutor::instance().consume_frame_dx12_draws();
+    const uint32_t mesh_dispatches_prev =
+        Dx12CommandExecutor::instance().consume_frame_mesh_dispatches();
     const auto pso_stats = Dx12PipelineManager::instance().stats();
     const uint32_t dxil_ok = static_cast<uint32_t>(pso_stats.dxil_ok);
     const uint32_t dx12_pso = static_cast<uint32_t>(pso_stats.pso_gfx_ready + pso_stats.pso_cs_ready);
@@ -360,6 +370,12 @@ HRESULT __stdcall queue_present_x(void* /*self*/,
             guest_present_h  = res->desc.Height;
         }
     }
+
+    // v0.11 R2: cerrar ANTES de render_and_present la captura abierta en el
+    // PresentX anterior (on_frame_begin(frame + 1) -> este PresentX tiene
+    // exactamente frame == capture_frame_). Así se captura 1 solo frame íntegro
+    // con el guest_present_va real de este PresentX.
+    Dx12RenderPassGraph::instance().on_frame_end(frame, guest_present_va);
 
     const auto now = SteadyClock::now();
     if (g_fps_window_frames == 0) {
@@ -388,6 +404,10 @@ HRESULT __stdcall queue_present_x(void* /*self*/,
         bink_active, guest_blitted, bink_w, bink_h);
 
     Dx12PipelineManager::instance().notify_frame_present(frame, bink_active);
+    // Abrir la captura del frame siguiente (frame+1) tras presentar este:
+    // todos los ExecuteCommandLists hasta PresentX(frame+1) se registraran.
+    Dx12RenderPassGraph::instance().on_frame_begin(frame + 1, dx12_draws, mesh_dispatches_prev,
+                                                   guest_present_va);
 
     char bb_buf[64] = "swapchain";
     if (bink_active && bink_w > 0 && bink_h > 0) {

@@ -93,6 +93,7 @@ set(MENDOZA_SOURCES
     src/gpu_dx12/dx12_cmdlist_record.cpp
     src/gpu_dx12/dx12_cmdlist_draw.cpp
     src/gpu_dx12/dx12_framedump.cpp
+    src/gpu_dx12/dx12_render_pass_graph.cpp
     src/gpu_dx12/dx12_command_list.cpp
     src/gpu_dx12/d3d12_device_dx12.cpp
     src/gpu_dx12/dx12_stubs.cpp

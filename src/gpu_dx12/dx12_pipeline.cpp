@@ -659,6 +659,7 @@ DXGI_FORMAT Dx12PipelineManager::sanitize_rtv_format(DXGI_FORMAT fmt) {
         case DXGI_FORMAT_R16_UNORM:             return DXGI_FORMAT_R16_UNORM;
         case DXGI_FORMAT_R8_TYPELESS:
         case DXGI_FORMAT_R8_UNORM:              return DXGI_FORMAT_R8_UNORM;
+        case DXGI_FORMAT_R8_UINT:               return DXGI_FORMAT_R8_UINT;
         default:                                return DXGI_FORMAT_UNKNOWN;
     }
 }
@@ -923,7 +924,9 @@ PsoRegistrationResult Dx12PipelineManager::commit_stage_registration(bool is_com
             rec.ps_bytes   = static_cast<uint32_t>(ps.rdna2_code.size());
             rec.cs_bytes   = static_cast<uint32_t>(cs.rdna2_code.size());
             rec.enqueued   = false;
-            if (hint_rt_sig && (hint_rt_sig->num_rtvs > 0 || hint_rt_sig->dsv_format != DXGI_FORMAT_UNKNOWN)) {
+            if (hint_rt_sig && (hint_rt_sig->num_rtvs > 0 ||
+                                hint_rt_sig->dsv_format != DXGI_FORMAT_UNKNOWN ||
+                                hint_rt_sig->is_rectlist != 0)) {
                 rec.has_hint_rt_sig = true;
                 rec.hint_rt_sig     = *hint_rt_sig;
             }
@@ -965,7 +968,9 @@ PsoRegistrationResult Dx12PipelineManager::commit_stage_registration(bool is_com
                 job.pso_key    = pso_key;
                 job.is_compute = is_compute;
                 job.is_mesh    = is_mesh;
-                if (hint_rt_sig && (hint_rt_sig->num_rtvs > 0 || hint_rt_sig->dsv_format != DXGI_FORMAT_UNKNOWN)) {
+                if (hint_rt_sig && (hint_rt_sig->num_rtvs > 0 ||
+                                    hint_rt_sig->dsv_format != DXGI_FORMAT_UNKNOWN ||
+                                    hint_rt_sig->is_rectlist != 0)) {
                     job.has_hint_rt_sig = true;
                     job.hint_rt_sig     = *hint_rt_sig;
                 }
@@ -1034,10 +1039,11 @@ PsoRegistrationResult Dx12PipelineManager::register_graphics_pso(const void* pDe
             !vs.rdna2_code.empty() || !ms.rdna2_code.empty() ||
             !ps.rdna2_code.empty() || !cs.rdna2_code.empty();
         if (stream_has_code) {
-            return commit_stage_registration(is_compute, is_mesh, vs, ms, ps, cs,
-                                             has_hint ? &hint_sig : nullptr,
-                                             has_blend ? &blend_desc : nullptr,
-                                             has_ds ? &ds_desc : nullptr);
+            const auto res = commit_stage_registration(is_compute, is_mesh, vs, ms, ps, cs,
+                                                       has_hint ? &hint_sig : nullptr,
+                                                       has_blend ? &blend_desc : nullptr,
+                                                       has_ds ? &ds_desc : nullptr);
+            return res;
         }
     }
 
@@ -1058,14 +1064,19 @@ PsoRegistrationResult Dx12PipelineManager::register_graphics_pso(const void* pDe
         D3D12_DEPTH_STENCIL_DESC ds_desc{};
         bool has_ds = false;
         if (!is_compute) {
+            if (xinfo.is_rectlist_vs) {
+                hint_sig.is_rectlist = 1;
+                has_hint = true;
+            }
             if (!try_extract_xbox_rdna2_blend(pDesc, blend_desc, has_blend) && !is_stream_desc) {
                 try_extract_std_graphics_blend_and_hint(pDesc, blend_desc, has_blend, &hint_sig, &has_hint, &ds_desc, &has_ds);
             }
         }
-        return commit_stage_registration(is_compute, is_mesh, vs, ms, ps, cs,
-                                         has_hint ? &hint_sig : nullptr,
-                                         has_blend ? &blend_desc : nullptr,
-                                         has_ds ? &ds_desc : nullptr);
+        const auto res = commit_stage_registration(is_compute, is_mesh, vs, ms, ps, cs,
+                                                   has_hint ? &hint_sig : nullptr,
+                                                   has_blend ? &blend_desc : nullptr,
+                                                   has_ds ? &ds_desc : nullptr);
+        return res;
     }
 
     // 3) Standard D3D12_GRAPHICS_PIPELINE_STATE_DESC
@@ -1106,10 +1117,13 @@ PsoRegistrationResult Dx12PipelineManager::register_graphics_pso(const void* pDe
         }
     }
 
-    return commit_stage_registration(false, false, vs, ms, ps, cs,
-                                     has_hint ? &hint_sig : nullptr,
-                                     has_blend ? &blend_desc : nullptr,
-                                     has_ds ? &ds_desc : nullptr);
+    {
+        const auto res = commit_stage_registration(false, false, vs, ms, ps, cs,
+                                                   has_hint ? &hint_sig : nullptr,
+                                                   has_blend ? &blend_desc : nullptr,
+                                                   has_ds ? &ds_desc : nullptr);
+        return res;
+    }
 }
 
 PsoRegistrationResult Dx12PipelineManager::register_xbox_pso_x(uint64_t a1, uint64_t a2,
@@ -1136,16 +1150,21 @@ PsoRegistrationResult Dx12PipelineManager::register_xbox_pso_x(uint64_t a1, uint
             D3D12_DEPTH_STENCIL_DESC ds_desc{};
             bool has_ds = false;
             if (!xinfo.is_compute) {
+                if (xinfo.is_rectlist_vs) {
+                    hint_sig.is_rectlist = 1;
+                    has_hint = true;
+                }
                 if (!try_extract_xbox_rdna2_blend(reinterpret_cast<const void*>(cand), blend_desc, has_blend)) {
                     try_extract_std_graphics_blend_and_hint(reinterpret_cast<const void*>(cand),
                                                             blend_desc, has_blend, &hint_sig, &has_hint,
                                                             &ds_desc, &has_ds);
                 }
             }
-            return commit_stage_registration(xinfo.is_compute, is_mesh, vs, ms, ps, cs,
-                                             has_hint ? &hint_sig : nullptr,
-                                             has_blend ? &blend_desc : nullptr,
-                                             has_ds ? &ds_desc : nullptr);
+            const auto res = commit_stage_registration(xinfo.is_compute, is_mesh, vs, ms, ps, cs,
+                                                       has_hint ? &hint_sig : nullptr,
+                                                       has_blend ? &blend_desc : nullptr,
+                                                       has_ds ? &ds_desc : nullptr);
+            return res;
         }
     }
     return {};
@@ -1160,7 +1179,8 @@ PsoRegistrationResult Dx12PipelineManager::register_compute_pso(const void* pDes
     XboxPsoInfo xinfo{};
     if (try_parse_xbox_qwords(pDesc, xinfo) && xinfo.cs.code_ptr) {
         safe_copy_xbox_stage(xinfo.cs, cs.rdna2_code, cs.hash);
-        return commit_stage_registration(true, false, vs, ms, ps, cs);
+        const auto res = commit_stage_registration(true, false, vs, ms, ps, cs);
+        return res;
     }
 
     if (com_is_mem_readable(pDesc, sizeof(D3D12_COMPUTE_PIPELINE_STATE_DESC))) {
@@ -1170,7 +1190,10 @@ PsoRegistrationResult Dx12PipelineManager::register_compute_pso(const void* pDes
                                             ShaderStage::Compute, cs.rdna2_code, cs.hash);
         }
     }
-    return commit_stage_registration(true, false, vs, ms, ps, cs);
+    {
+        const auto res = commit_stage_registration(true, false, vs, ms, ps, cs);
+        return res;
+    }
 }
 
 DWORD WINAPI Dx12PipelineManager::worker_thread_proc(LPVOID param) {
@@ -1211,7 +1234,10 @@ void Dx12PipelineManager::worker_loop(uint32_t worker_idx) {
         // auto-releases immediately on Pause/Close or after >500 ms without decode_seq progress.
         const bool bink_busy = mendoza::bink::is_bink_video_active();
 
-        if (bink_busy) {
+        // During a full-screen Bink2 video only the two variant/graphics-owner lanes pause;
+        // the remaining four lanes keep draining the compile queue (with the cold-compile
+        // Sleep(3) yield below) so in-world Bink2 playback never freezes PSO compilation.
+        if (bink_busy && (worker_idx == 0u || worker_idx == 1u)) {
             std::unique_lock lk(queue_mtx_);
             queue_cv_.wait_for(lk, std::chrono::milliseconds(50), [&] {
                 return stop_workers_ || !mendoza::bink::is_bink_video_active();
@@ -1238,24 +1264,16 @@ void Dx12PipelineManager::worker_loop(uint32_t worker_idx) {
         PendingVariant vjob{};
         {
             std::unique_lock lk(queue_mtx_);
-            auto band_of = [](size_t cost) -> uint32_t {
-                if (cost <= kWorkerSmallBandBytes)  return 0u;
-                if (cost <= kWorkerMediumBandBytes) return 1u;
-                return 2u;
-            };
-            // R13 lane policy: worker #0 handles PRIORITY + variant jobs (cheapest first),
-            // #1..#3 lift small PSOs (<=4 KB) in parallel, #4 lifts medium (<=24 KB) and
-            // #5 owns the heavy/mega band so a 60 s mega-shader can never starve the rest.
-            auto wants = [&](size_t cost) -> bool {
-                const uint32_t band = band_of(cost);
-                if (worker_idx == 0u) return band <= 1u;
-                if (worker_idx <= 3u) return band == 0u;
-                if (worker_idx == 4u) return band <= 1u;
-                return true; // #5 heavy lane + final fallback for every band
-            };
+            // R2b lane policy (anti-starvation): 4 preferred Graphics/Mesh lanes + 2 preferred
+            // Compute lanes with work-stealing. A lane only steals from the other class when
+            // no job of its preferred class is available, so ~290 tiny CS jobs can never starve
+            // the heavier Mesh+PS PSOs that unlock the 3D G-Buffer / SceneColor chain.
+            // worker_idx 0..3 = Graphics/Mesh preferred, 4..5 = Compute preferred.
+            const bool prefer_compute = (worker_idx >= 4u);
+            auto is_compute_job = [](const CompileJob& j) -> bool { return j.is_compute; };
             auto record_cost = [&](uint64_t pso_key) -> size_t {
                 auto it = records_.find(pso_key);
-                if (it == records_.end()) return kWorkerMediumBandBytes; // unknown -> medium lane
+                if (it == records_.end()) return kWorkerMediumBandBytes; // unknown -> medium
                 return it->second.pending_cost_bytes(completed_stage_hashes_);
             };
             auto job_cost = [&](const CompileJob& j) -> size_t {
@@ -1266,11 +1284,7 @@ void Dx12PipelineManager::worker_loop(uint32_t worker_idx) {
             };
             auto has_work = [&]() -> bool {
                 if (!priority_jobs_.empty() || !variant_jobs_.empty()) return true;
-                if (jobs_.empty()) return false;
-                for (const auto& j : jobs_) {
-                    if (wants(record_cost(j.pso_key))) return true;
-                }
-                return false;
+                return !jobs_.empty();
             };
             if (worker_idx == 0u && !bink_busy &&
                 dirty_stores_pending_.load(std::memory_order_relaxed) > 0u) {
@@ -1286,8 +1300,29 @@ void Dx12PipelineManager::worker_loop(uint32_t worker_idx) {
             }
             if (stop_workers_) break;
 
-            // 1) Async variant creation never blocks the present thread.
-            if (!variant_jobs_.empty() && (worker_idx == 0u || worker_idx == 5u)) {
+            auto pick_preferred = [&](std::deque<CompileJob>& q, bool want_compute) -> CompileJob* {
+                CompileJob* best = nullptr;
+                size_t best_cost = SIZE_MAX;
+                for (auto& j : q) {
+                    if (is_compute_job(j) != want_compute) continue;
+                    const size_t cost = job_cost(j);
+                    if (cost < best_cost) { best_cost = cost; best = &j; if (cost == 0u) break; }
+                }
+                return best;
+            };
+            auto erase_job = [](std::deque<CompileJob>& q, CompileJob* ptr) {
+                for (auto it = q.begin(); it != q.end(); ++it) {
+                    if (&(*it) == ptr) { q.erase(it); return; }
+                }
+            };
+
+            // 1) Async variant creation: Graphics lanes (0..3) own it; compute lanes steal it only
+            //    when no Compute job of any class is pending (anti-starvation of the 3D chain).
+            const bool variant_owner = (!prefer_compute && worker_idx <= 3u) ||
+                                       (prefer_compute && variant_jobs_.size() > 0u &&
+                                        pick_preferred(jobs_, true) == nullptr &&
+                                        pick_preferred(priority_jobs_, true) == nullptr);
+            if (!variant_jobs_.empty() && variant_owner) {
                 const PendingVariantJob pv = variant_jobs_.front();
                 variant_jobs_.pop_front();
                 vjob.pso_key = pv.pso_key;
@@ -1295,33 +1330,33 @@ void Dx12PipelineManager::worker_loop(uint32_t worker_idx) {
                 vjob.active  = true;
             }
 
-            // 2) Priority jobs (promoted by live 3D draws). SJF inside the band accepted.
+            // 2) Priority jobs: preferred class first (SJF within class), then work-steal.
             if (!vjob.active && !priority_jobs_.empty()) {
-                auto best = priority_jobs_.end();
-                size_t best_cost = SIZE_MAX;
-                for (auto it = priority_jobs_.begin(); it != priority_jobs_.end(); ++it) {
-                    const size_t cost = job_cost(*it);
-                    if (!wants(cost)) continue;
-                    if (cost < best_cost) { best_cost = cost; best = it; if (cost == 0u) break; }
-                }
-                if (best != priority_jobs_.end()) {
+                CompileJob* best = pick_preferred(priority_jobs_, prefer_compute);
+                if (!best) best = pick_preferred(priority_jobs_, !prefer_compute);
+                if (best) {
                     job = std::move(*best);
-                    priority_jobs_.erase(best);
+                    erase_job(priority_jobs_, best);
                 }
             }
 
-            // 3) Eager/queued jobs: Shortest Processing Time first inside the accepted band.
+            // 3) Eager/queued PSO jobs: preferred class first (SJF), then steal the other class.
             if (!vjob.active && job.pso_key == 0u && !jobs_.empty()) {
-                auto best = jobs_.end();
-                size_t best_cost = SIZE_MAX;
-                for (auto it = jobs_.begin(); it != jobs_.end(); ++it) {
-                    const size_t cost = record_cost(it->pso_key);
-                    if (!wants(cost)) continue;
-                    if (cost < best_cost) { best_cost = cost; best = it; if (cost == 0u) break; }
-                }
-                if (best != jobs_.end()) {
+                auto pick_queued = [&](bool want_compute) -> CompileJob* {
+                    CompileJob* best = nullptr;
+                    size_t best_cost = SIZE_MAX;
+                    for (auto& j : jobs_) {
+                        if (is_compute_job(j) != want_compute) continue;
+                        const size_t cost = record_cost(j.pso_key);
+                        if (cost < best_cost) { best_cost = cost; best = &j; if (cost == 0u) break; }
+                    }
+                    return best;
+                };
+                CompileJob* best = pick_queued(prefer_compute);
+                if (!best) best = pick_queued(!prefer_compute);
+                if (best) {
                     job = std::move(*best);
-                    jobs_.erase(best);
+                    erase_job(jobs_, best);
                 }
             }
 
@@ -1366,7 +1401,7 @@ void Dx12PipelineManager::worker_loop(uint32_t worker_idx) {
                 } else {
                     pso = create_native_graphics_pso(
                         vs_copy, ps_copy, vjob.rt_sig,
-                        make_lib_key_w("G3", vjob.pso_key, sig_h), vs_param_cnt,
+                        make_lib_key_w(vjob.rt_sig.is_rectlist ? "G3R2" : "G3", vjob.pso_key, sig_h), vs_param_cnt,
                         has_blend ? &blend_copy : nullptr,
                         has_ds ? &ds_copy : nullptr, vjob.pso_key);
                 }
@@ -1419,17 +1454,37 @@ const std::vector<uint8_t>& Dx12PipelineManager::get_or_create_rectlist_gs_dxil(
     os << "};\n"
        << "[maxvertexcount(6)]\n"
        << "void main(triangle GSIO v[3], inout TriangleStream<GSIO> stream) {\n"
+       << "    float2 q0 = v[0].pos.xy / (abs(v[0].pos.w) > 1e-6 ? v[0].pos.w : 1.0);\n"
+       << "    float2 q1 = v[1].pos.xy / (abs(v[1].pos.w) > 1e-6 ? v[1].pos.w : 1.0);\n"
+       << "    float2 q2 = v[2].pos.xy / (abs(v[2].pos.w) > 1e-6 ? v[2].pos.w : 1.0);\n"
+       << "    float d12 = dot(q2 - q1, q2 - q1);\n"
+       << "    float d02 = dot(q2 - q0, q2 - q0);\n"
+       << "    float d01 = dot(q1 - q0, q1 - q0);\n"
+       << "    float dmax = max(d12, max(d02, d01));\n"
+       << "    if (dmax <= 1e-12) {\n"
+       << "        stream.Append(v[0]); stream.Append(v[1]); stream.Append(v[2]);\n"
+       << "        stream.RestartStrip();\n"
+       << "        return;\n"
+       << "    }\n"
+       << "    GSIO v_right, v_a, v_b;\n"
+       << "    if (d12 >= d02 && d12 >= d01) {\n"
+       << "        v_right = v[0]; v_a = v[1]; v_b = v[2];\n"
+       << "    } else if (d02 >= d01) {\n"
+       << "        v_right = v[1]; v_a = v[2]; v_b = v[0];\n"
+       << "    } else {\n"
+       << "        v_right = v[2]; v_a = v[0]; v_b = v[1];\n"
+       << "    }\n"
        << "    GSIO v3;\n"
-       << "    v3.pos = v[0].pos + v[2].pos - v[1].pos;\n";
+       << "    v3.pos = v_a.pos + v_b.pos - v_right.pos;\n";
     for (uint8_t k = 0; k < clamped; ++k) {
         os << "    v3.p" << static_cast<unsigned>(k)
-           << " = v[0].p" << static_cast<unsigned>(k)
-           << " + v[2].p" << static_cast<unsigned>(k)
-           << " - v[1].p" << static_cast<unsigned>(k) << ";\n";
+           << " = v_a.p" << static_cast<unsigned>(k)
+           << " + v_b.p" << static_cast<unsigned>(k)
+           << " - v_right.p" << static_cast<unsigned>(k) << ";\n";
     }
-    os << "    stream.Append(v[0]); stream.Append(v[1]); stream.Append(v[2]);\n"
+    os << "    stream.Append(v_right); stream.Append(v_a); stream.Append(v_b);\n"
        << "    stream.RestartStrip();\n"
-       << "    stream.Append(v[0]); stream.Append(v[2]); stream.Append(v3);\n"
+       << "    stream.Append(v_a); stream.Append(v3); stream.Append(v_b);\n"
        << "    stream.RestartStrip();\n"
        << "}\n";
 
@@ -1438,7 +1493,7 @@ const std::vector<uint8_t>& Dx12PipelineManager::get_or_create_rectlist_gs_dxil(
     req.hlsl_source    = os.str();
     req.target_profile = "gs_6_6";
     req.entry_point    = "main";
-    req.shader_hash    = 0x524543544C535400ULL | static_cast<uint64_t>(clamped);
+    req.shader_hash    = 0x524543544C535500ULL | static_cast<uint64_t>(clamped);
     req.bypass_cache   = false;
 
     mendoza::shader::DxilCompileResult res{};
@@ -1560,11 +1615,13 @@ void Dx12PipelineManager::process_job(const CompileJob& job, bool& out_compiled_
                 job.has_blend_desc ? &job.guest_blend_desc : nullptr,
                 job.has_ds_desc ? &job.guest_ds_desc : nullptr,
                 job.pso_key);
-        } else if (job.has_hint_rt_sig) {
+        } else if (job.has_hint_rt_sig &&
+                   (job.hint_rt_sig.num_rtvs > 0 ||
+                    job.hint_rt_sig.dsv_format != DXGI_FORMAT_UNKNOWN)) {
             prebuilt_sig_h = job.hint_rt_sig.hash();
             prebuilt_gfx = create_native_graphics_pso(
                 vs_dxil, ps_dxil, job.hint_rt_sig,
-                make_lib_key_w("G3", job.pso_key, prebuilt_sig_h),
+                make_lib_key_w(job.hint_rt_sig.is_rectlist ? "G3R2" : "G3", job.pso_key, prebuilt_sig_h),
                 vs_param_cnt,
                 job.has_blend_desc ? &job.guest_blend_desc : nullptr,
                 job.has_ds_desc ? &job.guest_ds_desc : nullptr,
@@ -1688,7 +1745,9 @@ void Dx12PipelineManager::enqueue_record_on_demand(uint64_t pso_key,
         job.pso_key    = pso_key;
         job.is_compute = it->second.is_compute;
         job.is_mesh    = it->second.is_mesh;
-        if (hint_rt_sig && (hint_rt_sig->num_rtvs > 0 || hint_rt_sig->dsv_format != DXGI_FORMAT_UNKNOWN)) {
+        if (hint_rt_sig && (hint_rt_sig->num_rtvs > 0 ||
+                            hint_rt_sig->dsv_format != DXGI_FORMAT_UNKNOWN ||
+                            hint_rt_sig->is_rectlist != 0)) {
             job.has_hint_rt_sig = true;
             job.hint_rt_sig     = *hint_rt_sig;
         } else if (it->second.has_hint_rt_sig) {
@@ -1804,7 +1863,8 @@ ID3D12PipelineState* Dx12PipelineManager::resolve_graphics_pso(uint64_t pso_key,
         const auto t0 = allow_cold ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         bool compiled_cold = false;
         ID3D12PipelineState* pso = create_native_graphics_pso(
-            vs_copy, ps_copy, rt_sig, make_lib_key_w("G3", pso_key, sig_h), vs_param_cnt,
+            vs_copy, ps_copy, rt_sig,
+            make_lib_key_w(rt_sig.is_rectlist ? "G3R2" : "G3", pso_key, sig_h), vs_param_cnt,
             has_blend ? &blend_copy : nullptr,
             has_ds ? &ds_copy : nullptr,
             pso_key,
@@ -1858,6 +1918,16 @@ ID3D12PipelineState* Dx12PipelineManager::resolve_mesh_pso(uint64_t pso_key,
     if (pso_key != 0) {
         std::lock_guard lk(pso_mtx_);
         auto it = records_.find(pso_key);
+        if (it != records_.end() && !it->second.is_mesh && it->second.is_compute) {
+            // Defensive: guest invoked DispatchMesh on a PSO registered as compute-only.
+            // Do not spin silently on fallback: report the real stage profile once.
+            static std::atomic<uint32_t> s_dispatch_mesh_on_cs_logs{0};
+            if (s_dispatch_mesh_on_cs_logs.fetch_add(1, std::memory_order_relaxed) < 8u) {
+                spdlog::warn("[Dx12Pipeline] DispatchMesh on compute PSO pso=0x{:016X} "
+                             "cs_hash=0x{:016X} ms_hash=0x{:016X} (no Mesh stage registered)",
+                             pso_key, it->second.cs_hash, it->second.ms_hash);
+            }
+        }
         if (it != records_.end() && it->second.is_mesh) {
             if (it->second.dxil_ready) {
                 auto vit = it->second.gfx_variants.find(sig_h);
@@ -1997,6 +2067,38 @@ ID3D12PipelineState* Dx12PipelineManager::resolve_compute_pso(uint64_t pso_key,
     fallback_uses_.fetch_add(1, std::memory_order_relaxed);
     if (out_is_fallback) *out_is_fallback = true;
     return get_or_create_fallback_compute_pso();
+}
+
+Dx12PipelineManager::PsoHashes Dx12PipelineManager::pso_stage_hashes(uint64_t pso_key) const {
+    PsoHashes out{};
+    std::lock_guard lk(pso_mtx_);
+    const auto it = records_.find(pso_key);
+    if (it == records_.end()) return out;
+    out.vs_hash = it->second.vs_hash;
+    out.ms_hash = it->second.ms_hash;
+    out.ps_hash = it->second.ps_hash;
+    out.cs_hash = it->second.cs_hash;
+    out.valid = true;
+    return out;
+}
+
+bool Dx12PipelineManager::guest_blend_ds_desc(uint64_t pso_key,
+                                              D3D12_BLEND_DESC* out_blend,
+                                              D3D12_DEPTH_STENCIL_DESC* out_ds) const {
+    std::lock_guard lk(pso_mtx_);
+    const auto it = records_.find(pso_key);
+    if (it == records_.end()) return false;
+    if (out_blend && it->second.has_blend_desc) *out_blend = it->second.guest_blend_desc;
+    if (out_ds && it->second.has_ds_desc) *out_ds = it->second.guest_ds_desc;
+    return it->second.has_blend_desc || it->second.has_ds_desc;
+}
+
+bool Dx12PipelineManager::pso_prefers_rectlist(uint64_t pso_key) const {
+    if (pso_key == 0) return false;
+    std::lock_guard lk(pso_mtx_);
+    const auto it = records_.find(pso_key);
+    if (it == records_.end()) return false;
+    return it->second.has_hint_rt_sig && it->second.hint_rt_sig.is_rectlist != 0;
 }
 
 Dx12PipelineStats Dx12PipelineManager::stats() const {

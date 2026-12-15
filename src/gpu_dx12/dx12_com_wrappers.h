@@ -288,6 +288,7 @@ struct Dx12M2CmdStats {
     uint64_t clear_uav            = 0;
     uint64_t clear_uav_cpu_fills  = 0;
     uint64_t set_descriptor_heaps = 0;
+    uint64_t discard_resource     = 0;
 };
 Dx12M2CmdStats get_dx12_m2_cmd_stats();
 

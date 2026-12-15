@@ -16,7 +16,7 @@
 namespace mendoza::shader {
 
 /// Bump whenever RDNA2 lifter / HLSL emitter / RootSig ABI changes.
-inline constexpr uint32_t kLifterAbiHash = 0x4D330007u;
+inline constexpr uint32_t kLifterAbiHash = 0x4D330008u;
 
 /// Returns true only when MENDOZA_DX12_DESC_DIAG=1 is set in the environment.
 bool is_desc_diag_enabled() noexcept;
