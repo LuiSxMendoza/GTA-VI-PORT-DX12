@@ -110,6 +110,25 @@ struct RpgRtSample {
     bool        is_present = false;
 };
 
+struct RpgIndirectProbeEntry {
+    uint32_t submit_idx       = 0;
+    uint32_t op_idx           = 0;
+    uint64_t rt0_va           = 0;
+    uint32_t rt0_w            = 0;
+    uint32_t rt0_h            = 0;
+    uint8_t  num_rtvs         = 0;
+    uint64_t pso_key          = 0;
+    bool     is_fallback      = false;
+    bool     used_gpu_path    = false;
+    bool     has_cnt_buf      = false;
+    uint32_t max_count        = 0;
+    uint32_t cpu_count        = 0;
+    uint32_t rb_slot          = 0xFFFFFFFFu; // indice en indirect_rb_buf_ (20 bytes/slot)
+    uint32_t gpu_count        = 0;
+    uint32_t arg_dwords[4]    = {};
+    std::string exec_kind;
+};
+
 class Dx12RenderPassGraph {
 public:
     static Dx12RenderPassGraph& instance();
@@ -131,7 +150,9 @@ public:
     /// PresentX: avance de contadores 3D y apertura del frame objetivo.
     /// `present_va` = ppResources[0] del plane 0 (0 si desconocido).
     void on_frame_begin(uint64_t frame, uint32_t dx12_draws_prev,
-                        uint32_t mesh_dispatches_prev, uint64_t present_va);
+                        uint32_t mesh_dispatches_prev, uint64_t present_va,
+                        uint32_t real_mesh_dispatches_prev = 0,
+                        bool bink_active = false);
 
     /// ExecuteCommandLists: atribuye submit_idx y abre la captura de ops.
     void on_submit_begin(uint32_t num_lists);
@@ -154,7 +175,27 @@ public:
                           uint32_t src_w, uint32_t src_h, uint32_t src_fmt,
                           uint32_t dst_w, uint32_t dst_h, uint32_t dst_fmt);
 
+    /// Solo durante frame RPG: copia acotada (20 bytes/slot, max 64 slots) del count_buffer
+    /// y primeros 16 bytes de arg_buffer al READBACK buffer para leerlos tras fence en on_frame_end.
+    void probe_indirect_gpu(ID3D12GraphicsCommandList* cmd,
+                            uint64_t rt0_va, uint32_t rt0_w, uint32_t rt0_h, uint8_t num_rtvs,
+                            uint64_t pso_key, bool is_fallback, const char* exec_kind,
+                            uint32_t max_count,
+                            ID3D12Resource* nat_arg, uint64_t arg_off, bool arg_is_default,
+                            ID3D12Resource* nat_cnt, uint64_t cnt_off, bool cnt_is_default);
+
+    /// Registro cuando ExecuteIndirect tomo ruta CPU-decode fallback.
+    void probe_indirect_cpu(uint64_t rt0_va, uint32_t rt0_w, uint32_t rt0_h, uint8_t num_rtvs,
+                            uint64_t pso_key, bool is_fallback, const char* exec_kind,
+                            uint32_t max_count, uint32_t cpu_count, const uint32_t arg_dwords[4]);
+
 private:
+    static constexpr uint32_t kMaxIndirectProbes = 128u;
+    static constexpr uint32_t kMaxNonMrtIndirectProbes = 32u;
+    static constexpr uint32_t kIndirectSlotBytes = 20u; // 4B count + 16B first arg
+
+    bool ensure_indirect_rb_locked();
+
     Dx12RenderPassGraph() = default;
 
     struct RtCandidate {
@@ -164,12 +205,15 @@ private:
         bool is_present = false;
         bool from_rectlist = false;
         bool from_clear = false;
+        bool from_copy = false;
         uint32_t first_op_idx = 0; // indice real de creacion de la entrada
         uint32_t last_op_idx = 0;  // actualizado en cada uso
     };
 
     std::vector<RpgOpRecord> ops_;
     std::vector<RtCandidate> rt_candidates_;
+    std::vector<RpgIndirectProbeEntry> indirect_probes_;
+    ID3D12Resource* indirect_rb_buf_ = nullptr;
 
     std::atomic<bool> enabled_{false};
     std::atomic<bool> capturing_{false};
@@ -181,8 +225,10 @@ private:
     bool     initialized_ = false;
     uint64_t forced_frame_ = 0;   // MENDOZA_RENDERPASS_GRAPH_FRAME (0 = auto)
     uint32_t target_offset_ = 90; // MENDOZA_RENDERPASS_GRAPH_3D_OFFSET
-    uint32_t min_mesh_ = 1;      // MENDOZA_RENDERPASS_GRAPH_MIN_MESH (densidad 3D minima)
+    uint32_t min_mesh_ = 1;       // MENDOZA_RENDERPASS_GRAPH_MIN_MESH (densidad 3D minima)
+    uint32_t min_real_mesh_ = 0;  // MENDOZA_RENDERPASS_GRAPH_MIN_REAL_MESH (R2c: mesh reales, no fallback)
     uint32_t consecutive_3d_ = 0;
+    uint32_t total_3d_frames_ = 0; // R2c: acumulado de frames 3D (sobrevive clips Bink2 breves)
     uint64_t pending_frame_ = 0;  // frame cuyo PresentX cerrara la captura (no atomico, solo log)
 
     mutable std::mutex mtx_;

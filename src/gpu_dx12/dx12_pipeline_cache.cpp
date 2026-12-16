@@ -11,6 +11,7 @@
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <fstream>
 
@@ -534,8 +535,9 @@ ID3D12PipelineState* Dx12PipelineManager::create_native_graphics_pso(
 
     ID3D12PipelineState* pso = nullptr;
     {
-        std::lock_guard lk(lib_mtx_);
-        if (pipeline_lib_ && !lib_name.empty()) {
+        std::unique_lock lk(lib_mtx_, std::defer_lock);
+        const bool locked = allow_cold_compile ? (lk.lock(), true) : lk.try_lock();
+        if (locked && pipeline_lib_ && !lib_name.empty()) {
             if (SUCCEEDED(pipeline_lib_->LoadGraphicsPipeline(lib_name.c_str(), &desc,
                                                               IID_PPV_ARGS(&pso))) && pso) {
                 library_hits_.fetch_add(1, std::memory_order_relaxed);
@@ -548,7 +550,14 @@ ID3D12PipelineState* Dx12PipelineManager::create_native_graphics_pso(
         return nullptr;
     }
     if (out_compiled_cold) *out_compiled_cold = true;
+    const auto pso_t0 = std::chrono::steady_clock::now();
     const HRESULT hr = ctx.device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&pso));
+    if (SUCCEEDED(hr) && pso) {
+        const auto pso_us = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - pso_t0).count());
+        record_pso_create_sample(static_cast<uint32_t>((std::min<uint64_t>)(pso_us, UINT32_MAX)));
+    }
     if (FAILED(hr) || !pso) {
         static std::atomic<uint32_t> err_logs{0};
         if (err_logs.fetch_add(1, std::memory_order_relaxed) < 8) {
@@ -634,8 +643,9 @@ ID3D12PipelineState* Dx12PipelineManager::create_native_mesh_pso(
 
     ID3D12PipelineState* pso = nullptr;
     {
-        std::lock_guard lk(lib_mtx_);
-        if (pipeline_lib_ && !lib_name.empty()) {
+        std::unique_lock lk(lib_mtx_, std::defer_lock);
+        const bool locked = allow_cold_compile ? (lk.lock(), true) : lk.try_lock();
+        if (locked && pipeline_lib_ && !lib_name.empty()) {
             if (SUCCEEDED(pipeline_lib_->LoadPipeline(lib_name.c_str(), &sdesc,
                                                       IID_PPV_ARGS(&pso))) && pso) {
                 library_hits_.fetch_add(1, std::memory_order_relaxed);
@@ -648,7 +658,14 @@ ID3D12PipelineState* Dx12PipelineManager::create_native_mesh_pso(
         return nullptr;
     }
     if (out_compiled_cold) *out_compiled_cold = true;
+    const auto pso_t0 = std::chrono::steady_clock::now();
     const HRESULT hr = ctx.device->CreatePipelineState(&sdesc, IID_PPV_ARGS(&pso));
+    if (SUCCEEDED(hr) && pso) {
+        const auto pso_us = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - pso_t0).count());
+        record_pso_create_sample(static_cast<uint32_t>((std::min<uint64_t>)(pso_us, UINT32_MAX)));
+    }
     if (FAILED(hr) || !pso) {
         static std::atomic<uint32_t> err_logs{0};
         if (err_logs.fetch_add(1, std::memory_order_relaxed) < 8) {
@@ -690,8 +707,9 @@ ID3D12PipelineState* Dx12PipelineManager::create_native_compute_pso(
 
     ID3D12PipelineState* pso = nullptr;
     {
-        std::lock_guard lk(lib_mtx_);
-        if (pipeline_lib_ && !lib_name.empty()) {
+        std::unique_lock lk(lib_mtx_, std::defer_lock);
+        const bool locked = allow_cold_compile ? (lk.lock(), true) : lk.try_lock();
+        if (locked && pipeline_lib_ && !lib_name.empty()) {
             if (SUCCEEDED(pipeline_lib_->LoadComputePipeline(lib_name.c_str(), &desc,
                                                              IID_PPV_ARGS(&pso))) && pso) {
                 library_hits_.fetch_add(1, std::memory_order_relaxed);
@@ -704,7 +722,14 @@ ID3D12PipelineState* Dx12PipelineManager::create_native_compute_pso(
         return nullptr;
     }
     if (out_compiled_cold) *out_compiled_cold = true;
+    const auto pso_t0 = std::chrono::steady_clock::now();
     const HRESULT hr = ctx.device->CreateComputePipelineState(&desc, IID_PPV_ARGS(&pso));
+    if (SUCCEEDED(hr) && pso) {
+        const auto pso_us = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - pso_t0).count());
+        record_pso_create_sample(static_cast<uint32_t>((std::min<uint64_t>)(pso_us, UINT32_MAX)));
+    }
     if (FAILED(hr) || !pso) {
         static std::atomic<uint32_t> err_logs{0};
         if (err_logs.fetch_add(1, std::memory_order_relaxed) < 8) {

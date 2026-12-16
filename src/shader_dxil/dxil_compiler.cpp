@@ -14,6 +14,7 @@
 #include <Windows.h>
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -26,9 +27,35 @@ namespace {
 
 using namespace mendoza::gpu::detile_detail;
 
-// Global semaphore: at most 1 mega-shader compiling concurrently across all threads.
-std::mutex g_mega_shader_mtx;
-std::mutex g_init_mtx;
+// R2c: Concurrency control preserving RAM headroom while unlocking multi-core DXC.
+//   - Medium/heavy shaders (is_mega_shader && HLSL < 320 KB): up to 4 concurrent DXC compiles
+//     using independent thread_local IDxcCompiler3 instances.
+//   - Truly giant shaders (HLSL >= 320 KB): serialized to 1 concurrent compile.
+constexpr uint32_t kMaxConcurrentHeavyDxc = 3u;
+constexpr size_t   kGiantHlslBytes        = 320u * 1024u;
+std::mutex              g_heavy_sem_mtx;
+std::condition_variable g_heavy_sem_cv;
+uint32_t                g_heavy_active = 0u;
+std::mutex              g_giant_shader_mtx;
+std::mutex              g_init_mtx;
+
+struct HeavyDxcPermit {
+    bool acquired = false;
+    void acquire() {
+        std::unique_lock<std::mutex> lk(g_heavy_sem_mtx);
+        g_heavy_sem_cv.wait(lk, [] { return g_heavy_active < kMaxConcurrentHeavyDxc; });
+        ++g_heavy_active;
+        acquired = true;
+    }
+    ~HeavyDxcPermit() {
+        if (!acquired) return;
+        {
+            std::lock_guard<std::mutex> lk(g_heavy_sem_mtx);
+            if (g_heavy_active > 0u) --g_heavy_active;
+        }
+        g_heavy_sem_cv.notify_one();
+    }
+};
 
 struct ThreadLocalDxc {
     IDxcCompiler3Lite* compiler  = nullptr;
@@ -283,9 +310,12 @@ bool DxilCompiler::compile(const DxilCompileRequest& req, DxilCompileResult& out
         }
     }
 
-    std::unique_lock<std::mutex> mega_lk(g_mega_shader_mtx, std::defer_lock);
-    if (req.is_mega_shader) {
-        mega_lk.lock();
+    HeavyDxcPermit heavy_permit;
+    std::unique_lock<std::mutex> giant_lk(g_giant_shader_mtx, std::defer_lock);
+    if (req.hlsl_source.size() >= kGiantHlslBytes) {
+        giant_lk.lock();
+    } else if (req.is_mega_shader) {
+        heavy_permit.acquire();
     }
 
     if (!g_tls_dxc.ensure(static_cast<HMODULE>(dxcompiler_mod_),

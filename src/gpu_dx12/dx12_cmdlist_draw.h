@@ -176,6 +176,8 @@ public:
     uint32_t consume_frame_dx12_draws();
     /// Read and reset per-frame mesh dispatch counter (RenderPassGraph trigger).
     [[nodiscard]] uint32_t consume_frame_mesh_dispatches();
+    /// Read and reset per-frame REAL (non-fallback) mesh dispatch counter (R2c hot RPG trigger).
+    [[nodiscard]] uint32_t consume_frame_real_mesh_dispatches();
 
 struct Dx12ExecBatchSubTimes {
     uint64_t total_us     = 0;
@@ -282,6 +284,7 @@ private:
 
     std::atomic<uint32_t> frame_dx12_draws_{0};
     std::atomic<uint32_t> frame_mesh_dispatches_{0};
+    std::atomic<uint32_t> frame_real_mesh_dispatches_{0};
     std::atomic<uint64_t> frame_exec_batch_us_{0};
     std::atomic<uint64_t> frame_exec_detile_us_{0};
     std::atomic<uint64_t> frame_exec_wait_us_{0};

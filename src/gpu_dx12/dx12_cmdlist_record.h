@@ -14,7 +14,7 @@
 
 namespace mendoza::gpu {
 
-constexpr uint32_t kMaxOpsPerCmdList = 8192u;
+constexpr uint32_t kMaxOpsPerCmdList = 32768u;
 constexpr uint32_t kMaxRecordedRootBindings = 16u;
 constexpr uint8_t kMaxClearRects = 8u;
 

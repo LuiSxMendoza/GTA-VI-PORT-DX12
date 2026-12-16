@@ -1564,6 +1564,7 @@ struct BinkActiveMovie {
     uint64_t  decode_seq   = 0;
     uint32_t  hdr_flags    = 0; // hdr[8] (bnk+0x20); bit0=1 => TV in-world
     uint64_t  last_decode_tick_ms = 0;
+    uint64_t  paused_tick_ms      = 0;
     bool      active       = false;
     bool      paused       = false;
     std::array<BinkPlaneSlot, 4> slots{};
@@ -1610,12 +1611,13 @@ static uint32_t bink_read_hdr_flags(uintptr_t bnk) {
     return 0;
 }
 
-// Recomputa atomicos globales desde la tabla (mayor area activa decodificando).
+// Recomputa atomicos globales desde la tabla (mayor area FMV activa decodificando; ignora TVs in-world).
 static void bink_recompute_globals_locked() {
     const BinkActiveMovie* best = nullptr;
     uint64_t best_area = 0;
     for (const auto& m : g_bink_movies) {
         if (!m.active || m.paused || m.decode_seq == 0) continue;
+        if ((m.hdr_flags & 0x1u) != 0u) continue; // TV in-world nunca pausa workers DXIL
         const uint64_t area = static_cast<uint64_t>(m.y_w) * m.y_h;
         if (area > best_area) { best_area = area; best = &m; }
     }
@@ -1724,6 +1726,7 @@ static int32_t WINAPI Hooked_BinkPause(void* bnk, int32_t pause) {
         if (BinkActiveMovie* m = bink_find_locked(reinterpret_cast<uintptr_t>(bnk))) {
             if (m->active) {
                 m->paused = (pause != 0);
+                m->paused_tick_ms = m->paused ? GetTickCount64() : 0ULL;
                 bink_recompute_globals_locked();
             }
         }
@@ -2059,6 +2062,7 @@ static int32_t WINAPI Hooked_BinkDoFrameAsyncWait(void* bnk, int32_t us) {
             }
             m->decode_seq++;
             m->paused = false;
+            m->paused_tick_ms = 0ULL;
             m->hdr_flags = bink_read_hdr_flags(m->bnk);
             m->last_decode_tick_ms = GetTickCount64();
             bink_recompute_globals_locked();
@@ -3313,6 +3317,18 @@ BinkFramePlaneInfo bink_fill_info(const audio::BinkActiveMovie& m) {
     return info;
 }
 
+bool bink_is_artdeco_closing_hold(const audio::BinkActiveMovie& m, uint64_t now_ms) {
+    // Clips Art Deco 2560x1440 (hdr bit0==0, no intro 4K 3840x2160) llaman BinkPause(1)
+    // 0.35-1.74 s antes de BinkClose mientras el motor sigue dibujando su quad YCbCr
+    // con planos VRAM en cero (verde 0,207,0). Retener el ultimo frame decodificado hasta
+    // BinkClose (con techo duro de 2500 ms por seguridad) elimina el flash verde.
+    if (!m.active || !m.paused || m.decode_seq == 0) return false;
+    if ((m.hdr_flags & 0x1u) != 0u) return false;
+    if (m.y_w < 2560u || m.y_w >= 3840u || m.y_h < 1440u) return false;
+    if (m.paused_tick_ms == 0ULL || now_ms < m.paused_tick_ms) return false;
+    return (now_ms - m.paused_tick_ms) <= 2500ULL;
+}
+
 bool bink_planes_valid_atomic(const BinkFramePlaneInfo& i) {
     // Mejor esfuerzo sin I/O: solo rangos genericos ya conocidos de la tabla.
     return i.active && !i.paused && i.decode_seq > 0 && i.total_frames > 0 &&
@@ -3320,15 +3336,25 @@ bool bink_planes_valid_atomic(const BinkFramePlaneInfo& i) {
            i.y_w > 0 && i.y_h > 0;
 }
 
+bool bink_is_authorized_fullscreen_fmv(const BinkFramePlaneInfo& i, bool in_active_3d_world) {
+    if ((i.hdr_flags & 0x1u) != 0u) return false; // TV 0x44453 / vertical 0x444D3
+    // R2c Candado 4: cualquier pelicula activa >= 2560x1440 con bit0==0 (intro 4K 3840x2160
+    // y FMVs Art Deco 2560x1440 hdr=0x44452/0x444D2) es FMV fullscreen autorizada y NUNCA
+    // debe ser vetada por actividad 3D ni etiquetada como In-World TV suppressed.
+    if (i.y_w >= 2560u && i.y_h >= 1440u) return true;
+    return (i.y_w >= 1920u && i.y_h >= 1080u && !in_active_3d_world);
+}
+
 bool bink_is_fmv_candidate(const BinkFramePlaneInfo& i, bool in_active_3d_world, uint64_t now_ms) {
     if (!bink_planes_valid_atomic(i)) return false;
+    if (!bink_is_authorized_fullscreen_fmv(i, in_active_3d_world)) return false;
     if (i.last_decode_tick_ms == 0) return false;
     if (now_ms < i.last_decode_tick_ms) return false;
-    if ((now_ms - i.last_decode_tick_ms) > 500ULL) return false;
-    if ((i.hdr_flags & 0x1u) != 0u) return false; // TV 0x44453 / vertical 0x444D3
-    const bool big = (i.y_w >= 2560u && i.y_h >= 1440u);
-    const bool fhd = (i.y_w >= 1920u && i.y_h >= 1080u && !in_active_3d_world);
-    return big || fhd;
+    // En mundo 3D con frames pesados, una FMV >=2560x1440 puede espaciar decodes >500 ms
+    // sin estar pausada ni cerrada (Pause/Close ponen active=0 o paused=1 al instante).
+    const uint64_t max_age_ms = (i.y_w >= 2560u && i.y_h >= 1440u) ? 4000ULL : 500ULL;
+    if ((now_ms - i.last_decode_tick_ms) > max_age_ms) return false;
+    return true;
 }
 
 bool bink_area_fresher(const BinkFramePlaneInfo& a, const BinkFramePlaneInfo& b) {
@@ -3361,12 +3387,18 @@ bool get_bink_candidates(bool in_active_3d_world, BinkCandidates& out) {
         ++active_count;
         BinkFramePlaneInfo info = bink_fill_info(m);
         info.active_movie_count = active_count;
+        const bool closing_hold = bink_is_artdeco_closing_hold(m, now_ms);
+        if (closing_hold) {
+            // Mantiene el ultimo frame decodificado visible en el overlay hasta BinkClose
+            // (o techo de 2500 ms) para evitar el flash verde YCbCr=0 en el cierre 2560x1440.
+            info.paused = false;
+        }
         if (!bink_planes_valid_atomic(info)) continue;
         if (!out.has_any || bink_area_fresher(info, out.any)) {
             out.any = info;
             out.has_any = true;
         }
-        if (bink_is_fmv_candidate(info, in_active_3d_world, now_ms)) {
+        if (closing_hold || bink_is_fmv_candidate(info, in_active_3d_world, now_ms)) {
             if (!out.has_fmv || bink_area_fresher(info, out.fmv)) {
                 out.fmv = info;
                 out.has_fmv = true;
@@ -3374,7 +3406,7 @@ bool get_bink_candidates(bool in_active_3d_world, BinkCandidates& out) {
         }
     }
     out.active_movie_count = active_count;
-    // Suprimidos: activos decodificando que NO califican como FMV (TVs in-world).
+    // Suprimidos: unicamente TVs in-world reales (nunca FMVs fullscreen autorizadas >=2560x1440).
     uint32_t suppressed = 0;
     uint32_t sup_w = 0, sup_h = 0;
     uint64_t sup_area = 0;
@@ -3382,7 +3414,9 @@ bool get_bink_candidates(bool in_active_3d_world, BinkCandidates& out) {
         if (!m.active) continue;
         BinkFramePlaneInfo info = bink_fill_info(m);
         if (!bink_planes_valid_atomic(info)) continue;
-        if (bink_is_fmv_candidate(info, in_active_3d_world, now_ms)) continue;
+        if (bink_is_authorized_fullscreen_fmv(info, in_active_3d_world)) continue;
+        if (info.last_decode_tick_ms == 0 || now_ms < info.last_decode_tick_ms ||
+            (now_ms - info.last_decode_tick_ms) > 1500ULL) continue;
         ++suppressed;
         const uint64_t area = static_cast<uint64_t>(info.y_w) * info.y_h;
         if (area > sup_area) { sup_area = area; sup_w = info.y_w; sup_h = info.y_h; }
@@ -3409,7 +3443,9 @@ bool is_bink_video_active() noexcept {
     if (!mendoza::audio::g_bink_video_playing.load(std::memory_order_acquire)) {
         return false;
     }
-    if (mendoza::audio::g_bink_active_width.load(std::memory_order_acquire) < 1920u) {
+    // R2c: Solo la intro 4K (>= 3840) pausa workers DXIL para garantizar <=15.5 s @ 60 FPS;
+    // los clips Art Deco 2560x1440 en mundo 3D NO deben frenar el drenaje de G-Buffer/SceneColor.
+    if (mendoza::audio::g_bink_active_width.load(std::memory_order_acquire) < 3840u) {
         return false;
     }
     if (mendoza::audio::g_bink_decode_seq_atomic.load(std::memory_order_acquire) == 0ULL) {

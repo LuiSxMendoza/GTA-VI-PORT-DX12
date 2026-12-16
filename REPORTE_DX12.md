@@ -1,10 +1,10 @@
-# Reporte Técnico DirectX 12 Nativo — Mendoza | GTA VI (`pre-v0.11-dx12`)
+# Reporte Técnico DirectX 12 Nativo — Mendoza | GTA VI (Ronda 2d — `pre-v0.11-dx12`)
 
-**Fecha:** 2026-12-15  
-**Hito / Tag:** `pre-v0.11-dx12` (sobre base `stable v0.10-dx12`)  
+**Fecha:** 2026-12-16  
+**Hito / Tag:** Checkpoint **Ronda 2d** sobre `pre-v0.11-dx12` (`main`, sin tag nuevo hasta encender 3D real)  
 **Hardware de prueba:** AMD Ryzen 7 5700X · NVIDIA GeForce RTX 3070 Ti 8 GB (cap VRAM `7 054 MB`) · 24 GB RAM host (cap emulador `16 384 MB`) · Windows 11 x64  
 **Build:** `build-relwithdebinfo` (`C++20`, `0` errores) · DirectX 12 Agility SDK `618` (`D3D12Core.dll 1.618.5.0`) · DXC `1.8.2505.32` (`dxc/dxcompiler.dll` + `dxc/dxil.dll`) · `kLifterAbiHash = 0x4D330008u`  
-**Evidencia visual consolidada:** [`logs/CONTACTO_NOCTURNO_DX12.png`](logs/CONTACTO_NOCTURNO_DX12.png) (`v0.10-dx12`) + validación Gate 1/Gate 2 `pre-v0.11-dx12` (`0` errores D3D12, `0` corte diagonal `BL→TR`, subtítulos limpios sin ghosting)
+**Evidencia visual consolidada:** [`logs/CONTACTO_NOCTURNO_DX12.png`](logs/CONTACTO_NOCTURNO_DX12.png) (`v0.10-dx12`) + validación Gate 1/Gate 2 Ronda 2d (`0` errores y `0` warnings `[D3D12-DEBUG]`, `0` corte diagonal `BL→TR`, `0` verde `(0,207,0)`, `4-Stage Pipeline Inspector` `F3`/`F4`)
 
 ---
 
@@ -16,6 +16,7 @@
 | **M3–M4 + Rondas 1–9** | Lifter RDNA2→DXIL (`VS`/`PS`/`CS`/`MS`), `ID3D12PipelineLibrary1`, Lazy Promotion (`-4 GB` VRAM/RAM), Xbox VS ABI + `MTBUF` + `RECTLIST` GS, UI nativa visible en `ppResources[0]` | `DebugLayer: 0 err`<br>`DRED: 0` | `kLifterAbiHash=0x4D330007`<br>`InvDesc=0` · `mesh=2` | UI `SELECTOR DE PERFIL (Y)` y `COPYRIGHT`; Bink2 4K en `27.2 s` (`27.1 FPS`) | `1 944 MB` VRAM<br>`6 599 MB` priv |
 | **`stable v0.10-dx12` (Rondas 1–13 nocturnas + Cierre Limpio)** | **Bink2 4K tiempo real exacto (`15.00 s`)**, **Alpha Blending RDNA2 (`CB_BLEND0..7_CONTROL`)**, **cruce autónomo Onboarding 13/13 + `XGameSave` + ~85 s carga + 4× Bink2 1440p Art Deco**, **entrada al Mundo 3D real (`f=6840`)**, **6 workers SJF**, **`0` sondas `[TEMP-DIAG-*]`** | **`DebugLayer: 0 err`**<br>**`DRED: 0`**<br>**`device_lost = 0`**<br>**`VEH-Breakpoint = 0`** | **`kLifterAbiHash=0x4D330007`**<br>**`InvDesc = 0`**<br>**3D (R13): `644` DXIL / `425` PSOs (`108` gfx / `310` cs / `92` mesh)**<br>`real/draws: 9.2% → 43.9%` | **Bink2 4K: `15.00 s` (`450/450` @ `54.5–62.0 FPS`)**<br>**3D R12: `f=6 840` (`16.4` avg / `29.6` max FPS), `exec_batch p50 = 59.60 ms` (`-39×`)**<br>**`305 926` `DispatchMesh` · `1 653 655` `ExecuteIndirect`**<br>**Créditos reales + minimapa `(N)`** | **Smoke `DEBUG=1`: `1 849 MB` VRAM / `6 596 MB` priv**<br>**Mundo 3D: `<= 4 853 MB` VRAM / `<= 10 269 MB` priv** |
 | **`pre-v0.11-dx12` (Rondas 1–2b + Auditoría Forense)** | **Corte diagonal `BL→TR` eliminado** (`is_rectlist_vs` → GS `G3R2`), **Mesh PSOs desbloqueados** (`early_cs_only` vs stub `q[5]`/`q[13]`), **Lifter `SDWA`+`S_BFM_B32`+`v[1]` PS**, **filtro Bink2 in-world TV (`F2`)**, **`CopyResource` GPU→GPU**, **`rtv_cap=0`/`dsv_cap=0`/`ops_trunc=0`**, **`[RenderPassGraph]`** | **`DebugLayer: 0 err`**<br>**`DRED: 0`**<br>**`device_lost = 0`**<br>**`[TEMP-DIAG-*] = 0`** | **`kLifterAbiHash=0x4D330008`**<br>**`InvDesc = 0`**<br>**`687` DXIL (`914` en caché disco) / `428` PSOs (`115` gfx / `313` cs / `122` mesh, `mesh_stub=0`)**<br>Cola fría pendiente: `comp=1 265` | **Gate 1 `DEBUG=1`: `61.9 FPS`, Bink2 4K `15.00 s`**<br>**`ppResources[0]`: rectángulo completo `3840×1920` (0 corte diagonal)**<br>**Subtítulos 100% limpios sin ghosting**<br>**Corrida continua >11m 25s hasta control jugable de Lucía** | **Gate 1 `DEBUG=1`: `2 248 MB` VRAM / `6 586 MB` priv**<br>**Gate 2 3D: `5 507 MB` VRAM / `10 835 MB` priv** |
+| **Ronda 2c–2d (`main`, `2026-12-16`)** | **Verde `(0,207,0)` erradicado (`0` frames)** (`bink_is_artdeco_closing_hold`), **`0` falsos vetos `2560×1440`**, **Fast-Path O(1) aislado (`DISPATCH` real `10.83% → 87.50%`)**, **promoción general 31 VS-only → `cs_6_6` (`0` `cs_hash=0`)**, **4-Stage Pipeline Inspector (`F3`/`F4`, SRV `R32_FLOAT_X8X24_TYPELESS`)**, **RPG `cap=32` + `128` `indirect_probes`** | **`DebugLayer: 0 err, 0 warn`**<br>**`DRED: 0`**<br>**`device_lost = 0`**<br>**`[TEMP-DIAG-*] = 0`** | **`kLifterAbiHash=0x4D330008`**<br>**`InvDesc = 0`**<br>**`1 034` DXIL en disco (`429 cs`, `217 ms`, `239 ps`, `146 vs`, `3 gs`)**<br>**`cs=428`, `mesh=217`, `gfx=180`, `fast=809`** | **Gate 1 `DEBUG=1`: `61.9 FPS`, Bink2 4K `15.0 s`**<br>**Gate 2 3D (`f=5400`): `0` verde, `0` falsos vetos, `ops_trunc=0`**<br>**`Depth`/`GBuf0`/`GBuf1`/`SceneColor`/`Post0`: `non_clear_pct = 0.00%` (bloqueo acotado a R2e)** | **Gate 1 `DEBUG=1`: `1 697 MB` VRAM / `6 658 MB` priv**<br>**Gate 2 3D: `5 135 MB` VRAM / `11 790 MB` priv** |
 
 ---
 
@@ -39,16 +40,21 @@
 
 ---
 
-## 3. Diagnóstico Visual y Técnico Exacto (`pre-v0.11-dx12`)
+## 3. Diagnóstico Visual y Técnico Exacto (Ronda 2d — `2026-12-16`)
 
-Tras la auditoría forense de Ronda 2b (`render_pass_graph_f4797.json`, desensamblado DXIL de `PS_6553` con `dxc -dumpbin`, inspección de `dx12_cmdlist_draw.cpp` y 8 capturas PNG):
+Tras completar Rondas 2c y 2d (`render_pass_graph_f4840.json`, `stage_probe_f4840.json`, `stage_quad_2x2.png` + 5 PNGs de etapas y `128` readbacks GPU de `ExecuteIndirect`):
 
-- **Corte diagonal `BL→TR` eliminado:** `VS_6553` (`0x7ce7f83cafdbe9d1`) emite 3 vértices fullscreen patrón `RECTLIST` con topología guest `TRIANGLELIST`; la detección general `is_rectlist_vs` → GS `G3R2` restaura el rectángulo completo `3840×1920` (`verify_frame_gate2_005008/005263/005443.png`).
-- **Subtítulos visualmente 100% limpios (`0` ghosting):** verificado en `004937`, `005220` y `005263` tras recuperar `17 935` clears perdidos (`rtv_cap = 0`, `dsv_cap = 0`, `ops_trunc = 0`, `R8_UINT` sin blend).
-- **`PS_6553` (`0xbd583c4e7e686d1e`) auditado en DXIL:** es el upscaler 5-tap + blue-noise dither opaco (`2560×1440 → 3840×2160`) hacia `ppResources[0]` (seguido de `#3358` que compone la UI 4K encima con `blend=True`). **No** debe llevar blend; el verde `(0,207,0)`/`(0,80,0)` que aparece en `f >= 4899` proviene de su entrada `Post0` (`0x1f56bf0000`, escrita por `#3343` `pso=0x4d1059d845da1042` cuando compila leyendo `SceneColor` vacío).
-- **`ExecuteIndirect` y G-Buffer/`SceneColor`:** `dx12_cmdlist_draw.cpp:2985-2987` ya resuelve `resolve_mesh_pso`/`resolve_graphics_pso` en cada `ExecuteIndirect` y `mesh` subió de `12 → 122` (`mesh_stub = 0`). El `nz% = 0%` de `f=4797` se debió a captura RPG prematura (`offset_3d = 5`, `mesh = 7`, `comp = 1 080`) y a la cola fría DXC (`comp = 1 265` aún pendientes en `f=5400` tras el bump ABI `0x4D330008`).
-- **Bink2 `2560×1440`:** el discriminador suprime correctamente comerciales TV in-world (`bit 0 == 1`, `1920×1088`/`736×1280`), pero el veto 3D aún suprimió puntualmente un clip Art Deco `2560×1440` (`hdr=0x44452`, `bit 0 == 0`) en `f=4937`/`5008`.
-- **UI y Depth/Stencil:** persisten los detalles menores de UI (`COPYRIGHT` / flechas / texto chico) y `DB_DEPTH_CONTROL` en blobs `0x4005D800` pendiente para Fase 3.
+- **Visibilidad limpia confirmada (`0` diagonal, `0` verde, `0` falsos vetos, `0` ghosting):**
+  - Corte diagonal `BL→TR` eliminado (`is_rectlist_vs` → GS `G3R2`, `3840×1920` completo); `PS_6553` validado en DXIL como upscaler 5-tap + blue-noise dither opaco (`blend=False`).
+  - Fondo verde `(0,207,0)`/`(0,80,0)` erradicado al 100% (`bink_is_artdeco_closing_hold()` en ventana pausada `BinkPause(1) → BinkClose` de clips Art Deco `2560×1440`; `#3343` `Post0` ya ejecuta `2/2` real en negro puro).
+  - `0` falsos vetos en FMVs `2560×1440` (`bink_is_authorized_fullscreen_fmv()`), manteniendo suprimidos los comerciales TV in-world `1920×1088` (`F2`).
+- **Compute y Fast-Path DXIL (`87.50%` real, `0` `cs_hash=0`):**
+  - El carril Fast-Path O(1) aislado (`2` workers sin work-stealing frío) elevó `DISPATCH` Compute real de **`10.83%` → `87.50%`** (`3 410 / 3 897`) y los `cs` PSOs de **`54` → `428`** (`1 034` DXIL ABI `0x4D330008` en disco).
+  - La promoción general de 31 PSOs single-stage `VS-only` usados en `Dispatch()` a `cs_6_6` eliminó el 100% de los dispatches con `cs_hash = 0` (`0 / 3 897`).
+  - Fix-forward en `process_job()` / `try_lock(lib_mtx_)` eliminó el stall bajo `D3D12SDKLayers`: Gate 1 `DEBUG=1` cierra con **`61.9 FPS`**, Bink2 4K **`15.0 s`**, **`0` errores y `0` warnings `[D3D12-DEBUG]`**, `VRAM = 1 697 MB`.
+- **Estado honesto del cuello de botella 3D (aislado para Ronda 2e):**
+  - El nuevo **4-Stage Pipeline Tap & Live Inspector** (`F3`/`F4`, `MENDOZA_STAGE_PROBE=1`, SRV `R32_FLOAT_X8X24_TYPELESS` validado con `0` errores en `DEBUG=1`) demostró con certeza matemática que las 5 etapas (`Depth`, `GBuf0`, `GBuf1`, `SceneColor`, `Post0`) salen en **`non_clear_pct = 0.00%`** (`min=0, max=0, nan=0, inf=0`).
+  - Doble causa acotada para Ronda 2e: (1) `88` `DISPATCH_MESH` *directos* reales en `GBuf0` + `8` `DRAW`/`DRAW_INDEXED` directos reales en `SceneColor` (incl. `6 468` vértices) no rasterizan píxeles (auditar estado fijo Reverse-Z/`DepthStencilState`, viewport/scissor/cull, root bindings y prólogo Mesh `USER_SGPR` vs `s[12..14]`); y (2) en `125/128` probes `ExecuteIndirect`, `arg_dwords` llega con `ThreadGroupCountX = 0` (`[0,0,0,0]`/`[0,1,1,0]`).
 
 ---
 
@@ -65,10 +71,10 @@ Tras la auditoría forense de Ronda 2b (`render_pass_graph_f4797.json`, desensam
 
 ---
 
-## 5. Siguiente Paso Recomendado (Ronda 2c → `v0.11-dx12`)
+## 5. Siguiente Paso Recomendado (Ronda 2e → `v0.11-dx12`)
 
-1. **Cierre de Fase 2 (Ronda 2c):** priorizar la cola fría DXC (`comp = 1 265`) por frecuencia activa del frame (G-Buffer `0x1f52d30000`, `SceneColor` `0x1c5a2a0000`, `Post0` `#3343`) reutilizando los `914` DXIL ABI `0x4D330008` en caché, capturar `[RenderPassGraph]` en frame 3D caliente (`f >= 5100`) para erradicar el verde de `Post0` (`#3343`) y blindar FMVs fullscreen `2560×1440` (`hdr_flags bit 0 == 0`) frente al veto 3D.
-2. **Fase 3 (`DB_DEPTH_CONTROL` + rendimiento 3D):** extraer `DB_DEPTH_CONTROL` en blobs RDNA2 `0x4005D800` mediante contraste binario controlado (depth-only `NumRenderTargets == 0 && DSVFormat != UNKNOWN` vs `DSVFormat == UNKNOWN`) y reducir `wait`/`ops` en `exec_batch`.
+1. **Cierre de Fase 2 (Ronda 2e — Embudo de 3 Frentes):** (Frente 0) auditar estado fijo común sin tocar el lifter primero (trampa Reverse-Z `clear_depth` vs `DepthFunc`, viewport/scissor/cull y `g_user_sgpr`/CBVs en los `88` `DISPATCH_MESH` directos y `8` `DRAW_INDEXED` directos); (Frente 1) auditar ISA/HLSL de `0xfdc8cfd0a1e42db2` ×46 (`USER_SGPR` vs `s[12..14] = sv_gid.xyz`, `SetMeshOutputCounts`, `SV_Position`, solo tocando `src/shader_dxil/` si hay prueba dura); (Frente 2) auditar layout `CommandSignature` y Compute productores de `arg_dwords = [0,0,0,0]` en `ExecuteIndirect`. Meta: romper `0.00%` en `Depth`/`GBuf0`.
+2. **Fase 3 (`DB_DEPTH_CONTROL` + optimización SSA/DXC + rendimiento 3D):** extraer `DB_DEPTH_CONTROL` en blobs RDNA2 `0x4005D800` por contraste binario controlado, optimizar la explosión SSA (`15 675` nodos / `createHandleFromHeap`) que causa `p50 = 42.8 s` en DXC y reducir `wait`/`ops` en `exec_batch`.
 3. **Fase 4 (iteración rápida, UI y compilación en 3 fases):** persistencia opt-in en disco de `XGameSave` (`save_data`), pulido UI menor (`COPYRIGHT` / flechas / texto chico), erradicación raíz del UAF `+0x1A4`, compilación de shaders en 3 fases y modularización de archivos `>950` líneas al cerrar el debugging gráfico.
 
 ---

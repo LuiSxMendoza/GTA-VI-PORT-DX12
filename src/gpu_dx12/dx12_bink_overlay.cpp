@@ -9,6 +9,7 @@
 #include "dx12_framedump.h"
 #include "dx12_memory.h"
 #include "dx12_resource_tracker.h"
+#include "dx12_stage_inspector.h"
 #include "dx12_swapchain.h"
 #include "audio/bink_video_bridge.h"
 #include "diagnostics/renderdoc_bridge.h"
@@ -692,6 +693,10 @@ void Dx12BinkOverlay::pump_sdl_events(uint64_t present_frame) {
                 show_overlay_ = !show_overlay_;
             } else if (ev.key.scancode == SDL_SCANCODE_F2) {
                 cycle_bink_mode();
+            } else if (ev.key.scancode == SDL_SCANCODE_F3) {
+                Dx12StageInspector::instance().cycle_view_mode();
+            } else if (ev.key.scancode == SDL_SCANCODE_F4) {
+                Dx12StageInspector::instance().request_manual_probe();
             } else if (ev.key.scancode == SDL_SCANCODE_F12) {
                 spdlog::info("[Dx12BinkOverlay] F12 pressed (RenderDoc api_loaded={})",
                              mendoza::diagnostics::rdoc::api_loaded());
@@ -856,8 +861,13 @@ bool Dx12BinkOverlay::render_and_present(uint64_t present_frame,
     }
 
     bool guest_blitted = false;
-    if (!bink_drawn && guest_present_va != 0) {
-        guest_blitted = try_blit_guest_present(cmd, frame_idx, guest_present_va, sc.width(), sc.height(), dx12_draws);
+    if (!bink_drawn) {
+        auto& si = Dx12StageInspector::instance();
+        if (si.view_mode() != StageViewMode::Normal) {
+            guest_blitted = si.render_view(cmd, sc.width(), sc.height());
+        } else if (guest_present_va != 0) {
+            guest_blitted = try_blit_guest_present(cmd, frame_idx, guest_present_va, sc.width(), sc.height(), dx12_draws);
+        }
     }
 
     const bool bink_just_changed = (bink_drawn != last_bink_active_);
@@ -1017,6 +1027,7 @@ void Dx12BinkOverlay::shutdown() {
         imgui_ready_ = false;
     }
 
+    Dx12StageInspector::instance().shutdown();
     release_bink_textures();
     for (uint32_t i = 0; i < kSlotsInFlight; ++i) {
         safe_release(guest_blit_keepalive_[i]);

@@ -16,6 +16,7 @@
 #include "dx12_pipeline.h"
 #include "dx12_render_pass_graph.h"
 #include "dx12_resource_tracker.h"
+#include "dx12_stage_inspector.h"
 #include "dx12_slot70.h"
 #include "dx12_swapchain.h"
 #include "diagnostics/blk11a40_guard.h"
@@ -303,13 +304,17 @@ void log_m2_telemetry_snapshot(uint64_t frame) {
     const auto ex  = Dx12CommandExecutor::instance().stats();
     spdlog::info(
         "[Dx12M3] frame={} | pso(reg={} gfx={} cs={} mesh={} mesh_stub={} comp={} fail={} lib_hit={} lib_store={} fb={}) | "
-        "dxil(ok={} cache={} fail={}) | exec(sub={} draws={} real={} fb={} disp={} mesh={} ind={} clr={} detile={} inv_desc={}) | "
+        "dxil(ok={} cache={} fail={}) | sched(seed={} fast={} cs_prom={} boost={} def={} mega_iso={} dxc_us=p50:{}/p95:{}/max:{}/n:{} pso_max_us={}) | "
+        "exec(sub={} draws={} real={} fb={} disp={} mesh={} ind={} clr={} detile={} inv_desc={}) | "
         "clr_drop(bad_desc={} ops_cap={} rtv_cap={} dsv_cap={} no_va={} no_nat={} no_flag={} bad_fmt={} ops_trunc={}) | "
         "copy(res={} tex={} skip={})",
         frame,
         ps.pso_registered, ps.pso_gfx_ready, ps.pso_cs_ready, ps.pso_mesh_ready, ps.pso_mesh_stubbed,
         ps.pso_compiling, ps.pso_failed, ps.library_hits, ps.library_stores, ps.fallback_uses,
         ps.dxil_ok, ps.dxil_cache_hits, ps.dxil_failed,
+        ps.cache_seeded_stages, ps.fast_path_jobs_done, ps.promoted_compute_psos, ps.active_demand_boosts, ps.jobs_deferred, ps.mega_jobs_isolated,
+        ps.dxc_compile_p50_us, ps.dxc_compile_p95_us, ps.dxc_compile_max_us, ps.dxc_samples,
+        ps.pso_create_max_us,
         ex.submits_total, ex.dx12_draws_total, ex.dx12_real_pso_draws, ex.dx12_fallback_draws,
         ex.dx12_dispatches_total, ex.dx12_mesh_dispatches, ex.dx12_indirect_execs,
         ex.dx12_clears_total, ex.detile_flushes_total, ex.invalid_guest_descs,
@@ -348,6 +353,8 @@ HRESULT __stdcall queue_present_x(void* /*self*/,
     const uint32_t dx12_draws = Dx12CommandExecutor::instance().consume_frame_dx12_draws();
     const uint32_t mesh_dispatches_prev =
         Dx12CommandExecutor::instance().consume_frame_mesh_dispatches();
+    const uint32_t real_mesh_dispatches_prev =
+        Dx12CommandExecutor::instance().consume_frame_real_mesh_dispatches();
     const auto pso_stats = Dx12PipelineManager::instance().stats();
     const uint32_t dxil_ok = static_cast<uint32_t>(pso_stats.dxil_ok);
     const uint32_t dx12_pso = static_cast<uint32_t>(pso_stats.pso_gfx_ready + pso_stats.pso_cs_ready);
@@ -376,6 +383,7 @@ HRESULT __stdcall queue_present_x(void* /*self*/,
     // exactamente frame == capture_frame_). Así se captura 1 solo frame íntegro
     // con el guest_present_va real de este PresentX.
     Dx12RenderPassGraph::instance().on_frame_end(frame, guest_present_va);
+    Dx12StageInspector::instance().on_frame_end(frame, guest_present_va);
 
     const auto now = SteadyClock::now();
     if (g_fps_window_frames == 0) {
@@ -407,7 +415,9 @@ HRESULT __stdcall queue_present_x(void* /*self*/,
     // Abrir la captura del frame siguiente (frame+1) tras presentar este:
     // todos los ExecuteCommandLists hasta PresentX(frame+1) se registraran.
     Dx12RenderPassGraph::instance().on_frame_begin(frame + 1, dx12_draws, mesh_dispatches_prev,
-                                                   guest_present_va);
+                                                   guest_present_va, real_mesh_dispatches_prev,
+                                                   bink_active);
+    Dx12StageInspector::instance().on_frame_begin(frame + 1, dx12_draws, bink_active);
 
     char bb_buf[64] = "swapchain";
     if (bink_active && bink_w > 0 && bink_h > 0) {

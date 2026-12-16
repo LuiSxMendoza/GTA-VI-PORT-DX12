@@ -16,6 +16,7 @@
 #include "dx12_render_pass_graph.h"
 #include "dx12_resource_tracker.h"
 #include "dx12_slot70.h"
+#include "dx12_stage_inspector.h"
 #include "../audio/bink_video_bridge.h"
 
 #include <spdlog/spdlog.h>
@@ -779,6 +780,7 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
     mendoza::bink::BinkCandidates bcand_preskip{};
     mendoza::bink::get_bink_candidates(in_active_3d_world_preskip, bcand_preskip);
     const bool rpg_capturing_now = Dx12RenderPassGraph::instance().is_capturing_frame();
+    const bool si_active_now = Dx12StageInspector::instance().is_recording_active();
     const bool skip_hidden_gfx_draws =
         bink_overlay_replacing_swapchain() && !fd_enabled && !rpg_capturing_now &&
         bcand_preskip.has_fmv;
@@ -1811,6 +1813,11 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
             UINT num_rects = 0;
             sanitize_clear_rects(op, static_cast<uint32_t>(rd.Width), rd.Height, rects, num_rects);
             rpg_rec.num_rects = num_rects;
+            if (si_active_now) {
+                Dx12StageInspector::instance().on_clear_rtv(
+                    cmd_list_, base_va, nat, tracker.get_resource_state(base_va),
+                    op.clear_color, static_cast<uint32_t>(rd.Width), rd.Height, rd.Format);
+            }
             cmd_list_->ClearRenderTargetView(h, op.clear_color, num_rects,
                                              num_rects > 0 ? rects : nullptr);
             rpg_rec.executed = true;
@@ -1904,6 +1911,11 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
             UINT num_rects = 0;
             sanitize_clear_rects(op, static_cast<uint32_t>(rd.Width), rd.Height, rects, num_rects);
             rpg_rec.num_rects = num_rects;
+            if (si_active_now) {
+                Dx12StageInspector::instance().on_clear_dsv(
+                    cmd_list_, base_va, nat, tracker.get_resource_state(base_va),
+                    op.clear_depth, static_cast<uint32_t>(rd.Width), rd.Height, rd.Format);
+            }
             cmd_list_->ClearDepthStencilView(h, cf, op.clear_depth, op.dsv_stencil, num_rects,
                                              num_rects > 0 ? rects : nullptr);
             rpg_rec.executed = true;
@@ -2093,6 +2105,11 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
 
             rec.executed = true;
             rpg_record(op, rec);
+            if (si_active_now) {
+                Dx12StageInspector::instance().on_copy_texture(
+                    static_cast<uint32_t>(op_idx), src_base_va, dst_base_va,
+                    static_cast<uint32_t>(dd.Width), dd.Height, dd.Format);
+            }
             ++executed_ops;
         } else if (op.kind == RecordedOpKind::Draw) {
             if (skip_hidden_gfx_draws) {
@@ -2483,6 +2500,23 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
                 rec.executed = true;
                 rpg_record(op, rec);
             }
+            if (si_active_now) {
+                uint64_t si_rt_vas[8]{};
+                uint32_t si_rt_ws[8]{};
+                uint32_t si_rt_hs[8]{};
+                for (uint8_t k = 0; k < rt_sig.num_rtvs && k < 8u; ++k) {
+                    uint64_t bva = 0;
+                    if (resolve_guest_desc_base_va(op.rtvs[k], bva)) si_rt_vas[k] = bva;
+                    si_rt_ws[k] = rt0_w;
+                    si_rt_hs[k] = rt0_h;
+                }
+                uint64_t si_dsv_va = 0;
+                if (has_valid_dsv && op.has_dsv) resolve_guest_desc_base_va(op.dsv, si_dsv_va);
+                Dx12StageInspector::instance().on_draw_or_mesh(
+                    static_cast<uint32_t>(op_idx), false, is_fallback,
+                    si_rt_vas, si_rt_ws, si_rt_hs, rt_sig.rtv_formats, rt_sig.num_rtvs,
+                    has_valid_dsv, si_dsv_va, rt0_w, rt0_h, rt_sig.dsv_format);
+            }
             last_op_kind_ = static_cast<uint8_t>(op.kind);
             last_pso_key_ = op.pso_key;
 
@@ -2553,6 +2587,10 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
                 }
                 rec.executed = true;
                 rpg_record(op, rec);
+            }
+            if (si_active_now) {
+                Dx12StageInspector::instance().on_dispatch_compute(
+                    static_cast<uint32_t>(op_idx), is_fallback);
             }
             last_op_kind_ = static_cast<uint8_t>(op.kind);
             last_pso_key_ = op.pso_key;
@@ -2799,6 +2837,20 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
                 rec.executed = true;
                 rpg_record(op, rec);
             }
+            if (si_active_now) {
+                uint32_t si_rt_ws[8]{};
+                uint32_t si_rt_hs[8]{};
+                for (uint8_t k = 0; k < rt_sig.num_rtvs && k < 8u; ++k) {
+                    si_rt_ws[k] = rt0_w;
+                    si_rt_hs[k] = rt0_h;
+                }
+                uint64_t si_dsv_va = 0;
+                if (has_valid_dsv && op.has_dsv) resolve_guest_desc_base_va(op.dsv, si_dsv_va);
+                Dx12StageInspector::instance().on_draw_or_mesh(
+                    static_cast<uint32_t>(op_idx), true, is_fallback,
+                    bound_rtv_vas, si_rt_ws, si_rt_hs, rt_sig.rtv_formats, rt_sig.num_rtvs,
+                    has_valid_dsv, si_dsv_va, rt0_w, rt0_h, rt_sig.dsv_format);
+            }
             last_op_kind_ = static_cast<uint8_t>(op.kind);
             last_pso_key_ = op.pso_key;
 
@@ -2810,6 +2862,7 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
                 batch_has_fallback = true;
             } else {
                 dx12_real_pso_draws_.fetch_add(1, std::memory_order_relaxed);
+                frame_real_mesh_dispatches_.fetch_add(1, std::memory_order_relaxed);
             }
             frame_dx12_draws_.fetch_add(1, std::memory_order_relaxed);
             ++diag_draw;
@@ -2835,6 +2888,14 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
             uint32_t rt0_w = 0, rt0_h = 0;
             uint64_t rt0_va = 0;
             ID3D12Resource* rt0_res = nullptr;
+            uint8_t ind_num_rtvs = 0;
+            uint64_t ind_rt_vas[8]{};
+            uint32_t ind_rt_ws[8]{};
+            uint32_t ind_rt_hs[8]{};
+            DXGI_FORMAT ind_rt_fmts[8]{};
+            bool ind_has_dsv = false;
+            uint64_t ind_dsv_va = 0;
+            DXGI_FORMAT ind_dsv_fmt = DXGI_FORMAT_UNKNOWN;
 
             if (ik == IndirectExecKind::Dispatch) {
                 transition_stale_rts_to_srv(nullptr, 0);
@@ -2909,7 +2970,12 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
                     bound_rtv_vas[rt_sig.num_rtvs] = base_va;
                     bound_rtv_res[rt_sig.num_rtvs] = nat;
                     rt_sig.rtv_formats[rt_sig.num_rtvs] = fmt;
+                    ind_rt_vas[rt_sig.num_rtvs] = base_va;
+                    ind_rt_ws[rt_sig.num_rtvs] = static_cast<uint32_t>(rd.Width);
+                    ind_rt_hs[rt_sig.num_rtvs] = rd.Height;
+                    ind_rt_fmts[rt_sig.num_rtvs] = fmt;
                     ++rt_sig.num_rtvs;
+                    ind_num_rtvs = rt_sig.num_rtvs;
                 }
 
                 transition_stale_rts_to_srv(bound_rtv_vas, rt_sig.num_rtvs);
@@ -2957,6 +3023,9 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
                                 }
                                 if (has_valid_dsv) {
                                     rt_sig.dsv_format = dfmt;
+                                    ind_has_dsv = true;
+                                    ind_dsv_va = dsv_va;
+                                    ind_dsv_fmt = dfmt;
                                     if (rt_sig.num_rtvs == 0) {
                                         rt0_w = static_cast<uint32_t>(rd.Width);
                                         rt0_h = rd.Height;
@@ -3136,9 +3205,12 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
                             }
 
                             if (safe_max > 0 && cnt_ok) {
+                                bool arg_is_default = false;
+                                bool cnt_is_default = false;
                                 D3D12_HEAP_PROPERTIES hp{};
                                 if (SUCCEEDED(nat_arg->GetHeapProperties(&hp, nullptr)) &&
                                     hp.Type == D3D12_HEAP_TYPE_DEFAULT) {
+                                    arg_is_default = true;
                                     const auto prev_st = tracker.get_resource_state(arg_rr.base_va);
                                     emit_transition(cmd_list_, nat_arg, prev_st,
                                                     D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
@@ -3149,15 +3221,27 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
                                     D3D12_HEAP_PROPERTIES chp{};
                                     if (SUCCEEDED(nat_cnt->GetHeapProperties(&chp, nullptr)) &&
                                         chp.Type == D3D12_HEAP_TYPE_DEFAULT) {
+                                        cnt_is_default = true;
                                         const auto prev_st = tracker.get_resource_state(cnt_base_va);
                                         emit_transition(cmd_list_, nat_cnt, prev_st,
                                                         D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
                                         tracker.set_resource_state(cnt_base_va,
                                                                    D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
                                     }
+                                } else if (nat_cnt && nat_cnt == nat_arg) {
+                                    cnt_is_default = arg_is_default;
                                 }
                                 cmd_list_->ExecuteIndirect(nat_sig, safe_max, nat_arg, arg_off, nat_cnt, cnt_off);
                                 did_exec = true;
+                                if (rpg_capturing_now && ik != IndirectExecKind::Dispatch) {
+                                    const char* ik_name = (ik == IndirectExecKind::DispatchMesh)
+                                        ? "DISPATCH_MESH" : (ik == IndirectExecKind::DrawIndexed ? "DRAW_INDEXED" : "DRAW");
+                                    Dx12RenderPassGraph::instance().probe_indirect_gpu(
+                                        cmd_list_, rt0_va, rt0_w, rt0_h, ind_num_rtvs,
+                                        op.pso_key, is_fallback, ik_name, safe_max,
+                                        nat_arg, arg_off, arg_is_default,
+                                        nat_cnt, cnt_off, cnt_is_default);
+                                }
                             }
                         }
                     }
@@ -3177,10 +3261,17 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
                     }
                 }
                 const uint64_t arg_base = op.indirect_arg_va + op.indirect_arg_off;
+                uint32_t cpu_first_args[4]{};
+                bool cpu_args_captured = false;
                 for (UINT i = 0; i < actual_cnt; ++i) {
                     const auto* entry = reinterpret_cast<const uint8_t*>(
                         arg_base + static_cast<uint64_t>(i) * stride + op.indirect_exec_off);
                     if (!com_is_mem_readable(entry, min_stride)) break;
+                    if (!cpu_args_captured) {
+                        const size_t cpy = (std::min<size_t>)(sizeof(cpu_first_args), min_stride);
+                        std::memcpy(cpu_first_args, entry, cpy);
+                        cpu_args_captured = true;
+                    }
                     if (ik == IndirectExecKind::Draw) {
                         D3D12_DRAW_ARGUMENTS da{};
                         std::memcpy(&da, entry, sizeof(da));
@@ -3219,6 +3310,14 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
                         did_exec = true;
                     }
                 }
+                if (rpg_capturing_now && ik != IndirectExecKind::Dispatch) {
+                    const char* ik_name = (ik == IndirectExecKind::DispatchMesh)
+                        ? "DISPATCH_MESH" : (ik == IndirectExecKind::DrawIndexed ? "DRAW_INDEXED" : "DRAW");
+                    Dx12RenderPassGraph::instance().probe_indirect_cpu(
+                        rt0_va, rt0_w, rt0_h, ind_num_rtvs,
+                        op.pso_key, is_fallback, ik_name, op.indirect_max_count,
+                        did_exec ? actual_cnt : 0u, cpu_first_args);
+                }
             }
 
             if (did_exec) {
@@ -3248,14 +3347,40 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
                             rec.depth_write = dd.DepthWriteMask == D3D12_DEPTH_WRITE_MASK_ALL;
                         }
                     }
-                    if (rt0_va != 0) {
+                    if (ind_num_rtvs > 0) {
+                        rec.num_rtvs = ind_num_rtvs;
+                        for (uint8_t k = 0; k < ind_num_rtvs && k < 8u; ++k) {
+                            rec.rt_vas[k] = ind_rt_vas[k];
+                            rec.rt_fmts[k] = static_cast<uint32_t>(ind_rt_fmts[k]);
+                            rec.rt_ws[k] = ind_rt_ws[k];
+                            rec.rt_hs[k] = ind_rt_hs[k];
+                        }
+                    } else if (rt0_va != 0) {
                         rec.num_rtvs = 1;
                         rec.rt_vas[0] = rt0_va;
                         rec.rt_ws[0] = rt0_w;
                         rec.rt_hs[0] = rt0_h;
                     }
+                    if (ind_has_dsv) {
+                        rec.has_dsv = true;
+                        rec.dsv_va = ind_dsv_va;
+                        rec.dsv_fmt = static_cast<uint32_t>(ind_dsv_fmt);
+                        rec.dsv_w = rt0_w;
+                        rec.dsv_h = rt0_h;
+                    }
                     rec.executed = true;
                     rpg_record(op, rec);
+                }
+                if (si_active_now) {
+                    if (ik == IndirectExecKind::Dispatch) {
+                        Dx12StageInspector::instance().on_dispatch_compute(
+                            static_cast<uint32_t>(op_idx), is_fallback);
+                    } else {
+                        Dx12StageInspector::instance().on_draw_or_mesh(
+                            static_cast<uint32_t>(op_idx), true, is_fallback,
+                            ind_rt_vas, ind_rt_ws, ind_rt_hs, ind_rt_fmts, ind_num_rtvs,
+                            ind_has_dsv, ind_dsv_va, rt0_w, rt0_h, ind_dsv_fmt);
+                    }
                 }
                 last_op_kind_ = static_cast<uint8_t>(op.kind);
                 last_pso_key_ = op.pso_key;
@@ -3270,6 +3395,9 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
                     if (ik == IndirectExecKind::DispatchMesh) {
                         dx12_mesh_dispatches_.fetch_add(1, std::memory_order_relaxed);
                         frame_mesh_dispatches_.fetch_add(1, std::memory_order_relaxed);
+                        if (!is_fallback) {
+                            frame_real_mesh_dispatches_.fetch_add(1, std::memory_order_relaxed);
+                        }
                     }
                     dx12_draws_total_.fetch_add(1, std::memory_order_relaxed);
                     if (is_fallback) {
@@ -3301,6 +3429,10 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
             if (s.rt_res) s.rt_res->Release();
         }
         return;
+    }
+
+    if (si_active_now) {
+        Dx12StageInspector::instance().capture_batch_snapshots(cmd_list_);
     }
 
     {
@@ -3378,6 +3510,10 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
 
 uint32_t Dx12CommandExecutor::consume_frame_mesh_dispatches() {
     return frame_mesh_dispatches_.exchange(0, std::memory_order_relaxed);
+}
+
+uint32_t Dx12CommandExecutor::consume_frame_real_mesh_dispatches() {
+    return frame_real_mesh_dispatches_.exchange(0, std::memory_order_relaxed);
 }
 
 uint32_t Dx12CommandExecutor::consume_frame_dx12_draws() {

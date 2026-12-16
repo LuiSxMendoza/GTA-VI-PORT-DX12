@@ -6,6 +6,7 @@
 
 #include "dx12_context.h"
 #include "dx12_resource_tracker.h"
+#include "dx12_stage_inspector.h"
 #include "input/input_bridge.h"
 
 #include <imgui.h>
@@ -211,6 +212,38 @@ void Dx12BinkOverlay::draw_imgui_hud(const PresentOverlayStats& st) {
                         inp.source_label.c_str(),
                         inp.active_buttons_label.c_str(),
                         static_cast<unsigned long long>(inp.gameinput_reads));
+            {
+                const auto& si = Dx12StageInspector::instance();
+                const StageViewMode vm = si.view_mode();
+                ImGui::Separator();
+                ImGui::TextColored(vm == StageViewMode::Normal
+                                       ? ImVec4(0.75f, 0.85f, 0.95f, 1.0f)
+                                       : ImVec4(0.30f, 1.0f, 0.85f, 1.0f),
+                                   "F3 Stage View: %s | F4: Probe",
+                                   stage_view_mode_name(vm));
+                std::array<StageHudMetrics, kStageSlotCount> sm{};
+                uint64_t pframe = 0;
+                si.get_hud_metrics(sm, pframe);
+                if (vm != StageViewMode::Normal || pframe > 0) {
+                    for (size_t i = 0; i < kStageSlotCount; ++i) {
+                        const auto& m = sm[i];
+                        if (!m.valid && m.va == 0) continue;
+                        if (m.has_cpu_stats) {
+                            ImGui::Text("%-10s VA=0x%llX %ux%u fmt=%u w=%u nz=%.1f%% [%.3g..%.3g] nan=%llu",
+                                        stage_slot_name(static_cast<StageSlot>(i)),
+                                        static_cast<unsigned long long>(m.va),
+                                        m.width, m.height, m.fmt, m.writes,
+                                        m.non_clear_pct, m.min_val, m.max_val,
+                                        static_cast<unsigned long long>(m.nan_count));
+                        } else {
+                            ImGui::Text("%-10s VA=0x%llX %ux%u fmt=%u w=%u real=%.0f%%",
+                                        stage_slot_name(static_cast<StageSlot>(i)),
+                                        static_cast<unsigned long long>(m.va),
+                                        m.width, m.height, m.fmt, m.writes, m.real_pct);
+                        }
+                    }
+                }
+            }
         }
         ImGui::End();
     }

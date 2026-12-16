@@ -14,6 +14,7 @@
 #include <Windows.h>
 #include <d3d12.h>
 
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
@@ -23,6 +24,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace mendoza::gpu {
@@ -59,6 +61,18 @@ struct Dx12PipelineStats {
     uint64_t dxil_ok          = 0;
     uint64_t dxil_cache_hits  = 0;
     uint64_t dxil_failed      = 0;
+    // R2c: telemetria de scheduler dirigido por demanda activa + latencias.
+    uint64_t jobs_deferred          = 0;
+    uint64_t mega_jobs_isolated     = 0;
+    uint64_t active_demand_boosts   = 0;
+    uint64_t cache_seeded_stages    = 0;
+    uint64_t fast_path_jobs_done    = 0;
+    uint64_t promoted_compute_psos  = 0;
+    uint32_t dxc_compile_p50_us     = 0;
+    uint32_t dxc_compile_p95_us     = 0;
+    uint32_t dxc_compile_max_us     = 0;
+    uint32_t pso_create_max_us      = 0;
+    uint32_t dxc_samples            = 0;
 };
 
 struct PsoRegistrationResult {
@@ -142,6 +156,11 @@ public:
 private:
     Dx12PipelineManager() = default;
     ~Dx12PipelineManager() = default;
+    /// O(1) key combining (stage_kind: 1=VS, 2=PS, 3=CS, 4=MS) and 64-bit stage hash.
+    static constexpr uint64_t stage_cache_key(uint32_t stage_kind, uint64_t hash) noexcept {
+        return hash ^ (static_cast<uint64_t>(stage_kind) * 0x9E3779B97F4A7C15ULL);
+    }
+
     struct StagePayload {
         uint64_t             hash        = 0;
         uint32_t             stage_kind  = 0; // 1=VS, 2=PS, 3=CS, 4=MS
@@ -161,6 +180,12 @@ private:
         /// R13: set once a boost was already applied for this record so the millions of
         /// fallback draws on the present thread never re-scan the queue under queue_mtx_.
         bool     priority_boosted = false;
+        /// R2c: demanda activa por frame y prioridad del pase destino.
+        uint32_t active_hits      = 0;
+        uint64_t last_used_frame  = 0;
+        uint8_t  pass_priority    = 0;
+        uint32_t last_synced_hits = 0;
+        uint64_t last_synced_frame = 0;
 
         uint64_t vs_hash = 0;
         uint64_t ms_hash = 0;
@@ -174,6 +199,7 @@ private:
         std::vector<uint8_t> cs_dxil;
 
         ID3D12PipelineState* compute_pso = nullptr;
+        bool                 compute_pso_inflight = false;
         std::unordered_map<uint64_t, ID3D12PipelineState*> gfx_variants;
         /// R13: RT signatures whose native PSO is already being built (library lookup done,
         /// async variant queued). Fallback draws for that signature return immediately
@@ -186,17 +212,17 @@ private:
         uint32_t ps_bytes = 0;
         uint32_t cs_bytes = 0;
         /// Total RDNA2 bytes whose DXIL is still missing (0 = only PSO creation left).
-        size_t pending_cost_bytes(const std::unordered_map<uint64_t, uint64_t>& completed) const {
+        size_t pending_cost_bytes(const std::unordered_set<uint64_t>& completed) const {
             size_t sz = 0;
-            auto add = [&](uint64_t h, uint32_t bytes) {
+            auto add = [&](uint8_t kind, uint64_t h, uint32_t bytes) {
                 if (h == 0u || bytes == 0u) return;
-                if (completed.find(h) != completed.end()) return;
+                if (completed.find(stage_cache_key(kind, h)) != completed.end()) return;
                 sz += bytes;
             };
-            add(vs_hash, vs_bytes);
-            add(ms_hash, ms_bytes);
-            add(ps_hash, ps_bytes);
-            add(cs_hash, cs_bytes);
+            add(1u, vs_hash, vs_bytes);
+            add(4u, ms_hash, ms_bytes);
+            add(2u, ps_hash, ps_bytes);
+            add(3u, cs_hash, cs_bytes);
             return sz;
         }
         bool                 has_hint_rt_sig = false;
@@ -230,11 +256,21 @@ private:
 
     static DWORD WINAPI worker_thread_proc(LPVOID param);
     void worker_loop(uint32_t worker_idx);
-    void process_job(const CompileJob& job, bool& out_compiled_cold);
+    enum class CompileOutcome { Done, Deferred };
+    CompileOutcome process_job(const CompileJob& job, bool& out_compiled_cold);
     void boost_pso_priority(uint64_t pso_key);
+    /// R2c: contabiliza demanda activa (fallback) y promueve el job segun hits + prioridad de pase.
+    void note_pso_demand(uint64_t pso_key, uint8_t pass_priority);
+    /// R2c: prioridad del pase destino (G-Buffer / SceneColor / Post0 = maxima).
+    static uint8_t rt_sig_pass_priority(const GraphicsRtSignature& sig);
+    void record_dxc_sample(uint32_t us);
+    void record_pso_create_sample(uint32_t us);
+    void seed_completed_stages_from_disk();
     void enqueue_record_on_demand(uint64_t pso_key, const GraphicsRtSignature* hint_rt_sig);
     /// R13: background creation of a missing (pso_key, rt_sig) variant once DXIL is ready.
     void enqueue_variant_on_demand(uint64_t pso_key, const GraphicsRtSignature& rt_sig);
+    /// R2d: background creation of a missing Compute PSO once cs_dxil is ready.
+    void enqueue_compute_pso_on_demand(uint64_t pso_key);
 
     bool load_pipeline_library();
     void save_pipeline_library();
@@ -330,13 +366,25 @@ private:
     std::deque<CompileJob>   priority_jobs_;
     std::deque<CompileJob>   jobs_;
     struct PendingVariantJob {
-        uint64_t            pso_key = 0;
+        uint64_t            pso_key       = 0;
         GraphicsRtSignature rt_sig{};
+        uint8_t             pass_priority = 0;
+        bool                is_compute    = false;
+    };
+    struct DemandMeta {
+        uint32_t active_hits     = 0;
+        uint64_t last_used_frame = 0;
+        uint8_t  pass_priority   = 0;
     };
     std::deque<PendingVariantJob> variant_jobs_;
-    /// R13: stages whose DXIL is already compiled/persisted. Used to sort queued PSOs by
-    /// real remaining cost (a PSO that only needs one stage is instant regardless of size).
-    std::unordered_map<uint64_t, uint64_t> completed_stage_hashes_;
+    /// R2d: O(1) index of (stage_kind, hash) DXIL blobs already present on disk or compiled.
+    /// Updated on disk scan (startup) and every time a new .dxil is produced.
+    std::unordered_set<uint64_t>             completed_stage_hashes_;
+    /// R2c: active per-frame demand + in-flight stage dedup + mega-shader isolation (under queue_mtx_).
+    std::unordered_map<uint64_t, DemandMeta> job_demand_;
+    std::unordered_map<uint64_t, uint32_t>   queue_inflight_stages_;
+    uint32_t                                 mega_slots_active_ = 0u;
+    uint64_t                                 queue_epoch_       = 0u;
     bool                     stop_workers_ = false;
     WorkerStartCtx           worker_ctxs_[8]{};
     std::vector<HANDLE>      workers_;
@@ -353,6 +401,20 @@ private:
     std::atomic<uint64_t> fallback_uses_{0};
     std::atomic<uint32_t> eager_gfx_cs_enqueued_{0};
     std::atomic<uint32_t> eager_mesh_enqueued_{0};
+    // R2c: scheduler telemetry + latency ring buffer.
+    std::atomic<uint64_t> jobs_deferred_{0};
+    std::atomic<uint64_t> mega_jobs_isolated_{0};
+    std::atomic<uint64_t> active_demand_boosts_{0};
+    std::atomic<uint64_t> cache_seeded_stages_{0};
+    std::atomic<uint64_t> fast_path_jobs_done_{0};
+    std::atomic<uint64_t> promoted_compute_psos_{0};
+    std::atomic<uint32_t> cached_eager_enqueued_{0};
+    mutable std::mutex         latency_mtx_;
+    std::array<uint32_t, 512>  dxc_samples_us_{};
+    uint32_t                   dxc_sample_count_  = 0;
+    uint32_t                   dxc_sample_cursor_ = 0;
+    uint32_t                   dxc_max_us_        = 0;
+    std::atomic<uint32_t>      pso_create_max_us_{0};
 };
 
 } // namespace mendoza::gpu

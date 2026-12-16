@@ -10,6 +10,7 @@
 #include "dx12_cmdlist_record.h"
 #include "dx12_context.h"
 #include "dx12_resource_tracker.h"
+#include "dx12_stage_inspector.h"
 #include "dx12_swapchain.h"
 
 #include <spdlog/spdlog.h>
@@ -400,22 +401,171 @@ bool Dx12RenderPassGraph::initialize() {
     if (target_offset_ == 0) target_offset_ = 90;
     const uint64_t mm = rpg_env_u64("MENDOZA_RENDERPASS_GRAPH_MIN_MESH", 1);
     min_mesh_ = static_cast<uint32_t>((std::min<uint64_t>)(mm, 100000u));
+    const uint64_t mrm = rpg_env_u64("MENDOZA_RENDERPASS_GRAPH_MIN_REAL_MESH", 0);
+    min_real_mesh_ = static_cast<uint32_t>((std::min<uint64_t>)(mrm, 100000u));
     initialized_ = true;
-    spdlog::info("[RenderPassGraph] Inicializado enabled={} forced_frame={} offset_3d={} min_mesh={}",
+    spdlog::info("[RenderPassGraph] Inicializado enabled={} forced_frame={} offset_3d={} min_mesh={} min_real_mesh={}",
                  enabled_.load(std::memory_order_relaxed),
                  static_cast<unsigned long long>(forced_frame_),
-                 target_offset_, min_mesh_);
+                 target_offset_, min_mesh_, min_real_mesh_);
     return true;
 }
 
 void Dx12RenderPassGraph::shutdown() {
     capturing_.store(false, std::memory_order_release);
     enabled_.store(false, std::memory_order_release);
+    {
+        std::lock_guard lk(mtx_);
+        if (indirect_rb_buf_) {
+            indirect_rb_buf_->Release();
+            indirect_rb_buf_ = nullptr;
+        }
+        indirect_probes_.clear();
+    }
     initialized_ = false;
 }
 
+bool Dx12RenderPassGraph::ensure_indirect_rb_locked() {
+    if (indirect_rb_buf_) return true;
+    const auto& ctx = Dx12ContextManager::instance().ctx();
+    if (!ctx.valid || !ctx.device) return false;
+    D3D12_HEAP_PROPERTIES hp{};
+    hp.Type = D3D12_HEAP_TYPE_READBACK;
+    D3D12_RESOURCE_DESC rd{};
+    rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    rd.Width = static_cast<UINT64>(kMaxIndirectProbes) * kIndirectSlotBytes;
+    rd.Height = 1;
+    rd.DepthOrArraySize = 1;
+    rd.MipLevels = 1;
+    rd.Format = DXGI_FORMAT_UNKNOWN;
+    rd.SampleDesc = {1, 0};
+    rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    if (FAILED(ctx.device->CreateCommittedResource(
+            &hp, D3D12_HEAP_FLAG_NONE, &rd,
+            D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&indirect_rb_buf_))) ||
+        !indirect_rb_buf_) {
+        return false;
+    }
+    indirect_rb_buf_->SetName(L"Mendoza_RpgIndirectReadback");
+    return true;
+}
+
+void Dx12RenderPassGraph::probe_indirect_gpu(
+    ID3D12GraphicsCommandList* cmd,
+    uint64_t rt0_va, uint32_t rt0_w, uint32_t rt0_h, uint8_t num_rtvs,
+    uint64_t pso_key, bool is_fallback, const char* exec_kind,
+    uint32_t max_count,
+    ID3D12Resource* nat_arg, uint64_t arg_off, bool arg_is_default,
+    ID3D12Resource* nat_cnt, uint64_t cnt_off, bool cnt_is_default) {
+    if (!capturing_.load(std::memory_order_relaxed) || !cmd || !nat_arg) return;
+    std::lock_guard lk(mtx_);
+    if (!capturing_.load(std::memory_order_relaxed)) return;
+    if (indirect_probes_.size() >= kMaxIndirectProbes) return;
+    // Reserve most slots for MRT/GBuf0 (num_rtvs >= 2) so early depth-only passes never starve GBuf0 probes.
+    if (num_rtvs < 2u) {
+        uint32_t non_mrt = 0u;
+        for (const auto& ep : indirect_probes_) {
+            if (ep.num_rtvs < 2u) ++non_mrt;
+        }
+        if (non_mrt >= kMaxNonMrtIndirectProbes) return;
+    }
+    if (!ensure_indirect_rb_locked()) return;
+
+    const uint32_t slot = static_cast<uint32_t>(indirect_probes_.size());
+    const uint64_t dst_off = static_cast<uint64_t>(slot) * kIndirectSlotBytes;
+
+    auto barrier_buf = [&](ID3D12Resource* res, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after) {
+        if (!res || before == after) return;
+        D3D12_RESOURCE_BARRIER b{};
+        b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b.Transition.pResource = res;
+        b.Transition.StateBefore = before;
+        b.Transition.StateAfter = after;
+        b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        cmd->ResourceBarrier(1, &b);
+    };
+
+    // Copy 4-byte GPU count if count buffer exists.
+    if (nat_cnt) {
+        if (cnt_is_default) {
+            barrier_buf(nat_cnt, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        }
+        cmd->CopyBufferRegion(indirect_rb_buf_, dst_off, nat_cnt, cnt_off, 4ULL);
+        if (cnt_is_default) {
+            barrier_buf(nat_cnt, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+        }
+    }
+
+    // Copy first 16 bytes of argument buffer (up to 4 dwords).
+    const D3D12_RESOURCE_DESC ad = nat_arg->GetDesc();
+    const uint64_t avail = (arg_off < ad.Width) ? (ad.Width - arg_off) : 0ULL;
+    const uint64_t copy_bytes = (std::min<uint64_t>)(16ULL, avail);
+    if (copy_bytes > 0ULL) {
+        if (arg_is_default) {
+            barrier_buf(nat_arg, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        }
+        cmd->CopyBufferRegion(indirect_rb_buf_, dst_off + 4ULL, nat_arg, arg_off, copy_bytes);
+        if (arg_is_default) {
+            barrier_buf(nat_arg, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+        }
+    }
+
+    RpgIndirectProbeEntry e{};
+    e.submit_idx    = submit_idx_.load(std::memory_order_relaxed);
+    e.op_idx        = static_cast<uint32_t>(ops_.size());
+    e.rt0_va        = rt0_va;
+    e.rt0_w         = rt0_w;
+    e.rt0_h         = rt0_h;
+    e.num_rtvs      = num_rtvs;
+    e.pso_key       = pso_key;
+    e.is_fallback   = is_fallback;
+    e.used_gpu_path = true;
+    e.has_cnt_buf   = (nat_cnt != nullptr);
+    e.max_count     = max_count;
+    e.rb_slot       = slot;
+    e.exec_kind     = exec_kind ? exec_kind : "UNKNOWN";
+    indirect_probes_.push_back(std::move(e));
+}
+
+void Dx12RenderPassGraph::probe_indirect_cpu(
+    uint64_t rt0_va, uint32_t rt0_w, uint32_t rt0_h, uint8_t num_rtvs,
+    uint64_t pso_key, bool is_fallback, const char* exec_kind,
+    uint32_t max_count, uint32_t cpu_count, const uint32_t arg_dwords[4]) {
+    if (!capturing_.load(std::memory_order_relaxed)) return;
+    std::lock_guard lk(mtx_);
+    if (!capturing_.load(std::memory_order_relaxed)) return;
+    if (indirect_probes_.size() >= kMaxIndirectProbes) return;
+    if (num_rtvs < 2u) {
+        uint32_t non_mrt = 0u;
+        for (const auto& ep : indirect_probes_) {
+            if (ep.num_rtvs < 2u) ++non_mrt;
+        }
+        if (non_mrt >= kMaxNonMrtIndirectProbes) return;
+    }
+
+    RpgIndirectProbeEntry e{};
+    e.submit_idx    = submit_idx_.load(std::memory_order_relaxed);
+    e.op_idx        = static_cast<uint32_t>(ops_.size());
+    e.rt0_va        = rt0_va;
+    e.rt0_w         = rt0_w;
+    e.rt0_h         = rt0_h;
+    e.num_rtvs      = num_rtvs;
+    e.pso_key       = pso_key;
+    e.is_fallback   = is_fallback;
+    e.used_gpu_path = false;
+    e.has_cnt_buf   = false;
+    e.max_count     = max_count;
+    e.cpu_count     = cpu_count;
+    e.gpu_count     = cpu_count;
+    if (arg_dwords) std::memcpy(e.arg_dwords, arg_dwords, sizeof(e.arg_dwords));
+    e.exec_kind     = exec_kind ? exec_kind : "UNKNOWN";
+    indirect_probes_.push_back(std::move(e));
+}
+
 void Dx12RenderPassGraph::on_frame_begin(uint64_t frame, uint32_t dx12_draws_prev,
-                                         uint32_t mesh_dispatches_prev, uint64_t present_va) {
+                                         uint32_t mesh_dispatches_prev, uint64_t present_va,
+                                         uint32_t real_mesh_dispatches_prev,
+                                         bool bink_active) {
     if (!enabled_.load(std::memory_order_relaxed) ||
         completed_.load(std::memory_order_relaxed)) {
         return;
@@ -429,10 +579,19 @@ void Dx12RenderPassGraph::on_frame_begin(uint64_t frame, uint32_t dx12_draws_pre
         const bool is_3d = (dx12_draws_prev >= 500u && mesh_dispatches_prev >= min_mesh_);
         if (is_3d) {
             ++consecutive_3d_;
+            ++total_3d_frames_;
         } else {
             consecutive_3d_ = 0;
         }
-        should_capture = (consecutive_3d_ >= target_offset_);
+        if (min_real_mesh_ > 0u) {
+            // R2c trigger caliente: espera al menos target_offset_ frames 3D acumulados,
+            // un frame real sin overlay Bink2 activo, y >= min_real_mesh_ mesh reales.
+            should_capture = (!bink_active && is_3d &&
+                              total_3d_frames_ >= target_offset_ &&
+                              real_mesh_dispatches_prev >= min_real_mesh_);
+        } else {
+            should_capture = (!bink_active && consecutive_3d_ >= target_offset_);
+        }
     }
     if (!should_capture) return;
     // R1b fix: no rearmar si ya hay captura en curso. El cierre llega en el
@@ -443,14 +602,18 @@ void Dx12RenderPassGraph::on_frame_begin(uint64_t frame, uint32_t dx12_draws_pre
         if (capturing_.load(std::memory_order_relaxed)) return;
         ops_.clear();
         rt_candidates_.clear();
+        indirect_probes_.clear();
     }
     submit_idx_.store(0, std::memory_order_relaxed);
     capture_frame_.store(frame, std::memory_order_release);
     pending_frame_ = frame; // destino cierre (solo log; ver capture_frame_)
     capturing_.store(true, std::memory_order_release);
-    spdlog::info("[RenderPassGraph] Captura abierta frame={} (3d_consec={} draws_prev={} mesh_prev={})",
-                 static_cast<unsigned long long>(frame), consecutive_3d_, dx12_draws_prev,
-                 mesh_dispatches_prev);
+    if (Dx12StageInspector::instance().probe_env_enabled()) {
+        Dx12StageInspector::instance().arm_probe_for_frame(frame);
+    }
+    spdlog::info("[RenderPassGraph] Captura abierta frame={} (3d_consec={} 3d_total={} draws_prev={} mesh_prev={} real_mesh_prev={})",
+                 static_cast<unsigned long long>(frame), consecutive_3d_, total_3d_frames_,
+                 dx12_draws_prev, mesh_dispatches_prev, real_mesh_dispatches_prev);
 }
 
 void Dx12RenderPassGraph::on_submit_begin(uint32_t /*num_lists*/) {
@@ -545,8 +708,19 @@ void Dx12RenderPassGraph::record_op(const RecordedOp& op, const RpgOpRecord& rec
     }
     if (op.kind == RecordedOpKind::CopyTextureRegion || op.kind == RecordedOpKind::CopyResource) {
         if (pva != 0 && rec.dst_va == pva) rec.is_present_rt = true;
-        if (rec.executed && rec.dst_va != 0 && rec.dst_w > 0 && rec.dst_h > 0) {
-            note_rt(rec.dst_va, rec.dst_w, rec.dst_h, rec.dst_fmt, false);
+        if (rec.executed) {
+            if (rec.src_va != 0 && rec.src_w > 0 && rec.src_h > 0) {
+                note_rt(rec.src_va, rec.src_w, rec.src_h, rec.src_fmt, false);
+                for (auto& c : rt_candidates_) {
+                    if (c.va == rec.src_va) { c.from_copy = true; break; }
+                }
+            }
+            if (rec.dst_va != 0 && rec.dst_w > 0 && rec.dst_h > 0) {
+                note_rt(rec.dst_va, rec.dst_w, rec.dst_h, rec.dst_fmt, false);
+                for (auto& c : rt_candidates_) {
+                    if (c.va == rec.dst_va) { c.from_copy = true; break; }
+                }
+            }
         }
     }
 
@@ -591,12 +765,18 @@ void Dx12RenderPassGraph::on_frame_end(uint64_t frame, uint64_t present_va_arg) 
 
     std::vector<RpgOpRecord> ops;
     std::vector<RtCandidate> cands;
+    std::vector<RpgIndirectProbeEntry> indirect_probes;
+    ID3D12Resource* indirect_rb = nullptr;
     {
         std::lock_guard lk(mtx_);
         capturing_.store(false, std::memory_order_release);
         ops = std::move(ops_);
         ops_.clear();
         cands = rt_candidates_;
+        indirect_probes = std::move(indirect_probes_);
+        indirect_probes_.clear();
+        indirect_rb = indirect_rb_buf_;
+        if (indirect_rb) indirect_rb->AddRef();
     }
 
     // ── Muestreo: present_va_arg real, últimos RTs >= 1280, RECTLIST y CLEAR ──
@@ -644,30 +824,74 @@ void Dx12RenderPassGraph::on_frame_end(uint64_t frame, uint64_t present_va_arg) 
     auto push_cand = [&](const RtCandidate& c) {
         if (seen.insert(c.va).second) prio.push_back(c);
     };
-    // 1. present_src_va (ppResources[0]).
+    // Trafico de geometria pesada (DISPATCH_MESH / EXECUTE_INDIRECT) para priorizar G-Buffer.
+    std::unordered_map<uint64_t, uint32_t> heavy_mesh_traffic;
+    for (const auto& o : ops) {
+        if (o.kind != "DISPATCH_MESH" && o.kind != "EXECUTE_INDIRECT") continue;
+        for (uint8_t k = 0; k < o.num_rtvs && k < 8u; ++k) {
+            if (o.rt_vas[k] != 0) ++heavy_mesh_traffic[o.rt_vas[k]];
+        }
+        if (o.has_dsv && o.dsv_va != 0) ++heavy_mesh_traffic[o.dsv_va];
+    }
+    auto mesh_traffic_of = [&](uint64_t va) -> uint32_t {
+        auto it = heavy_mesh_traffic.find(va);
+        return it == heavy_mesh_traffic.end() ? 0u : it->second;
+    };
+
+    // Bloque 4: priorizacion estructural obligatoria al inicio de rt_samples (cap 32).
+    // (a) Top RTs de DispatchMesh / ExecuteIndirect (GBuf0/GBuf1/GBuf2/Depth), acotando
+    //     shadow maps secundarios para no desplazar COPY_RESOURCE ni la cadena final hacia Present.
+    std::vector<const RtCandidate*> by_mesh;
+    {
+        for (const auto& c : cands) {
+            if (mesh_traffic_of(c.va) > 0u) by_mesh.push_back(&c);
+        }
+        std::stable_sort(by_mesh.begin(), by_mesh.end(),
+                         [&](const RtCandidate* a, const RtCandidate* b) {
+                             const bool a_hd = (a->w >= 1280u);
+                             const bool b_hd = (b->w >= 1280u);
+                             if (a_hd != b_hd) return a_hd;
+                             return mesh_traffic_of(a->va) > mesh_traffic_of(b->va);
+                         });
+        uint32_t added_mesh = 0u;
+        for (const RtCandidate* c : by_mesh) {
+            if (added_mesh >= 10u) break;
+            const size_t before = prio.size();
+            push_cand(*c);
+            if (prio.size() > before) ++added_mesh;
+        }
+    }
+    // (b) Participantes de COPY_RESOURCE / COPY_TEXTURE_REGION GPU->GPU (hasta 8).
+    {
+        uint32_t added_copy = 0u;
+        for (const auto& c : cands) {
+            if (!c.from_copy) continue;
+            if (added_copy >= 8u) break;
+            const size_t before = prio.size();
+            push_cand(c);
+            if (prio.size() > before) ++added_copy;
+        }
+    }
+    // (c) Cadena final hacia present_src_va: Present, Post0/Post1 (R10G10B10A2/RGBA), SceneColor HDR y UI4K.
     for (const auto& c : cands) {
         if (c.is_present) push_cand(c);
     }
-    // 2. UI 4K y ultimos RTs >= 1280 ordenados por ultimo uso.
+    for (const auto& c : cands) {
+        if (c.w >= 1280u && (c.fmt == 9u || c.fmt == 10u || c.fmt == 23u || c.fmt == 24u ||
+                             c.fmt == 26u || c.fmt == 27u || c.fmt == 28u || c.fmt == 29u || c.fmt == 87u)) {
+            push_cand(c);
+        }
+    }
     for (const auto& c : cands) {
         if (c.w >= 1280u) push_cand(c);
     }
-    // 3. RTs explicitos de la cadena 3D (G-Buffer principal y SceneColor).
-    static constexpr uint64_t kKey3dRts[] = {
-        0x1f52d30000ull, 0x1f51e30000ull, 0x1f50f30000ull,
-        0x1c5a2a0000ull, 0x1f99610000ull, 0x1f56bf0000ull,
-        0x1f94750000ull,
-    };
-    for (uint64_t kva : kKey3dRts) {
-        for (const auto& c : cands) {
-            if (c.va == kva) { push_cand(c); break; }
-        }
-    }
-    // 4. RTs 2560x1440 de mayor trafico 3D.
+    // Rellenar slots restantes con el resto de geometria/shadow maps.
+    for (const RtCandidate* c : by_mesh) push_cand(*c);
+    // Resto por trafico 3D general, rectlist y clears.
     {
         std::vector<const RtCandidate*> by_traffic;
         for (const auto& c : cands) {
-            if (c.w == 2560u && c.h == 1440u && seen.find(c.va) == seen.end()) {
+            if (seen.find(c.va) == seen.end() && traffic_of(c.va) > 0u) {
                 by_traffic.push_back(&c);
             }
         }
@@ -684,7 +908,7 @@ void Dx12RenderPassGraph::on_frame_end(uint64_t frame, uint64_t present_va_arg) 
         if (c.from_clear) push_cand(c);
     }
     for (const auto& c : cands) push_cand(c);
-    if (prio.size() > 16) prio.resize(16);
+    if (prio.size() > 32) prio.resize(32);
 
     const auto& ctx = Dx12ContextManager::instance().ctx();
     auto& tracker = Dx12ResourceTracker::instance();
@@ -705,6 +929,78 @@ void Dx12RenderPassGraph::on_frame_end(uint64_t frame, uint64_t present_va_arg) 
             wait_fence->Release();
         }
         if (wait_evt) CloseHandle(wait_evt);
+    }
+
+    // Tras el fence GPU anterior, leer los conteos ExecuteIndirect capturados en indirect_rb.
+    uint32_t gbuf0_ind_total = 0;
+    uint32_t gbuf0_ind_nonzero = 0;
+    uint32_t gbuf0_ind_max_gpu_cnt = 0;
+    if (indirect_rb && !indirect_probes.empty()) {
+        void* mapped = nullptr;
+        const SIZE_T map_bytes = static_cast<SIZE_T>(kMaxIndirectProbes) * kIndirectSlotBytes;
+        D3D12_RANGE rr{0, map_bytes};
+        if (SUCCEEDED(indirect_rb->Map(0, &rr, &mapped)) && mapped) {
+            const auto* base = static_cast<const uint8_t*>(mapped);
+            for (auto& e : indirect_probes) {
+                if (e.used_gpu_path && e.rb_slot < kMaxIndirectProbes) {
+                    const uint8_t* slot_ptr = base + static_cast<size_t>(e.rb_slot) * kIndirectSlotBytes;
+                    if (e.has_cnt_buf) {
+                        std::memcpy(&e.gpu_count, slot_ptr, sizeof(uint32_t));
+                    } else {
+                        e.gpu_count = e.max_count;
+                    }
+                    std::memcpy(e.arg_dwords, slot_ptr + 4u, sizeof(e.arg_dwords));
+                }
+            }
+            D3D12_RANGE wr{0, 0};
+            indirect_rb->Unmap(0, &wr);
+        }
+    }
+    if (indirect_rb) {
+        indirect_rb->Release();
+        indirect_rb = nullptr;
+    }
+    // Determinar GBuf0 principal: RT0 con num_rtvs >= 2 y mayor trafico de ExecuteIndirect/DispatchMesh
+    // medido estrictamente en pases MRT (evitando confundir con RTs single-target como SceneColor).
+    uint64_t detected_gbuf0_va = 0;
+    {
+        std::unordered_map<uint64_t, uint32_t> mrt_ind_cnt;
+        for (const auto& e : indirect_probes) {
+            if (e.num_rtvs >= 2u && e.rt0_va != 0) {
+                ++mrt_ind_cnt[e.rt0_va];
+            }
+        }
+        uint32_t best_cnt = 0;
+        for (const auto& [va, cnt] : mrt_ind_cnt) {
+            if (cnt > best_cnt) {
+                best_cnt = cnt;
+                detected_gbuf0_va = va;
+            }
+        }
+        if (detected_gbuf0_va == 0) {
+            std::unordered_map<uint64_t, uint32_t> mrt_mesh_cnt;
+            for (const auto& o : ops) {
+                if (o.num_rtvs >= 2u && o.rt_vas[0] != 0 &&
+                    (o.kind == "DISPATCH_MESH" || o.kind == "EXECUTE_INDIRECT")) {
+                    ++mrt_mesh_cnt[o.rt_vas[0]];
+                }
+            }
+            for (const auto& [va, cnt] : mrt_mesh_cnt) {
+                if (cnt > best_cnt) {
+                    best_cnt = cnt;
+                    detected_gbuf0_va = va;
+                }
+            }
+        }
+    }
+    for (const auto& e : indirect_probes) {
+        const bool is_gbuf0 = (detected_gbuf0_va != 0 && e.rt0_va == detected_gbuf0_va) ||
+                              (detected_gbuf0_va == 0 && e.num_rtvs >= 2u && e.rt0_w == 2560u && e.rt0_h == 1440u);
+        if (is_gbuf0) {
+            ++gbuf0_ind_total;
+            if (e.gpu_count > 0u) ++gbuf0_ind_nonzero;
+            if (e.gpu_count > gbuf0_ind_max_gpu_cnt) gbuf0_ind_max_gpu_cnt = e.gpu_count;
+        }
     }
 
     const std::filesystem::path log_base = rpg_log_base();
@@ -730,7 +1026,7 @@ void Dx12RenderPassGraph::on_frame_end(uint64_t frame, uint64_t present_va_arg) 
             s.last_op = buf;
             s.is_present = c.is_present;
         }
-        // Intentar readback; cap <= 12 PNGs.
+        // Intentar readback; cap <= 24 PNGs para cubrir todas las etapas estructurales.
         ID3D12Resource* nat = nullptr;
         Dx12ResolvedResource rr{};
         if (ctx.valid && ctx.device && tracker.resolve_va(c.va, rr) && rr.base_va == c.va) {
@@ -744,7 +1040,7 @@ void Dx12RenderPassGraph::on_frame_end(uint64_t frame, uint64_t present_va_arg) 
             if (rpg_readback_rgba8(nat, cur_state, rgba, w, h, fmt)) {
                 rpg_compute_metrics(rgba, w, h, s);
                 s.fmt = static_cast<uint32_t>(fmt);
-                if (png_count < 12) {
+                if (png_count < 32) {
                     char fname[160]{};
                     std::snprintf(fname, sizeof(fname), "rt_0x%llx_%ux%u.png",
                                   static_cast<unsigned long long>(c.va), w, h);
@@ -889,6 +1185,32 @@ void Dx12RenderPassGraph::on_frame_end(uint64_t frame, uint64_t present_va_arg) 
                 if (i + 1 < samples.size()) j << ",";
                 j << "\n";
             }
+            j << "  ],\n";
+            j << "  \"indirect_gbuf0_summary\": {\"gbuf0_va\":" << detected_gbuf0_va
+              << ",\"probed_total\":" << indirect_probes.size()
+              << ",\"gbuf0_calls\":" << gbuf0_ind_total
+              << ",\"gbuf0_gpu_count_gt0\":" << gbuf0_ind_nonzero
+              << ",\"gbuf0_max_gpu_count\":" << gbuf0_ind_max_gpu_cnt << "},\n";
+            j << "  \"indirect_probes\": [\n";
+            for (size_t i = 0; i < indirect_probes.size(); ++i) {
+                const auto& e = indirect_probes[i];
+                j << "    {\"submit_idx\":" << e.submit_idx
+                  << ",\"op_idx\":" << e.op_idx
+                  << ",\"exec_kind\":\"" << e.exec_kind << "\""
+                  << ",\"rt0_va\":" << e.rt0_va
+                  << ",\"rt0_wxh\":[" << e.rt0_w << "," << e.rt0_h << "]"
+                  << ",\"num_rtvs\":" << static_cast<uint32_t>(e.num_rtvs)
+                  << ",\"pso_key\":\"0x" << std::hex << e.pso_key << std::dec << "\""
+                  << ",\"is_fallback\":" << (e.is_fallback ? "true" : "false")
+                  << ",\"used_gpu_path\":" << (e.used_gpu_path ? "true" : "false")
+                  << ",\"has_cnt_buf\":" << (e.has_cnt_buf ? "true" : "false")
+                  << ",\"max_count\":" << e.max_count
+                  << ",\"gpu_count\":" << e.gpu_count
+                  << ",\"arg_dwords\":[" << e.arg_dwords[0] << "," << e.arg_dwords[1]
+                  << "," << e.arg_dwords[2] << "," << e.arg_dwords[3] << "]}";
+                if (i + 1 < indirect_probes.size()) j << ",";
+                j << "\n";
+            }
             j << "  ]\n";
             j << "}\n";
             j.flush();
@@ -897,9 +1219,9 @@ void Dx12RenderPassGraph::on_frame_end(uint64_t frame, uint64_t present_va_arg) 
     }
 
     completed_.store(true, std::memory_order_release);
-    spdlog::info("[RenderPassGraph] DONE frame={} ops={} draws={} rts_sampled={} json={}",
+    spdlog::info("[RenderPassGraph] DONE frame={} ops={} draws={} rts_sampled={} ind_gbuf0={}/{} max_gpu_cnt={} json={}",
                  static_cast<unsigned long long>(frame), ops.size(), draws_total,
-                 samples.size(), json_path);
+                 samples.size(), gbuf0_ind_nonzero, gbuf0_ind_total, gbuf0_ind_max_gpu_cnt, json_path);
     if (auto lg = spdlog::default_logger()) lg->flush();
 }
 
