@@ -106,6 +106,7 @@ private:
     std::atomic<uint64_t> debug_errors_{0};
     std::atomic<uint64_t> debug_warnings_{0};
     std::atomic<uint64_t> device_lost_count_{0};
+    std::atomic<bool>     dred_reported_{false};
 };
 
 } // namespace mendoza::gpu

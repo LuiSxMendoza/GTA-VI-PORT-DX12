@@ -66,7 +66,8 @@ public:
                                bool capture_verify_png,
                                uint64_t present_frame_number,
                                const char* source_tag,
-                               VerifyCaptureMetrics* out_metrics = nullptr);
+                               VerifyCaptureMetrics* out_metrics = nullptr,
+                               const char* custom_png_path = nullptr);
 
     /// Legacy compatibility overload (presents current frame with sync_interval).
     void present(uint32_t sync_interval = 1);
@@ -87,6 +88,11 @@ public:
     [[nodiscard]] bool quit_requested() const { return quit_requested_; }
     void request_quit() { quit_requested_ = true; }
 
+    /// R3c.1 Bloque 1: Pump Win32 messages if current thread owns hwnd (prevents Window Ghosting / blocked clicks).
+    static void pump_hwnd_messages_if_owner(HWND hwnd);
+    /// R3c.1 Bloque 1: Wait on an event while pumping Win32 messages if current thread owns hwnd.
+    static DWORD wait_event_pumping_hwnd(HANDLE ev, HWND hwnd, DWORD timeout_ms);
+
 private:
     Dx12Swapchain() = default;
     ~Dx12Swapchain() = default;
@@ -96,7 +102,8 @@ private:
     bool ensure_readback_buffer(uint32_t width, uint32_t height);
     bool finalize_readback_and_write_png(uint64_t frame_num,
                                          const char* source_tag,
-                                         VerifyCaptureMetrics& out_metrics);
+                                         VerifyCaptureMetrics& out_metrics,
+                                         const char* custom_png_path = nullptr);
 
     SDL_Window*                 sdl_window_   = nullptr;
     bool                        owns_sdl_     = false;

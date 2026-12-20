@@ -303,14 +303,14 @@ void log_m2_telemetry_snapshot(uint64_t frame) {
     const auto ps  = Dx12PipelineManager::instance().stats();
     const auto ex  = Dx12CommandExecutor::instance().stats();
     spdlog::info(
-        "[Dx12M3] frame={} | pso(reg={} gfx={} cs={} mesh={} mesh_stub={} comp={} fail={} lib_hit={} lib_store={} fb={}) | "
+        "[Dx12M3] frame={} | pso(reg={} gfx={} cs={} mesh={} mesh_stub={} comp={} fail={} lib_hit={} lib_miss={} lib_store={} fb={}) | "
         "dxil(ok={} cache={} fail={}) | sched(seed={} fast={} cs_prom={} boost={} def={} mega_iso={} dxc_us=p50:{}/p95:{}/max:{}/n:{} pso_max_us={}) | "
         "exec(sub={} draws={} real={} fb={} disp={} mesh={} ind={} clr={} detile={} inv_desc={}) | "
         "clr_drop(bad_desc={} ops_cap={} rtv_cap={} dsv_cap={} no_va={} no_nat={} no_flag={} bad_fmt={} ops_trunc={}) | "
         "copy(res={} tex={} skip={})",
         frame,
         ps.pso_registered, ps.pso_gfx_ready, ps.pso_cs_ready, ps.pso_mesh_ready, ps.pso_mesh_stubbed,
-        ps.pso_compiling, ps.pso_failed, ps.library_hits, ps.library_stores, ps.fallback_uses,
+        ps.pso_compiling, ps.pso_failed, ps.library_hits, ps.library_misses, ps.library_stores, ps.fallback_uses,
         ps.dxil_ok, ps.dxil_cache_hits, ps.dxil_failed,
         ps.cache_seeded_stages, ps.fast_path_jobs_done, ps.promoted_compute_psos, ps.active_demand_boosts, ps.jobs_deferred, ps.mega_jobs_isolated,
         ps.dxc_compile_p50_us, ps.dxc_compile_p95_us, ps.dxc_compile_max_us, ps.dxc_samples,
@@ -401,6 +401,11 @@ HRESULT __stdcall queue_present_x(void* /*self*/,
         fps = 60.0;
         g_present_fps.store(fps, std::memory_order_relaxed);
     }
+
+    // R3 Bloque 3.2 (Mode A): hold PresentX in a 30 FPS responsive mini-loop DURING the loading
+    // screen BEFORE presenting the first 3D cutscene frame (strictly locked out in Bink2 4K & Onboarding).
+    Dx12BinkOverlay::instance().run_precompile_gate_if_needed(
+        frame, fps, draws, dx12_draws, guest_present_va, invalid_descs);
 
     bool bink_active = false;
     bool guest_blitted = false;

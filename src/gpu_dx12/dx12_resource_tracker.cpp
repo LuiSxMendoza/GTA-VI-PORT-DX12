@@ -5,6 +5,7 @@
 #include "dx12_resource_tracker.h"
 
 #include "dx12_com_wrappers.h"
+#include "../os_vfs/memory_emulation.h"
 #include "dx12_context.h"
 #include "dx12_memory.h"
 
@@ -16,12 +17,13 @@ namespace mendoza::gpu {
 
 namespace {
 
-constexpr uint64_t kDeferredRetireLatencyFrames = 3ULL;
+constexpr uint64_t kDeferredRetireLatencyFrames = 4ULL;
 constexpr size_t   kMaxDeferredHostFreeBytes    = 128ULL * 1024ULL * 1024ULL; // protect 24 GB host RAM
 
 bool is_scarlett_tiled_layout(D3D12_TEXTURE_LAYOUT layout) {
     const uint32_t raw = static_cast<uint32_t>(layout);
-    return raw >= 0x100u || layout == D3D12_TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE;
+    // In Scarlett D3D12.X, Layout == 0x100u is LINEAR (256B-aligned row pitch), not tiled.
+    return raw > 0x100u || layout == D3D12_TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE;
 }
 
 bool ranges_overlap(uint64_t a_start, uint64_t a_end, uint64_t b_start, uint64_t b_end) {
@@ -276,6 +278,93 @@ void Dx12ResourceTracker::register_resource(MendozaResourceX* res) {
     registered_total_.fetch_add(1, std::memory_order_relaxed);
 }
 
+bool Dx12ResourceTracker::register_untracked_texture(uint64_t base_va,
+                                                     const D3D12_RESOURCE_DESC& desc,
+                                                     uint64_t size_bytes,
+                                                     bool allow_replace) {
+    if (base_va == 0 || size_bytes == 0 || !initialized_.load(std::memory_order_acquire)) return false;
+    if (desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) return false;
+
+    TrackedEntry entry{};
+    entry.base_va = base_va;
+    entry.size_bytes = size_bytes;
+    entry.guest_res = nullptr;
+    entry.desc = desc;
+    entry.heap_type = D3D12_HEAP_TYPE_DEFAULT;
+    entry.current_state = D3D12_RESOURCE_STATE_COMMON;
+    entry.last_used_frame = latest_frame_.load(std::memory_order_relaxed);
+
+    uint32_t flags = kDx12ResFlagDirtyCpuWrite;
+    if (is_scarlett_tiled_layout(desc.Layout)) {
+        flags |= kDx12ResFlagTiledSw4kbS;
+    }
+    entry.state_flags = flags;
+
+    struct RetiredNative {
+        ID3D12Resource* res = nullptr;
+        uint64_t        vram_bytes = 0;
+    };
+    std::vector<RetiredNative> retired_natives;
+    {
+        std::unique_lock lk(map_mtx_);
+        const uint64_t end_va = base_va + size_bytes;
+        std::vector<uint64_t> overlap_keys;
+        auto it = by_va_.upper_bound(base_va);
+        if (it != by_va_.begin()) {
+            --it;
+            if (it->second.base_va + it->second.size_bytes <= base_va) {
+                ++it;
+            }
+        }
+        while (it != by_va_.end() && it->second.base_va < end_va) {
+            if (ranges_overlap(it->second.base_va, it->second.base_va + it->second.size_bytes, base_va, end_va)) {
+                if (!allow_replace) {
+                    // Packed 4 KiB-aligned textures (e.g. RAGE UI BC3 sprites) can have a conservative
+                    // Scarlett layout size (mip tail / 64 KiB padding) that extends into the next adjacent
+                    // texture. Trim the tail instead of dropping registration completely.
+                    if (it->second.base_va > base_va && (it->second.base_va - base_va) >= 4096ULL) {
+                        entry.size_bytes = it->second.base_va - base_va;
+                        break;
+                    }
+                    return false;
+                }
+                if ((it->second.state_flags & (kDx12ResFlagRenderTarget | kDx12ResFlagDepthStencil | kDx12ResFlagBuffer)) != 0u) {
+                    return false;
+                }
+                overlap_keys.push_back(it->first);
+            }
+            ++it;
+        }
+        for (uint64_t key : overlap_keys) {
+            auto oit = by_va_.find(key);
+            if (oit == by_va_.end()) continue;
+            unindex_pages_locked(oit->second.base_va, oit->second.size_bytes);
+            erase_from_dirty_sets_locked(oit->second.base_va);
+            if (oit->second.native_res) {
+                retired_natives.push_back({oit->second.native_res, oit->second.native_vram_bytes});
+                oit->second.native_res = nullptr;
+            }
+            by_va_.erase(oit);
+        }
+        auto [ins_it, inserted] = by_va_.emplace(entry.base_va, entry);
+        if (inserted) {
+            sync_dirty_sets_locked(entry.base_va, ins_it->second);
+        }
+        index_pages_locked(entry.base_va, entry.size_bytes);
+        if (overlap_keys.empty()) {
+            registered_total_.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+
+    const uint64_t retire_frame = latest_frame_.load(std::memory_order_relaxed);
+    for (const auto& rn : retired_natives) {
+        promoted_native_count_.fetch_sub(1, std::memory_order_relaxed);
+        promoted_vram_bytes_.fetch_sub(rn.vram_bytes, std::memory_order_relaxed);
+        enqueue_deferred_native_release(rn.res, retire_frame);
+    }
+    return true;
+}
+
 void Dx12ResourceTracker::unregister_resource(MendozaResourceX* res) {
     if (!res || res->gpu_va == 0) return;
 
@@ -320,6 +409,7 @@ bool Dx12ResourceTracker::resolve_va(uint64_t gpu_va, Dx12ResolvedResource& out)
                 out.offset = gpu_va - e.base_va;
                 out.size_bytes = e.size_bytes;
                 out.state_flags = e.state_flags;
+                out.last_cpu_row_pitch = e.last_cpu_row_pitch;
                 out.current_state = e.current_state;
                 out.desc = e.desc;
                 return true;
@@ -340,6 +430,7 @@ bool Dx12ResourceTracker::resolve_va(uint64_t gpu_va, Dx12ResolvedResource& out)
         out.offset = gpu_va - e.base_va;
         out.size_bytes = e.size_bytes;
         out.state_flags = e.state_flags;
+        out.last_cpu_row_pitch = e.last_cpu_row_pitch;
         out.current_state = e.current_state;
         out.desc = e.desc;
         return true;
@@ -400,7 +491,8 @@ ID3D12Resource* Dx12ResourceTracker::acquire_native_resource(uint64_t base_va,
             it->second.state_flags |= kDx12ResFlagPromotedDefault;
             it->second.state_flags &= ~kDx12ResFlagEvicted;
             if ((it->second.state_flags & (kDx12ResFlagRenderTarget | kDx12ResFlagDepthStencil)) == 0 &&
-                it->second.guest_res && it->second.guest_res->cpu_ptr) {
+                ((it->second.guest_res && it->second.guest_res->cpu_ptr) ||
+                 (!it->second.guest_res && it->second.desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER))) {
                 it->second.state_flags |= kDx12ResFlagDirtyCpuWrite;
             }
             it->second.last_used_frame = cur_frame;
@@ -632,31 +724,54 @@ void Dx12ResourceTracker::notify_subresource_cpu_write(uint64_t base_va, uint32_
     }
 }
 
-void Dx12ResourceTracker::notify_range_cpu_write(uint64_t va, uint64_t size_bytes, bool hint_sw4kbs) {
+void Dx12ResourceTracker::notify_range_cpu_write(uint64_t va, uint64_t size_bytes, bool hint_sw4kbs,
+                                                 bool clear_sw4kbs, uint32_t row_pitch_bytes) {
     if (va == 0 || size_bytes == 0 || !initialized_.load(std::memory_order_acquire)) return;
 
-    const uint64_t end = va + size_bytes;
     const uint64_t cur_frame = latest_frame_.load(std::memory_order_relaxed);
     bool touched = false;
 
-    std::unique_lock lk(map_mtx_);
-    auto it = by_va_.lower_bound(va);
-    if (it != by_va_.begin()) --it;
-    while (it != by_va_.end() && it->first < end) {
-        auto& e = it->second;
-        if (ranges_overlap(e.base_va, e.base_va + e.size_bytes, va, end)) {
-            e.state_flags |= kDx12ResFlagDirtyCpuWrite;
-            if (hint_sw4kbs && e.desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
-                e.state_flags |= kDx12ResFlagTiledSw4kbS;
+    auto mark_range_locked = [&](uint64_t r_va, uint64_t r_size) {
+        const uint64_t end = r_va + r_size;
+        auto it = by_va_.lower_bound(r_va);
+        if (it != by_va_.begin()) --it;
+        while (it != by_va_.end() && it->first < end) {
+            auto& e = it->second;
+            if (ranges_overlap(e.base_va, e.base_va + e.size_bytes, r_va, end)) {
+                e.state_flags |= kDx12ResFlagDirtyCpuWrite;
+                if (clear_sw4kbs) {
+                    e.state_flags &= ~kDx12ResFlagTiledSw4kbS;
+                    e.last_cpu_row_pitch = row_pitch_bytes;
+                } else {
+                    if (row_pitch_bytes > 0u) {
+                        e.last_cpu_row_pitch = row_pitch_bytes;
+                    }
+                    if (hint_sw4kbs && e.desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
+                        e.state_flags |= kDx12ResFlagTiledSw4kbS;
+                    }
+                }
+                e.last_used_frame = cur_frame;
+                sync_dirty_sets_locked(e.base_va, e);
+                if (e.state_flags & kDx12ResFlagTiledSw4kbS) {
+                    dirty_tiled_sw4kbs_.fetch_add(1, std::memory_order_relaxed);
+                }
+                touched = true;
             }
-            e.last_used_frame = cur_frame;
-            sync_dirty_sets_locked(e.base_va, e);
-            if (e.state_flags & kDx12ResFlagTiledSw4kbS) {
-                dirty_tiled_sw4kbs_.fetch_add(1, std::memory_order_relaxed);
-            }
-            touched = true;
+            ++it;
         }
-        ++it;
+    };
+
+    std::unique_lock lk(map_mtx_);
+    mark_range_locked(va, size_bytes);
+    uintptr_t alias_gpu = 0, alias_cpu = 0;
+    size_t alias_sz = 0;
+    mendoza::os::get_phys_alias_info(alias_gpu, alias_cpu, alias_sz);
+    if (alias_gpu != 0 && alias_cpu != 0 && alias_sz != 0) {
+        if (va >= alias_cpu && (va - alias_cpu) < alias_sz) {
+            mark_range_locked(alias_gpu + (va - alias_cpu), size_bytes);
+        } else if (va >= alias_gpu && (va - alias_gpu) < alias_sz) {
+            mark_range_locked(alias_cpu + (va - alias_gpu), size_bytes);
+        }
     }
 
     if (touched) {

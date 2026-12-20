@@ -135,6 +135,24 @@ void cmd_record_om_set_render_targets(MendozaCommandListX* cl,
     cl->rec_buf->dsv = local_dsv;
 }
 
+void cmd_record_om_set_blend_factor(MendozaCommandListX* cl, const FLOAT blend_factor[4]) {
+    if (!cl || !cl->rec_buf) return;
+    float vals[4] = {1.f, 1.f, 1.f, 1.f};
+    if (blend_factor && com_is_mem_readable(blend_factor, sizeof(vals))) {
+        std::memcpy(vals, blend_factor, sizeof(vals));
+    }
+    std::lock_guard lk(cl->rec_buf->mtx);
+    std::memcpy(cl->rec_buf->blend_factor, vals, sizeof(vals));
+    cl->rec_buf->has_blend_factor = true;
+}
+
+void cmd_record_om_set_stencil_ref(MendozaCommandListX* cl, UINT stencil_ref) {
+    if (!cl || !cl->rec_buf) return;
+    std::lock_guard lk(cl->rec_buf->mtx);
+    cl->rec_buf->stencil_ref = stencil_ref;
+    cl->rec_buf->has_stencil_ref = true;
+}
+
 namespace {
 
 void resolve_root_param_layout(const std::vector<MendozaRootParamInfo>& params,
@@ -157,7 +175,7 @@ void upsert_root_binding(RecordedRootBinding (&bindings)[kMaxRecordedRootBinding
                          UINT param_idx,
                          uint8_t shader_reg,
                          uint64_t va_or_handle) {
-    if (sgpr_off >= 31u) return;
+    if (sgpr_off >= (kind == RecordedRootKind::Table ? 32u : 31u)) return;
     const uint8_t pidx = static_cast<uint8_t>(param_idx & 0xFFu);
     int free_idx = -1;
     for (int i = 0; i < static_cast<int>(kMaxRecordedRootBindings); ++i) {
@@ -201,10 +219,18 @@ void cmd_record_set_root_signature(MendozaCommandListX* cl,
     std::lock_guard lk(cl->rec_buf->mtx);
     auto& dst_params = is_compute ? cl->rec_buf->cs_rs_params : cl->rec_buf->gfx_rs_params;
     auto& dst_binds  = is_compute ? cl->rec_buf->cs_root_bindings : cl->rec_buf->gfx_root_bindings;
+    uint32_t* dst_consts = is_compute ? cl->rec_buf->cs_consts : cl->rec_buf->gfx_consts;
+    uint8_t& dst_total   = is_compute ? cl->rec_buf->cs_rs_total_sgprs : cl->rec_buf->gfx_rs_total_sgprs;
+    bool& dst_tables     = is_compute ? cl->rec_buf->cs_rs_has_tables : cl->rec_buf->gfx_rs_has_tables;
     dst_params.clear();
     std::memset(dst_binds, 0, sizeof(dst_binds));
+    std::memset(dst_consts, 0, 32u * sizeof(uint32_t));
+    dst_total  = 0;
+    dst_tables = false;
     if (rs && is_mendoza_com_obj(rs) && rs->kind == ComObjKind::RootSignature) {
         dst_params = rs->params;
+        dst_total  = static_cast<uint8_t>((std::min<uint32_t>)(rs->total_sgprs, 32u));
+        dst_tables = rs->has_tables;
     }
 }
 
@@ -318,10 +344,9 @@ void cmd_record_set_root_table(MendozaCommandListX* cl,
     resolve_root_param_layout(params, param_idx, true, slot, sreg);
     auto& binds = is_compute ? cl->rec_buf->cs_root_bindings : cl->rec_buf->gfx_root_bindings;
     upsert_root_binding(binds, RecordedRootKind::Table, slot, param_idx, sreg, gpu_handle.ptr);
-    if (slot + 1u < 32u) {
+    if (slot < 32u) {
         uint32_t* dst = is_compute ? cl->rec_buf->cs_consts : cl->rec_buf->gfx_consts;
-        dst[slot + 0u] = static_cast<uint32_t>(gpu_handle.ptr & 0xFFFFFFFFULL);
-        dst[slot + 1u] = static_cast<uint32_t>(gpu_handle.ptr >> 32);
+        dst[slot] = static_cast<uint32_t>(gpu_handle.ptr & 0xFFFFFFFFULL);
     }
 }
 
@@ -516,6 +541,12 @@ void cmd_record_draw_instanced(MendozaCommandListX* cl,
     op.has_vp = cl->rec_buf->has_viewport;
     op.sc = cl->rec_buf->scissor;
     op.has_sc = cl->rec_buf->has_scissor;
+    op.has_blend_factor = cl->rec_buf->has_blend_factor;
+    std::memcpy(op.blend_factor, cl->rec_buf->blend_factor, sizeof(op.blend_factor));
+    op.has_stencil_ref = cl->rec_buf->has_stencil_ref;
+    op.stencil_ref = cl->rec_buf->stencil_ref;
+    op.rs_total_sgprs = cl->rec_buf->gfx_rs_total_sgprs;
+    op.rs_has_tables  = cl->rec_buf->gfx_rs_has_tables;
     op.vbv_mask = cl->rec_buf->vbv_mask;
     std::memcpy(op.vbvs, cl->rec_buf->vbvs, sizeof(op.vbvs));
     std::memcpy(op.consts, cl->rec_buf->gfx_consts, sizeof(op.consts));
@@ -552,6 +583,12 @@ void cmd_record_draw_indexed_instanced(MendozaCommandListX* cl,
     op.has_vp = cl->rec_buf->has_viewport;
     op.sc = cl->rec_buf->scissor;
     op.has_sc = cl->rec_buf->has_scissor;
+    op.has_blend_factor = cl->rec_buf->has_blend_factor;
+    std::memcpy(op.blend_factor, cl->rec_buf->blend_factor, sizeof(op.blend_factor));
+    op.has_stencil_ref = cl->rec_buf->has_stencil_ref;
+    op.stencil_ref = cl->rec_buf->stencil_ref;
+    op.rs_total_sgprs = cl->rec_buf->gfx_rs_total_sgprs;
+    op.rs_has_tables  = cl->rec_buf->gfx_rs_has_tables;
     op.ibv = cl->rec_buf->ibv;
     op.vbv_mask = cl->rec_buf->vbv_mask;
     std::memcpy(op.vbvs, cl->rec_buf->vbvs, sizeof(op.vbvs));
@@ -568,6 +605,9 @@ void cmd_record_dispatch(MendozaCommandListX* cl, UINT gx, UINT gy, UINT gz) {
     RecordedOp op{};
     op.kind = RecordedOpKind::Dispatch;
     op.pso_key = cl->rec_buf->current_pso_key;
+    op.is_compute = true;
+    op.rs_total_sgprs = cl->rec_buf->cs_rs_total_sgprs;
+    op.rs_has_tables  = cl->rec_buf->cs_rs_has_tables;
     op.gx = gx;
     op.gy = gy;
     op.gz = gz;
@@ -596,6 +636,12 @@ void cmd_record_dispatch_mesh(MendozaCommandListX* cl, UINT gx, UINT gy, UINT gz
     op.has_vp = cl->rec_buf->has_viewport;
     op.sc = cl->rec_buf->scissor;
     op.has_sc = cl->rec_buf->has_scissor;
+    op.has_blend_factor = cl->rec_buf->has_blend_factor;
+    std::memcpy(op.blend_factor, cl->rec_buf->blend_factor, sizeof(op.blend_factor));
+    op.has_stencil_ref = cl->rec_buf->has_stencil_ref;
+    op.stencil_ref = cl->rec_buf->stencil_ref;
+    op.rs_total_sgprs = cl->rec_buf->gfx_rs_total_sgprs;
+    op.rs_has_tables  = cl->rec_buf->gfx_rs_has_tables;
     std::memcpy(op.consts, cl->rec_buf->gfx_consts, sizeof(op.consts));
     snapshot_root_bindings(cl->rec_buf->gfx_root_bindings, op);
     cl->rec_buf->ops.push_back(op);
@@ -661,9 +707,13 @@ void cmd_record_execute_indirect(MendozaCommandListX* cl,
     op.indirect_cnt_off = cnt_off;
 
     if (kind == IndirectExecKind::Dispatch) {
+        op.rs_total_sgprs = cl->rec_buf->cs_rs_total_sgprs;
+        op.rs_has_tables  = cl->rec_buf->cs_rs_has_tables;
         std::memcpy(op.consts, cl->rec_buf->cs_consts, sizeof(op.consts));
         snapshot_root_bindings(cl->rec_buf->cs_root_bindings, op);
     } else {
+        op.rs_total_sgprs = cl->rec_buf->gfx_rs_total_sgprs;
+        op.rs_has_tables  = cl->rec_buf->gfx_rs_has_tables;
         op.topo = cl->rec_buf->topology;
         op.num_rtvs = cl->rec_buf->num_rtvs;
         std::memcpy(op.rtvs, cl->rec_buf->rtvs, sizeof(op.rtvs));
@@ -673,11 +723,67 @@ void cmd_record_execute_indirect(MendozaCommandListX* cl,
         op.has_vp = cl->rec_buf->has_viewport;
         op.sc = cl->rec_buf->scissor;
         op.has_sc = cl->rec_buf->has_scissor;
+        op.has_blend_factor = cl->rec_buf->has_blend_factor;
+        std::memcpy(op.blend_factor, cl->rec_buf->blend_factor, sizeof(op.blend_factor));
+        op.has_stencil_ref = cl->rec_buf->has_stencil_ref;
+        op.stencil_ref = cl->rec_buf->stencil_ref;
         op.ibv = cl->rec_buf->ibv;
         op.vbv_mask = cl->rec_buf->vbv_mask;
         std::memcpy(op.vbvs, cl->rec_buf->vbvs, sizeof(op.vbvs));
         std::memcpy(op.consts, cl->rec_buf->gfx_consts, sizeof(op.consts));
         snapshot_root_bindings(cl->rec_buf->gfx_root_bindings, op);
+    }
+    if (has_roots && pSig && is_mendoza_com_obj(pSig)) {
+        const auto* sig = static_cast<const MendozaCommandSignatureX*>(pSig);
+        const auto& rs_params = (kind == IndirectExecKind::Dispatch)
+            ? cl->rec_buf->cs_rs_params : cl->rec_buf->gfx_rs_params;
+        uint32_t cur_off = 0;
+        for (const auto& ad : sig->arg_descs) {
+            if (ad.Type == D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT) {
+                if (op.num_indirect_root_args < kMaxIndirectRootArgs) {
+                    uint32_t sgpr_off = 0;
+                    uint8_t sreg = 0;
+                    resolve_root_param_layout(rs_params, ad.Constant.RootParameterIndex, false, sgpr_off, sreg);
+                    auto& ra = op.indirect_root_args[op.num_indirect_root_args++];
+                    ra.kind        = RecordedRootKind::None;
+                    ra.sgpr_offset = static_cast<uint8_t>((std::min<uint32_t>)(sgpr_off + ad.Constant.DestOffsetIn32BitValues, 31u));
+                    ra.num_values  = static_cast<uint8_t>((std::min<UINT>)(ad.Constant.Num32BitValuesToSet, 32u));
+                    ra.shader_reg  = sreg;
+                    ra.byte_offset = static_cast<uint16_t>(cur_off);
+                }
+                cur_off += ad.Constant.Num32BitValuesToSet * 4u;
+            } else if (ad.Type == D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT_BUFFER_VIEW ||
+                       ad.Type == D3D12_INDIRECT_ARGUMENT_TYPE_SHADER_RESOURCE_VIEW ||
+                       ad.Type == D3D12_INDIRECT_ARGUMENT_TYPE_UNORDERED_ACCESS_VIEW) {
+                if (op.num_indirect_root_args < kMaxIndirectRootArgs) {
+                    uint32_t sgpr_off = 0;
+                    uint8_t sreg = 0;
+                    resolve_root_param_layout(rs_params, ad.ConstantBufferView.RootParameterIndex, true, sgpr_off, sreg);
+                    auto& ra = op.indirect_root_args[op.num_indirect_root_args++];
+                    ra.kind = (ad.Type == D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT_BUFFER_VIEW) ? RecordedRootKind::Cbv
+                            : (ad.Type == D3D12_INDIRECT_ARGUMENT_TYPE_SHADER_RESOURCE_VIEW) ? RecordedRootKind::Srv
+                                                                                             : RecordedRootKind::Uav;
+                    ra.sgpr_offset = static_cast<uint8_t>((std::min<uint32_t>)(sgpr_off, 30u));
+                    ra.num_values  = 2u;
+                    ra.shader_reg  = sreg;
+                    ra.byte_offset = static_cast<uint16_t>(cur_off);
+                }
+                cur_off += sizeof(D3D12_GPU_VIRTUAL_ADDRESS);
+            } else if (ad.Type == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW) {
+                cur_off += sizeof(D3D12_DRAW_ARGUMENTS);
+            } else if (ad.Type == D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED) {
+                cur_off += sizeof(D3D12_DRAW_INDEXED_ARGUMENTS);
+            } else if (ad.Type == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH ||
+                       ad.Type == static_cast<D3D12_INDIRECT_ARGUMENT_TYPE>(105)) {
+                cur_off += sizeof(D3D12_DISPATCH_ARGUMENTS);
+            } else if (ad.Type == D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH) {
+                cur_off += sizeof(D3D12_DISPATCH_MESH_ARGUMENTS);
+            } else if (ad.Type == D3D12_INDIRECT_ARGUMENT_TYPE_VERTEX_BUFFER_VIEW) {
+                cur_off += sizeof(D3D12_VERTEX_BUFFER_VIEW);
+            } else if (ad.Type == D3D12_INDIRECT_ARGUMENT_TYPE_INDEX_BUFFER_VIEW) {
+                cur_off += sizeof(D3D12_INDEX_BUFFER_VIEW);
+            }
+        }
     }
     cl->rec_buf->ops.push_back(op);
 }

@@ -17,7 +17,10 @@
 #include "dx12_resource_tracker.h"
 #include "dx12_slot70.h"
 #include "dx12_stage_inspector.h"
+#include "dx12_swapchain.h"
+#include "scarlett_texture_layout.h"
 #include "../audio/bink_video_bridge.h"
+#include "../os_vfs/memory_emulation.h"
 
 #include <spdlog/spdlog.h>
 
@@ -38,7 +41,70 @@ constexpr uint32_t kRtvSlotsPerInFlight   = 2048u;
 constexpr uint32_t kDsvSlotsPerInFlight   = 1024u;
 constexpr uint32_t kMaxVerticesPerDraw    = 65536u;
 constexpr uint32_t kMaxInstancesPerDraw   = 64u;
-constexpr uint32_t kMaxDispatchGroupsAxis = 256u;
+constexpr uint32_t kMaxDispatchGroupsAxis = 4096u;
+constexpr uint64_t kIndSanSlotBytes       = 2ULL * 1024ULL * 1024ULL;
+
+static constexpr const char* kIndirectSanitizerHlsl = R"HLSL(
+cbuffer SanParams : register(b0) {
+    uint g_mode;
+    uint g_count;
+    uint g_stride;
+    uint g_exec_off;
+    uint g_max0;
+    uint g_max1;
+    uint g_max2;
+    uint g_cnt_off_flags;
+};
+RWByteAddressBuffer g_buf : register(u0);
+
+[numthreads(64, 1, 1)]
+void CSMain(uint3 dtid : SV_DispatchThreadID) {
+    uint idx = dtid.x;
+    if (idx == 0u && (g_cnt_off_flags & 0x80000000u) != 0u) {
+        uint coff = g_cnt_off_flags & 0x7FFFFFFFu;
+        uint c = g_buf.Load(coff);
+        if (c > 0x00100000u) c = 0u;
+        else if (c > g_count) c = g_count;
+        g_buf.Store(coff, c);
+    }
+    if (idx >= g_count) return;
+    uint base = idx * g_stride + g_exec_off;
+    if (g_mode == 0u) {
+        uint gx = g_buf.Load(base + 0u);
+        uint gy = g_buf.Load(base + 4u);
+        uint gz = g_buf.Load(base + 8u);
+        if (gx == 0u || gy == 0u || gz == 0u || gx > 65535u || gy > 65535u || gz > 65535u) {
+            g_buf.Store3(base, uint3(0u, 0u, 0u));
+        } else {
+            gx = min(gx, g_max0);
+            gy = min(gy, g_max1);
+            gz = min(gz, 64u);
+            uint max_tot = max(1u, g_max2);
+            if (gx * gy > max_tot) {
+                gy = max(1u, max_tot / gx);
+            }
+            uint xy = gx * gy;
+            if (xy * gz > max_tot) {
+                gz = max(1u, max_tot / xy);
+            }
+            g_buf.Store3(base, uint3(gx, gy, gz));
+        }
+    } else {
+        uint c0 = g_buf.Load(base + 0u);
+        uint c1 = g_buf.Load(base + 4u);
+        if (c0 == 0u || c1 == 0u || c0 > 0x00400000u || c1 > 4096u) {
+            g_buf.Store2(base, uint2(0u, 0u));
+        } else {
+            c0 = min(c0, g_max0);
+            c1 = min(c1, g_max1);
+            if (g_max2 > 0u && c0 * c1 > g_max2) {
+                c1 = max(1u, g_max2 / max(1u, c0));
+            }
+            g_buf.Store2(base, uint2(c0, c1));
+        }
+    }
+}
+)HLSL";
 constexpr uint32_t kMaxDetilesPerFrame        = 4u;
 constexpr uint32_t kMaxDetilesPerSubmit       = 4u;
 constexpr uint32_t kMaxBufUploadsPerFrame     = 8u;
@@ -146,6 +212,20 @@ bool resolve_guest_desc_base_va(const MendozaGuestDesc& d, uint64_t& out_va) {
         }
     }
     return false;
+}
+
+DXGI_FORMAT resolve_rtv_view_format(DXGI_FORMAT res_fmt, const MendozaGuestDesc& desc) {
+    const DXGI_FORMAT view_fmt = static_cast<DXGI_FORMAT>(desc.aux_stride_fmt & 0xFFFFu);
+    if (res_fmt == DXGI_FORMAT_R8G8B8A8_TYPELESS) {
+        if (view_fmt == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB) return DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+        if (view_fmt == DXGI_FORMAT_R8G8B8A8_UNORM)      return DXGI_FORMAT_R8G8B8A8_UNORM;
+        if (view_fmt == DXGI_FORMAT_R8G8B8A8_UINT)       return DXGI_FORMAT_R8G8B8A8_UINT;
+        if (view_fmt == DXGI_FORMAT_R8G8B8A8_SNORM)      return DXGI_FORMAT_R8G8B8A8_SNORM;
+    } else if (res_fmt == DXGI_FORMAT_B8G8R8A8_TYPELESS) {
+        if (view_fmt == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB) return DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
+        if (view_fmt == DXGI_FORMAT_B8G8R8A8_UNORM)      return DXGI_FORMAT_B8G8R8A8_UNORM;
+    }
+    return Dx12PipelineManager::sanitize_rtv_format(res_fmt);
 }
 
 void emit_transition(ID3D12GraphicsCommandList* cmd,
@@ -439,10 +519,86 @@ bool Dx12CommandExecutor::initialize() {
         }
     }
 
+    // GPU-side ExecuteIndirect sanitizer pipeline + per-slot scratch buffer
+    {
+        using PFN_D3DCompile = HRESULT(WINAPI*)(LPCVOID, SIZE_T, LPCSTR, const void*,
+                                                void*, LPCSTR, LPCSTR, UINT, UINT,
+                                                ID3DBlob**, ID3DBlob**);
+        HMODULE hcomp = LoadLibraryW(L"d3dcompiler_47.dll");
+        auto pCompile = hcomp ? reinterpret_cast<PFN_D3DCompile>(GetProcAddress(hcomp, "D3DCompile")) : nullptr;
+        if (pCompile) {
+            ID3DBlob* cs_blob = nullptr;
+            ID3DBlob* err_blob = nullptr;
+            HRESULT chr = pCompile(kIndirectSanitizerHlsl, std::strlen(kIndirectSanitizerHlsl),
+                                   "indirect_sanitizer.hlsl", nullptr, nullptr,
+                                   "CSMain", "cs_5_0", 0, 0, &cs_blob, &err_blob);
+            if (SUCCEEDED(chr) && cs_blob) {
+                D3D12_ROOT_PARAMETER rps[2]{};
+                rps[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+                rps[0].Constants.ShaderRegister = 0;
+                rps[0].Constants.RegisterSpace = 0;
+                rps[0].Constants.Num32BitValues = 8;
+                rps[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+                rps[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+                rps[1].Descriptor.ShaderRegister = 0;
+                rps[1].Descriptor.RegisterSpace = 0;
+                rps[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
+                D3D12_ROOT_SIGNATURE_DESC rsd{};
+                rsd.NumParameters = 2;
+                rsd.pParameters = rps;
+                rsd.Flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
+
+                ID3DBlob* rs_blob = nullptr;
+                ID3DBlob* rs_err = nullptr;
+                if (SUCCEEDED(D3D12SerializeRootSignature(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &rs_blob, &rs_err)) &&
+                    rs_blob &&
+                    SUCCEEDED(ctx.device->CreateRootSignature(0, rs_blob->GetBufferPointer(), rs_blob->GetBufferSize(),
+                                                              IID_PPV_ARGS(&ind_san_rs_))) && ind_san_rs_) {
+                    ind_san_rs_->SetName(L"Mendoza_IndirectSanitizer_RS");
+                    D3D12_COMPUTE_PIPELINE_STATE_DESC cpd{};
+                    cpd.pRootSignature = ind_san_rs_;
+                    cpd.CS = { cs_blob->GetBufferPointer(), cs_blob->GetBufferSize() };
+                    if (SUCCEEDED(ctx.device->CreateComputePipelineState(&cpd, IID_PPV_ARGS(&ind_san_pso_))) && ind_san_pso_) {
+                        ind_san_pso_->SetName(L"Mendoza_IndirectSanitizer_PSO");
+                        D3D12_HEAP_PROPERTIES shp{};
+                        shp.Type = D3D12_HEAP_TYPE_DEFAULT;
+                        D3D12_RESOURCE_DESC srd{};
+                        srd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+                        srd.Width = kIndSanSlotBytes;
+                        srd.Height = 1;
+                        srd.DepthOrArraySize = 1;
+                        srd.MipLevels = 1;
+                        srd.Format = DXGI_FORMAT_UNKNOWN;
+                        srd.SampleDesc = {1, 0};
+                        srd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+                        srd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+                        for (uint32_t si = 0; si < kSlotsInFlight; ++si) {
+                            if (SUCCEEDED(ctx.device->CreateCommittedResource(
+                                    &shp, D3D12_HEAP_FLAG_NONE, &srd,
+                                    D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                    IID_PPV_ARGS(&ind_san_bufs_[si]))) && ind_san_bufs_[si]) {
+                                ind_san_bufs_[si]->SetName(L"Mendoza_IndirectSanitizer_Scratch");
+                            }
+                        }
+                    }
+                }
+                if (rs_blob) rs_blob->Release();
+                if (rs_err) rs_err->Release();
+            } else {
+                spdlog::warn("[Dx12CmdExec] Indirect sanitizer CS compile failed: hr=0x{:08X} {}",
+                             static_cast<uint32_t>(chr),
+                             err_blob ? static_cast<const char*>(err_blob->GetBufferPointer()) : "");
+            }
+            if (cs_blob) cs_blob->Release();
+            if (err_blob) err_blob->Release();
+        }
+    }
+
     root_table_slots_.assign(kRootTableCacheSlots, FixedRootTableSlot{});
     initialized_.store(true, std::memory_order_release);
-    spdlog::info("[Dx12CmdExec] Initialized (slots={}, rtv_heap={}, dsv_heap={}, diag_uav=4KB)",
-                 kSlotsInFlight, kRtvHeapCap, kDsvHeapCap);
+    spdlog::info("[Dx12CmdExec] Initialized (slots={}, rtv_heap={}, dsv_heap={}, diag_uav=4KB, ind_san={})",
+                 kSlotsInFlight, kRtvHeapCap, kDsvHeapCap, (ind_san_pso_ && ind_san_bufs_[0]) ? "ON" : "OFF");
     return true;
 }
 
@@ -482,6 +638,11 @@ void Dx12CommandExecutor::shutdown() {
     if (diag_uav_buf_) { diag_uav_buf_->Release(); diag_uav_buf_ = nullptr; }
     if (diag_rb_buf_) { diag_rb_buf_->Release(); diag_rb_buf_ = nullptr; }
     if (dummy_cbv_buf_) { dummy_cbv_buf_->Release(); dummy_cbv_buf_ = nullptr; }
+    if (ind_san_pso_) { ind_san_pso_->Release(); ind_san_pso_ = nullptr; }
+    if (ind_san_rs_) { ind_san_rs_->Release(); ind_san_rs_ = nullptr; }
+    for (uint32_t si = 0; si < kSlotsInFlight; ++si) {
+        if (ind_san_bufs_[si]) { ind_san_bufs_[si]->Release(); ind_san_bufs_[si] = nullptr; }
+    }
 }
 
 void Dx12CommandExecutor::report_device_removed_locked(
@@ -526,7 +687,8 @@ void Dx12CommandExecutor::wait_slot_locked(uint32_t slot) {
             }
             return;
         }
-        const DWORD wr = WaitForSingleObject(fence_event_, 5000);
+        const DWORD wr = Dx12Swapchain::wait_event_pumping_hwnd(
+            fence_event_, Dx12Swapchain::instance().hwnd(), 5000);
         const uint64_t post = fence_->GetCompletedValue();
         if (wr == WAIT_TIMEOUT || post == UINT64_MAX) {
             report_device_removed_locked(
@@ -596,6 +758,80 @@ ID3D12CommandSignature* Dx12CommandExecutor::get_or_create_native_cmd_sig_locked
     return sig;
 }
 
+ID3D12CommandSignature* Dx12CommandExecutor::get_or_create_native_cmd_sig_with_consts_locked(
+    uint8_t exec_kind, uint32_t byte_stride,
+    const D3D12_INDIRECT_ARGUMENT_DESC* const_args, uint32_t num_const_args,
+    ID3D12RootSignature* root_sig) {
+    const auto& ctx = Dx12ContextManager::instance().ctx();
+    if (!ctx.valid || !ctx.device || !root_sig || !const_args || num_const_args == 0u || num_const_args > 8u) {
+        return nullptr;
+    }
+
+    D3D12_INDIRECT_ARGUMENT_DESC args[9]{};
+    uint32_t sum_bytes = 0u;
+    uint64_t key = 0xC516C0DE12345678ULL;
+    auto mix = [&](uint64_t v) {
+        key ^= v;
+        key *= 1099511628211ULL;
+    };
+    mix(exec_kind);
+    mix(byte_stride);
+    mix(num_const_args);
+
+    for (uint32_t i = 0; i < num_const_args; ++i) {
+        args[i] = const_args[i];
+        sum_bytes += const_args[i].Constant.Num32BitValuesToSet * 4u;
+        mix((static_cast<uint64_t>(const_args[i].Constant.DestOffsetIn32BitValues) << 16) |
+            static_cast<uint64_t>(const_args[i].Constant.Num32BitValuesToSet));
+    }
+
+    D3D12_INDIRECT_ARGUMENT_DESC exec_arg{};
+    uint32_t exec_bytes = 0u;
+    switch (static_cast<IndirectExecKind>(exec_kind)) {
+        case IndirectExecKind::Draw:
+            exec_arg.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DRAW;
+            exec_bytes = sizeof(D3D12_DRAW_ARGUMENTS);
+            break;
+        case IndirectExecKind::DrawIndexed:
+            exec_arg.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED;
+            exec_bytes = sizeof(D3D12_DRAW_INDEXED_ARGUMENTS);
+            break;
+        case IndirectExecKind::Dispatch:
+            exec_arg.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH;
+            exec_bytes = sizeof(D3D12_DISPATCH_ARGUMENTS);
+            break;
+        case IndirectExecKind::DispatchMesh:
+            if (!ctx.supports_mesh_shaders || !cmd_list6_) return nullptr;
+            exec_arg.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH;
+            exec_bytes = sizeof(D3D12_DISPATCH_MESH_ARGUMENTS);
+            break;
+        default:
+            return nullptr;
+    }
+    args[num_const_args] = exec_arg;
+    const uint32_t stride = (std::max)(byte_stride, sum_bytes + exec_bytes);
+    mix(stride);
+
+    if (auto it = native_cmd_sigs_.find(key); it != native_cmd_sigs_.end()) {
+        return it->second;
+    }
+
+    D3D12_COMMAND_SIGNATURE_DESC desc{};
+    desc.ByteStride = stride;
+    desc.NumArgumentDescs = num_const_args + 1u;
+    desc.pArgumentDescs = args;
+    desc.NodeMask = 0;
+
+    ID3D12CommandSignature* sig = nullptr;
+    const HRESULT hr = ctx.device->CreateCommandSignature(&desc, root_sig, IID_PPV_ARGS(&sig));
+    if (FAILED(hr) || !sig) {
+        native_cmd_sigs_[key] = nullptr;
+        return nullptr;
+    }
+    native_cmd_sigs_[key] = sig;
+    return sig;
+}
+
 void Dx12CommandExecutor::flush_dirty_sw4kbs_locked() {
     auto& detile = Dx12DetilePipeline::instance();
     if (!detile.is_ready()) return;
@@ -615,13 +851,22 @@ void Dx12CommandExecutor::flush_dirty_sw4kbs_locked() {
     for (uint64_t va : dirty_vas) {
         if (frame_detiles_used_ >= kMaxDetilesPerFrame) break;
         Dx12ResolvedResource rr{};
-        if (!tracker.resolve_va(va, rr) || !rr.guest_res || !rr.guest_res->cpu_ptr) {
+        if (!tracker.resolve_va(va, rr)) {
             tracker.clear_dirty_flag(va);
             continue;
         }
-        if (rr.desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
+        const uint64_t raw_cpu_va = (rr.guest_res && rr.guest_res->cpu_ptr)
+            ? reinterpret_cast<uint64_t>(rr.guest_res->cpu_ptr)
+            : rr.base_va;
+        const void* cpu_ptr = reinterpret_cast<const void*>(
+            mendoza::os::resolve_gpu_alias_readable_va(raw_cpu_va));
+        const size_t readable_bytes = (cpu_ptr && rr.size_bytes > 0 && rr.size_bytes <= (16ULL * 1024ULL * 1024ULL))
+            ? com_probe_readable_bytes(cpu_ptr, static_cast<size_t>(rr.size_bytes))
+            : 0u;
+        if (!cpu_ptr ||
+            rr.desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
             rr.size_bytes == 0 || rr.size_bytes > (16ULL * 1024ULL * 1024ULL) ||
-            !com_is_mem_readable(rr.guest_res->cpu_ptr, static_cast<size_t>(rr.size_bytes))) {
+            readable_bytes == 0u) {
             tracker.clear_dirty_flag(va);
             continue;
         }
@@ -632,7 +877,8 @@ void Dx12CommandExecutor::flush_dirty_sw4kbs_locked() {
             continue;
         }
         const D3D12_RESOURCE_DESC nd = native_tex->GetDesc();
-        if (nd.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || nd.SampleDesc.Count > 1u) {
+        if (nd.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
+            nd.SampleDesc.Count > 1u) {
             tracker.clear_dirty_flag(va);
             native_tex->Release();
             continue;
@@ -644,8 +890,23 @@ void Dx12CommandExecutor::flush_dirty_sw4kbs_locked() {
         dd.format        = nd.Format;
         dd.subresource   = 0;
         dd.is_linear     = (rr.state_flags & kDx12ResFlagTiledSw4kbS) == 0;
-        dd.src_data      = rr.guest_res->cpu_ptr;
-        dd.src_bytes     = static_cast<size_t>(rr.size_bytes);
+        dd.src_row_pitch = 0u;
+        if (dd.is_linear) {
+            if (rr.last_cpu_row_pitch > 0u) {
+                dd.src_row_pitch = rr.last_cpu_row_pitch;
+            } else if (static_cast<uint32_t>(rr.desc.Layout) == 0x100u) {
+                const ScarlettFormatInfo fi = get_scarlett_format_info(nd.Format);
+                const uint32_t bdim = (fi.block_dim > 0u) ? fi.block_dim : 1u;
+                const uint32_t w_el = (std::max<uint32_t>)(1u, (dd.width_pixels + bdim - 1u) / bdim);
+                const uint32_t h_el = (std::max<uint32_t>)(1u, (dd.height_pixels + bdim - 1u) / bdim);
+                const uint32_t pitch_256 = ((w_el * fi.bytes_per_element) + 255u) & ~255u;
+                if (fi.bytes_per_element > 0u && static_cast<uint64_t>(pitch_256) * h_el <= rr.size_bytes) {
+                    dd.src_row_pitch = pitch_256;
+                }
+            }
+        }
+        dd.src_data      = cpu_ptr;
+        dd.src_bytes     = readable_bytes;
 
         if (detile.detile_to_native_texture(native_tex, tracker.get_resource_state(va), dd)) {
             detile_flushes_total_.fetch_add(1, std::memory_order_relaxed);
@@ -683,6 +944,10 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
         if (rpg_submit) Dx12RenderPassGraph::instance().on_submit_end();
         return;
     }
+    if (Dx12ContextManager::instance().device_lost_count() > 0u) {
+        if (rpg_submit) Dx12RenderPassGraph::instance().on_submit_end();
+        return;
+    }
 
     struct ScopedExecTimer {
         std::atomic<uint64_t>& acc;
@@ -717,6 +982,7 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
         frame_vb_ranges_.clear();
         frame_vb_exact_.clear();
         frame_ib_cache_.clear();
+        frame_stencil_cleared_dsvs_.clear();
         frame_upload_wrap_epoch_ = cur_wrap_epoch;
     } else if (cur_wrap_epoch != frame_upload_wrap_epoch_) {
         frame_root_cache_.clear();
@@ -980,19 +1246,31 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
                                 D3D12_GPU_VIRTUAL_ADDRESS out_cbv_vas[4],
                                 D3D12_GPU_VIRTUAL_ADDRESS& out_srv_va) {
         ScopedUsAcc roots_acc(want_diag, diag_roots_us);
-        const bool use_vb_abi = (!op.is_compute && !op.is_mesh &&
-                                 op.kind != RecordedOpKind::Dispatch &&
-                                 op.vbv_mask != 0u);
-        if (use_vb_abi) {
-            std::memset(out_consts, 0, 32u * sizeof(uint32_t));
-            std::memcpy(&out_consts[8], &op.consts[8], 24u * sizeof(uint32_t));
-            for (uint32_t i = 0; i < 8u; ++i) {
-                if (op.consts[i] != 0u && out_consts[8u + i] == 0u) {
-                    out_consts[8u + i] = op.consts[i];
-                }
+        const bool is_dispatch_op = (op.kind == RecordedOpKind::Dispatch) ||
+                                    (op.kind == RecordedOpKind::ExecuteIndirect &&
+                                     op.indirect_kind == IndirectExecKind::Dispatch);
+        const bool is_mesh_op     = (op.kind == RecordedOpKind::DispatchMesh) ||
+                                    (op.kind == RecordedOpKind::ExecuteIndirect &&
+                                     op.indirect_kind == IndirectExecKind::DispatchMesh) ||
+                                    (!is_dispatch_op && op.is_mesh);
+        // RDNA2 / Xbox Scarlett User SGPR base per stage:
+        //   VS/PS -> s[8..], MS -> s[16..], CS -> s[4..] (with descriptor tables) or s[0..] (table-less).
+        const uint32_t stage_sgpr_base = is_dispatch_op
+            ? (op.rs_has_tables ? 4u : 0u)
+            : (is_mesh_op ? 16u : 8u);
+        const bool use_vb_abi = (!is_dispatch_op && !is_mesh_op && op.vbv_mask != 0u);
+
+        std::memset(out_consts, 0, 32u * sizeof(uint32_t));
+        const uint32_t copy_n = (stage_sgpr_base < 32u) ? (32u - stage_sgpr_base) : 0u;
+        if (copy_n > 0u) {
+            std::memcpy(&out_consts[stage_sgpr_base], op.consts, copy_n * sizeof(uint32_t));
+        }
+        // Communicate dynamic TGID SGPR slot to CS HLSL prologue via s[31] magic tag.
+        if (is_dispatch_op && op.rs_total_sgprs > 0u) {
+            const uint32_t tgid_base = stage_sgpr_base + static_cast<uint32_t>(op.rs_total_sgprs);
+            if (tgid_base <= 28u) {
+                out_consts[31] = 0x54474900u | (tgid_base & 0x1Fu);
             }
-        } else {
-            std::memcpy(out_consts, op.consts, 32u * sizeof(uint32_t));
         }
         for (int i = 0; i < 4; ++i) out_cbv_vas[i] = dummy_va;
         out_srv_va = dummy_va;
@@ -1173,31 +1451,27 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
 
         if (op.num_root_bindings == 0) return;
 
-        uint32_t first_table_slot = 0u;
-        uint32_t first_any_slot   = 0u;
-        bool sgpr8_written = false;
         auto write_sgpr_pair = [&](RecordedRootKind kind, uint8_t sgpr_off, uint32_t slot) {
-            const uint8_t target_sgpr = use_vb_abi
-                ? static_cast<uint8_t>(8u + sgpr_off)
-                : sgpr_off;
-            if (slot == 0u || target_sgpr >= 31u) return;
+            const uint32_t target_sgpr = stage_sgpr_base + static_cast<uint32_t>(sgpr_off);
+            if (slot == 0u) return;
             const uint32_t packed = (kind == RecordedRootKind::Uav)
                 ? make_packed_sgpr_buf_uav(slot)
                 : make_packed_sgpr_buf_srv(slot);
-            out_consts[target_sgpr + 0u] = packed;
-            out_consts[target_sgpr + 1u] = slot;
-            if (target_sgpr == 8u || target_sgpr == 7u) sgpr8_written = true;
-            if (kind == RecordedRootKind::Table && first_table_slot == 0u) {
-                first_table_slot = slot;
-            }
-            if (first_any_slot == 0u && kind != RecordedRootKind::Uav) {
-                first_any_slot = slot;
+            if (kind == RecordedRootKind::Table) {
+                // Descriptor tables occupy 1 User SGPR on Xbox Scarlett (packed slot validated in 1 DWORD).
+                if (target_sgpr < 32u) {
+                    out_consts[target_sgpr] = packed;
+                }
+            } else if (target_sgpr + 1u < 32u) {
+                out_consts[target_sgpr + 0u] = packed;
+                out_consts[target_sgpr + 1u] = slot;
             }
         };
 
         for (uint8_t bi = 0; bi < op.num_root_bindings && bi < kMaxRecordedRootBindings; ++bi) {
             const RecordedRootBinding& b = op.root_bindings[bi];
-            if (b.kind == RecordedRootKind::None || b.va_or_handle < 0x10000ULL || b.sgpr_offset >= 31u) {
+            if (b.kind == RecordedRootKind::None || b.va_or_handle < 0x10000ULL ||
+                b.sgpr_offset >= (b.kind == RecordedRootKind::Table ? 32u : 31u)) {
                 continue;
             }
 
@@ -1631,16 +1905,6 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
             }
         }
 
-        // Xbox Scarlett RDNA2 shaders commonly read the primary Root Descriptor Table
-        // from User SGPR s[8] (hardware GFX10/Scarlett offset) even when param 0 maps to s[0].
-        // Mirror the primary table into s[8..9] when s[8..9] were not explicitly bound (non-VB ABI).
-        const uint32_t mirror_slot = (first_table_slot != 0u) ? first_table_slot : first_any_slot;
-        if (!use_vb_abi && mirror_slot != 0u && !sgpr8_written && out_consts[8] == 0u) {
-            out_consts[8] = make_packed_sgpr_buf_srv(mirror_slot);
-            if (out_consts[9] == 0u) {
-                out_consts[9] = mirror_slot;
-            }
-        }
     };
 
     std::vector<std::pair<uint64_t, ID3D12Resource*>> prev_rt_targets;
@@ -1715,6 +1979,10 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
     D3D12_VIEWPORT prev_vp{};
     bool prev_has_sc = false;
     D3D12_RECT prev_sc{};
+    bool prev_has_blend_factor = false;
+    float prev_blend_factor[4] = {1.f, 1.f, 1.f, 1.f};
+    bool prev_has_stencil_ref = false;
+    uint32_t prev_stencil_ref = 0u;
 
     auto invalidate_draw_state = [&]() {
         prev_draw_valid = false;
@@ -1732,7 +2000,14 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
         prev_topo = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
         prev_has_vp = false;
         prev_has_sc = false;
+        prev_has_blend_factor = false;
+        prev_blend_factor[0] = prev_blend_factor[1] = prev_blend_factor[2] = prev_blend_factor[3] = 1.f;
+        prev_has_stencil_ref = false;
+        prev_stencil_ref = 0u;
     };
+
+    uint64_t ind_san_cursor = 0ULL;
+    D3D12_RESOURCE_STATES ind_san_cur_state = D3D12_RESOURCE_STATE_COMMON;
 
     for (size_t op_idx = 0; op_idx < batch.size(); ++op_idx) {
         const RecordedOp& op = batch[op_idx];
@@ -1776,7 +2051,7 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
                 fail_clr("no_flag", clr_drop_no_flag_);
                 continue;
             }
-            const DXGI_FORMAT fmt = Dx12PipelineManager::sanitize_rtv_format(rd.Format);
+            const DXGI_FORMAT fmt = resolve_rtv_view_format(rd.Format, op.rtvs[0]);
             if (fmt == DXGI_FORMAT_UNKNOWN) {
                 log_clr_drop_once("RTV", "bad_fmt", base_va, rd, rpg_rec.view_format);
                 fail_clr("bad_fmt", clr_drop_bad_fmt_);
@@ -1918,6 +2193,10 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
             }
             cmd_list_->ClearDepthStencilView(h, cf, op.clear_depth, op.dsv_stencil, num_rects,
                                              num_rects > 0 ? rects : nullptr);
+            if ((cf & D3D12_CLEAR_FLAG_STENCIL) != 0 &&
+                std::find(frame_stencil_cleared_dsvs_.begin(), frame_stencil_cleared_dsvs_.end(), base_va) == frame_stencil_cleared_dsvs_.end()) {
+                frame_stencil_cleared_dsvs_.push_back(base_va);
+            }
             rpg_rec.executed = true;
             rpg_record(op, rpg_rec);
 
@@ -2135,7 +2414,8 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
                 same_rt_dsv = true;
                 for (uint8_t i = 0; i < op.num_rtvs && i < 8u; ++i) {
                     if (op.rtvs[i].gpu_va != prev_guest_rtvs[i].gpu_va ||
-                        op.rtvs[i].resource_ptr != prev_guest_rtvs[i].resource_ptr) {
+                        op.rtvs[i].resource_ptr != prev_guest_rtvs[i].resource_ptr ||
+                        (op.rtvs[i].aux_stride_fmt & 0xFFFFu) != (prev_guest_rtvs[i].aux_stride_fmt & 0xFFFFu)) {
                         same_rt_dsv = false;
                         break;
                     }
@@ -2189,7 +2469,7 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
                         (rd.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) == 0) {
                         continue;
                     }
-                    const DXGI_FORMAT fmt = Dx12PipelineManager::sanitize_rtv_format(rd.Format);
+                    const DXGI_FORMAT fmt = resolve_rtv_view_format(rd.Format, op.rtvs[i]);
                     if (fmt == DXGI_FORMAT_UNKNOWN) continue;
                     if (rt_sig.num_rtvs > 0 && rd.SampleDesc.Count != rt_sig.sample_count) continue;
 
@@ -2263,6 +2543,11 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
                                     has_valid_dsv = true;
                                 }
                                 if (has_valid_dsv) {
+                                    if ((dfmt == DXGI_FORMAT_D32_FLOAT_S8X24_UINT || dfmt == DXGI_FORMAT_D24_UNORM_S8_UINT) &&
+                                        std::find(frame_stencil_cleared_dsvs_.begin(), frame_stencil_cleared_dsvs_.end(), dsv_va) == frame_stencil_cleared_dsvs_.end()) {
+                                        cmd_list_->ClearDepthStencilView(bound_dsv, D3D12_CLEAR_FLAG_STENCIL, 1.0f, 0, 0, nullptr);
+                                        frame_stencil_cleared_dsvs_.push_back(dsv_va);
+                                    }
                                     rt_sig.dsv_format = dfmt;
                                     if (rt_sig.num_rtvs == 0) {
                                         rt0_w = static_cast<uint32_t>(rd.Width);
@@ -2343,6 +2628,7 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
                 vp = op.vp;
                 if (vp.MinDepth < 0.0f || vp.MinDepth > 1.0f) vp.MinDepth = 0.0f;
                 if (vp.MaxDepth < 0.0f || vp.MaxDepth > 1.0f) vp.MaxDepth = 1.0f;
+                if (vp.MinDepth >= vp.MaxDepth) { vp.MinDepth = 0.0f; vp.MaxDepth = 1.0f; }
             } else {
                 vp = {0.0f, 0.0f,
                       static_cast<float>((std::max<uint32_t>)(rt0_w, 1u)),
@@ -2372,6 +2658,30 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
             if (safe_topo != prev_topo) {
                 cmd_list_->IASetPrimitiveTopology(safe_topo);
                 prev_topo = safe_topo;
+            }
+            if (op.has_blend_factor) {
+                if (!prev_draw_valid || !prev_has_blend_factor ||
+                    std::memcmp(op.blend_factor, prev_blend_factor, sizeof(prev_blend_factor)) != 0) {
+                    cmd_list_->OMSetBlendFactor(op.blend_factor);
+                    std::memcpy(prev_blend_factor, op.blend_factor, sizeof(prev_blend_factor));
+                    prev_has_blend_factor = true;
+                }
+            } else if (!prev_draw_valid || prev_has_blend_factor) {
+                const float default_bf[4] = {1.f, 1.f, 1.f, 1.f};
+                cmd_list_->OMSetBlendFactor(default_bf);
+                std::memcpy(prev_blend_factor, default_bf, sizeof(prev_blend_factor));
+                prev_has_blend_factor = false;
+            }
+            if (op.has_stencil_ref) {
+                if (!prev_draw_valid || !prev_has_stencil_ref || op.stencil_ref != prev_stencil_ref) {
+                    cmd_list_->OMSetStencilRef(op.stencil_ref);
+                    prev_stencil_ref = op.stencil_ref;
+                    prev_has_stencil_ref = true;
+                }
+            } else if (!prev_draw_valid || prev_has_stencil_ref) {
+                cmd_list_->OMSetStencilRef(0u);
+                prev_stencil_ref = 0u;
+                prev_has_stencil_ref = false;
             }
 
             // Update draw state cache for the next consecutive Draw
@@ -2470,7 +2780,15 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
                         rec.blend_op = bd.RenderTarget[0].BlendOp;
                         rec.depth_enable = dd.DepthEnable != FALSE;
                         rec.depth_write = dd.DepthWriteMask == D3D12_DEPTH_WRITE_MASK_ALL;
+                        rec.stencil_enable = dd.StencilEnable != FALSE;
+                        rec.stencil_read_mask = dd.StencilReadMask;
+                        rec.stencil_write_mask = dd.StencilWriteMask;
+                        rec.stencil_func = static_cast<uint32_t>(dd.FrontFace.StencilFunc);
+                        rec.stencil_front_fail = static_cast<uint32_t>(dd.FrontFace.StencilFailOp);
+                        rec.stencil_front_depth_fail = static_cast<uint32_t>(dd.FrontFace.StencilDepthFailOp);
+                        rec.stencil_front_pass = static_cast<uint32_t>(dd.FrontFace.StencilPassOp);
                     }
+                    rec.stencil_ref = op.has_stencil_ref ? op.stencil_ref : 0u;
                 }
                 rec.num_rtvs = rt_sig.num_rtvs;
                 for (uint8_t k = 0; k < rt_sig.num_rtvs && k < 8u; ++k) {
@@ -2597,7 +2915,7 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
 
             D3D12_RESOURCE_BARRIER uav_b{};
             uav_b.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-            uav_b.UAV.pResource = diag_uav_buf_;
+            uav_b.UAV.pResource = nullptr;
             cmd_list_->ResourceBarrier(1, &uav_b);
 
             dx12_dispatches_total_.fetch_add(1, std::memory_order_relaxed);
@@ -2637,7 +2955,7 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
                     (rd.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) == 0) {
                     continue;
                 }
-                const DXGI_FORMAT fmt = Dx12PipelineManager::sanitize_rtv_format(rd.Format);
+                const DXGI_FORMAT fmt = resolve_rtv_view_format(rd.Format, op.rtvs[i]);
                 if (fmt == DXGI_FORMAT_UNKNOWN) continue;
                 if (rt_sig.num_rtvs > 0 && rd.SampleDesc.Count != rt_sig.sample_count) continue;
 
@@ -2764,6 +3082,7 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
                 vp = op.vp;
                 if (vp.MinDepth < 0.0f || vp.MinDepth > 1.0f) vp.MinDepth = 0.0f;
                 if (vp.MaxDepth < 0.0f || vp.MaxDepth > 1.0f) vp.MaxDepth = 1.0f;
+                if (vp.MinDepth >= vp.MaxDepth) { vp.MinDepth = 0.0f; vp.MaxDepth = 1.0f; }
             } else {
                 vp = {0.0f, 0.0f,
                       static_cast<float>((std::max<uint32_t>)(rt0_w, 1u)),
@@ -2782,6 +3101,11 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
             }
             cmd_list_->RSSetViewports(1, &vp);
             cmd_list_->RSSetScissorRects(1, &sc);
+            {
+                const float default_bf[4] = {1.f, 1.f, 1.f, 1.f};
+                cmd_list_->OMSetBlendFactor(op.has_blend_factor ? op.blend_factor : default_bf);
+                cmd_list_->OMSetStencilRef(op.has_stencil_ref ? op.stencil_ref : 0u);
+            }
 
             const UINT gx = (std::clamp<UINT>)(op.gx, 1u, kMaxDispatchGroupsAxis);
             const UINT gy = (std::clamp<UINT>)(op.gy, 1u, kMaxDispatchGroupsAxis);
@@ -2810,7 +3134,15 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
                         rec.blend_op = bd.RenderTarget[0].BlendOp;
                         rec.depth_enable = dd.DepthEnable != FALSE;
                         rec.depth_write = dd.DepthWriteMask == D3D12_DEPTH_WRITE_MASK_ALL;
+                        rec.stencil_enable = dd.StencilEnable != FALSE;
+                        rec.stencil_read_mask = dd.StencilReadMask;
+                        rec.stencil_write_mask = dd.StencilWriteMask;
+                        rec.stencil_func = static_cast<uint32_t>(dd.FrontFace.StencilFunc);
+                        rec.stencil_front_fail = static_cast<uint32_t>(dd.FrontFace.StencilFailOp);
+                        rec.stencil_front_depth_fail = static_cast<uint32_t>(dd.FrontFace.StencilDepthFailOp);
+                        rec.stencil_front_pass = static_cast<uint32_t>(dd.FrontFace.StencilPassOp);
                     }
+                    rec.stencil_ref = op.has_stencil_ref ? op.stencil_ref : 0u;
                 }
                 rec.num_rtvs = rt_sig.num_rtvs;
                 for (uint8_t k = 0; k < rt_sig.num_rtvs && k < 8u; ++k) {
@@ -2896,25 +3228,27 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
             bool ind_has_dsv = false;
             uint64_t ind_dsv_va = 0;
             DXGI_FORMAT ind_dsv_fmt = DXGI_FORMAT_UNKNOWN;
+            ID3D12PipelineState* exec_pso = nullptr;
+            uint32_t exec_cs_consts[32]{};
+            D3D12_GPU_VIRTUAL_ADDRESS exec_cs_cbvs[4]{dummy_va, dummy_va, dummy_va, dummy_va};
+            D3D12_GPU_VIRTUAL_ADDRESS exec_cs_srv = dummy_va;
 
             if (ik == IndirectExecKind::Dispatch) {
                 transition_stale_rts_to_srv(nullptr, 0);
                 ID3D12PipelineState* pso = pipe_mgr.resolve_compute_pso(op.pso_key, &is_fallback);
                 if (!pso) continue;
+                exec_pso = pso;
 
-                uint32_t resolved_consts[32]{};
-                D3D12_GPU_VIRTUAL_ADDRESS cbv_vas[4]{dummy_va, dummy_va, dummy_va, dummy_va};
-                D3D12_GPU_VIRTUAL_ADDRESS root_srv_va = dummy_va;
-                resolve_op_roots(op, resolved_consts, cbv_vas, root_srv_va);
+                resolve_op_roots(op, exec_cs_consts, exec_cs_cbvs, exec_cs_srv);
 
                 cmd_list_->SetComputeRootSignature(global_rs);
                 cmd_list_->SetPipelineState(pso);
-                cmd_list_->SetComputeRoot32BitConstants(0, 32, resolved_consts, 0);
-                cmd_list_->SetComputeRootConstantBufferView(1, cbv_vas[0]);
-                cmd_list_->SetComputeRootConstantBufferView(2, cbv_vas[1]);
-                cmd_list_->SetComputeRootConstantBufferView(3, cbv_vas[2]);
-                cmd_list_->SetComputeRootConstantBufferView(4, cbv_vas[3]);
-                cmd_list_->SetComputeRootShaderResourceView(5, root_srv_va);
+                cmd_list_->SetComputeRoot32BitConstants(0, 32, exec_cs_consts, 0);
+                cmd_list_->SetComputeRootConstantBufferView(1, exec_cs_cbvs[0]);
+                cmd_list_->SetComputeRootConstantBufferView(2, exec_cs_cbvs[1]);
+                cmd_list_->SetComputeRootConstantBufferView(3, exec_cs_cbvs[2]);
+                cmd_list_->SetComputeRootConstantBufferView(4, exec_cs_cbvs[3]);
+                cmd_list_->SetComputeRootShaderResourceView(5, exec_cs_srv);
                 cmd_list_->SetComputeRootUnorderedAccessView(6, diag_va);
             } else {
                 const bool use_mesh = (ik == IndirectExecKind::DispatchMesh);
@@ -2943,7 +3277,7 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
                         (rd.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) == 0) {
                         continue;
                     }
-                    const DXGI_FORMAT fmt = Dx12PipelineManager::sanitize_rtv_format(rd.Format);
+                    const DXGI_FORMAT fmt = resolve_rtv_view_format(rd.Format, op.rtvs[i]);
                     if (fmt == DXGI_FORMAT_UNKNOWN) continue;
                     if (rt_sig.num_rtvs > 0 && rd.SampleDesc.Count != rt_sig.sample_count) continue;
 
@@ -3055,6 +3389,7 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
                     ? pipe_mgr.resolve_mesh_pso(op.pso_key, rt_sig, &is_fallback)
                     : pipe_mgr.resolve_graphics_pso(op.pso_key, rt_sig, &is_fallback);
                 if (!pso) continue;
+                exec_pso = pso;
 
                 uint32_t resolved_consts[32]{};
                 D3D12_GPU_VIRTUAL_ADDRESS cbv_vas[4]{dummy_va, dummy_va, dummy_va, dummy_va};
@@ -3083,6 +3418,7 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
                     vp = op.vp;
                     if (vp.MinDepth < 0.0f || vp.MinDepth > 1.0f) vp.MinDepth = 0.0f;
                     if (vp.MaxDepth < 0.0f || vp.MaxDepth > 1.0f) vp.MaxDepth = 1.0f;
+                    if (vp.MinDepth >= vp.MaxDepth) { vp.MinDepth = 0.0f; vp.MaxDepth = 1.0f; }
                 } else {
                     vp = {0.0f, 0.0f,
                           static_cast<float>((std::max<uint32_t>)(rt0_w, 1u)),
@@ -3101,6 +3437,11 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
                 }
                 cmd_list_->RSSetViewports(1, &vp);
                 cmd_list_->RSSetScissorRects(1, &sc);
+                {
+                    const float default_bf[4] = {1.f, 1.f, 1.f, 1.f};
+                    cmd_list_->OMSetBlendFactor(op.has_blend_factor ? op.blend_factor : default_bf);
+                    cmd_list_->OMSetStencilRef(op.has_stencil_ref ? op.stencil_ref : 0u);
+                }
                 if (!use_mesh) {
                     cmd_list_->IASetPrimitiveTopology(safe_topo);
                 }
@@ -3159,20 +3500,58 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
             const uint32_t stride = (std::max)(op.indirect_stride, min_stride);
 
             bool did_exec = false;
+            ID3D12CommandSignature* nat_sig = nullptr;
+            uint64_t exec_base_delta = op.indirect_exec_off;
+            uint64_t probe_arg_delta = 0u;
+            uint32_t entry_min_bytes = min_stride;
+
             if (!op.indirect_has_roots) {
-                ID3D12CommandSignature* nat_sig =
-                    get_or_create_native_cmd_sig_locked(static_cast<uint8_t>(ik), stride);
+                nat_sig = get_or_create_native_cmd_sig_locked(static_cast<uint8_t>(ik), stride);
+            } else if (op.num_indirect_root_args > 0u && op.num_indirect_root_args <= kMaxIndirectRootArgs) {
+                const uint32_t stage_sgpr_base = (ik == IndirectExecKind::Dispatch)
+                    ? (op.rs_has_tables ? 4u : 0u)
+                    : ((ik == IndirectExecKind::DispatchMesh || op.is_mesh) ? 16u : 8u);
+                D3D12_INDIRECT_ARGUMENT_DESC cargs[kMaxIndirectRootArgs]{};
+                uint32_t cur_off = 0u;
+                bool all_inline_consts = true;
+                for (uint8_t ri = 0; ri < op.num_indirect_root_args; ++ri) {
+                    const auto& ra = op.indirect_root_args[ri];
+                    const uint32_t dst_off = stage_sgpr_base + static_cast<uint32_t>(ra.sgpr_offset);
+                    if (ra.kind != RecordedRootKind::None || ra.num_values == 0u ||
+                        ra.byte_offset != cur_off || (dst_off + ra.num_values) > 32u) {
+                        all_inline_consts = false;
+                        break;
+                    }
+                    cargs[ri].Type = D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT;
+                    cargs[ri].Constant.RootParameterIndex = 0u;
+                    cargs[ri].Constant.DestOffsetIn32BitValues = dst_off;
+                    cargs[ri].Constant.Num32BitValuesToSet = ra.num_values;
+                    cur_off += static_cast<uint32_t>(ra.num_values) * 4u;
+                }
+                if (all_inline_consts && cur_off == op.indirect_exec_off &&
+                    (cur_off + min_stride) <= stride) {
+                    nat_sig = get_or_create_native_cmd_sig_with_consts_locked(
+                        static_cast<uint8_t>(ik), stride, cargs, op.num_indirect_root_args, global_rs);
+                    if (nat_sig) {
+                        exec_base_delta = 0u;
+                        probe_arg_delta = op.indirect_exec_off;
+                        entry_min_bytes = cur_off + min_stride;
+                    }
+                }
+            }
+
+            if (nat_sig) {
                 Dx12ResolvedResource arg_rr{};
-                if (nat_sig && tracker.resolve_va(op.indirect_arg_va, arg_rr)) {
+                if (tracker.resolve_va(op.indirect_arg_va, arg_rr)) {
                     ID3D12Resource* nat_arg = tracker.acquire_native_resource(
                         arg_rr.base_va, D3D12_RESOURCE_STATE_COMMON, false);
                     if (nat_arg) {
                         keep_ref(nat_arg);
                         const D3D12_RESOURCE_DESC ad = nat_arg->GetDesc();
-                        const uint64_t arg_off = (op.indirect_arg_va - arg_rr.base_va) + op.indirect_arg_off;
+                        const uint64_t arg_off = (op.indirect_arg_va - arg_rr.base_va) + op.indirect_arg_off + exec_base_delta;
                         if (ad.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
-                            arg_off + stride <= ad.Width) {
-                            const uint64_t fit_cnt = (ad.Width - arg_off) / stride;
+                            arg_off + entry_min_bytes <= ad.Width) {
+                            const uint64_t fit_cnt = 1ULL + ((ad.Width - arg_off - entry_min_bytes) / stride);
                             const UINT safe_max = static_cast<UINT>((std::min<uint64_t>)(
                                 (std::min<uint64_t>)(op.indirect_max_count, 256u), fit_cnt));
 
@@ -3231,7 +3610,105 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
                                 } else if (nat_cnt && nat_cnt == nat_arg) {
                                     cnt_is_default = arg_is_default;
                                 }
-                                cmd_list_->ExecuteIndirect(nat_sig, safe_max, nat_arg, arg_off, nat_cnt, cnt_off);
+                                // GPU-side sanitization into per-slot scratch buffer: prevents TDR from corrupted
+                                // GPU-written indirect dispatch/draw dimensions (e.g. >65535 threadgroups) without
+                                // mutating guest buffers or stalling on CPU readback.
+                                ID3D12Resource* exec_arg_buf = nat_arg;
+                                uint64_t        exec_arg_off = arg_off;
+                                ID3D12Resource* exec_cnt_buf = nat_cnt;
+                                uint64_t        exec_cnt_off = cnt_off;
+                                ID3D12Resource* san_buf = ind_san_bufs_[slot];
+                                if (ind_san_pso_ && ind_san_rs_ && san_buf &&
+                                    (arg_off & 3ULL) == 0ULL && (stride & 3u) == 0u &&
+                                    (probe_arg_delta & 3ULL) == 0ULL) {
+                                    const uint64_t copy_bytes = static_cast<uint64_t>(safe_max - 1u) * stride + entry_min_bytes;
+                                    const uint64_t aligned_arg = (copy_bytes + 255ULL) & ~255ULL;
+                                    const uint64_t need_bytes = aligned_arg + (nat_cnt ? 256ULL : 0ULL);
+                                    if (copy_bytes > 0ULL && (arg_off + copy_bytes) <= ad.Width &&
+                                        (ind_san_cursor + need_bytes) <= kIndSanSlotBytes) {
+                                        const uint64_t san_arg_off = ind_san_cursor;
+                                        const uint64_t san_cnt_off = san_arg_off + aligned_arg;
+                                        ind_san_cursor += need_bytes;
+
+                                        if (arg_is_default) {
+                                            emit_transition(cmd_list_, nat_arg,
+                                                            D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                                                            D3D12_RESOURCE_STATE_COPY_SOURCE);
+                                        }
+                                        if (nat_cnt && nat_cnt != nat_arg && cnt_is_default) {
+                                            emit_transition(cmd_list_, nat_cnt,
+                                                            D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                                                            D3D12_RESOURCE_STATE_COPY_SOURCE);
+                                        }
+                                        emit_transition(cmd_list_, san_buf, ind_san_cur_state,
+                                                        D3D12_RESOURCE_STATE_COPY_DEST);
+                                        ind_san_cur_state = D3D12_RESOURCE_STATE_COPY_DEST;
+
+                                        cmd_list_->CopyBufferRegion(san_buf, san_arg_off, nat_arg, arg_off, copy_bytes);
+                                        if (nat_cnt) {
+                                            cmd_list_->CopyBufferRegion(san_buf, san_cnt_off, nat_cnt, cnt_off, 4ULL);
+                                        }
+
+                                        if (arg_is_default) {
+                                            emit_transition(cmd_list_, nat_arg,
+                                                            D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                                            D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+                                        }
+                                        if (nat_cnt && nat_cnt != nat_arg && cnt_is_default) {
+                                            emit_transition(cmd_list_, nat_cnt,
+                                                            D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                                            D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+                                        }
+                                        emit_transition(cmd_list_, san_buf, ind_san_cur_state,
+                                                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                                        ind_san_cur_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+
+                                        const bool is_dispatch_like =
+                                            (ik == IndirectExecKind::Dispatch || ik == IndirectExecKind::DispatchMesh);
+                                        uint32_t san_consts[8]{};
+                                        san_consts[0] = is_dispatch_like ? 0u : 1u;
+                                        san_consts[1] = safe_max;
+                                        san_consts[2] = stride;
+                                        san_consts[3] = static_cast<uint32_t>(probe_arg_delta);
+                                        san_consts[4] = is_dispatch_like ? 512u : kMaxVerticesPerDraw;
+                                        san_consts[5] = is_dispatch_like ? 512u : kMaxInstancesPerDraw;
+                                        san_consts[6] = is_dispatch_like ? 32768u : 262144u;
+                                        san_consts[7] = nat_cnt ? (0x80000000u | static_cast<uint32_t>(aligned_arg)) : 0u;
+
+                                        cmd_list_->SetComputeRootSignature(ind_san_rs_);
+                                        cmd_list_->SetPipelineState(ind_san_pso_);
+                                        cmd_list_->SetComputeRoot32BitConstants(0, 8, san_consts, 0);
+                                        cmd_list_->SetComputeRootUnorderedAccessView(
+                                            1, san_buf->GetGPUVirtualAddress() + san_arg_off);
+                                        cmd_list_->Dispatch((safe_max + 63u) / 64u, 1u, 1u);
+
+                                        emit_transition(cmd_list_, san_buf, ind_san_cur_state,
+                                                        D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+                                        ind_san_cur_state = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
+
+                                        if (ik == IndirectExecKind::Dispatch) {
+                                            cmd_list_->SetComputeRootSignature(global_rs);
+                                            cmd_list_->SetPipelineState(exec_pso);
+                                            cmd_list_->SetComputeRoot32BitConstants(0, 32, exec_cs_consts, 0);
+                                            cmd_list_->SetComputeRootConstantBufferView(1, exec_cs_cbvs[0]);
+                                            cmd_list_->SetComputeRootConstantBufferView(2, exec_cs_cbvs[1]);
+                                            cmd_list_->SetComputeRootConstantBufferView(3, exec_cs_cbvs[2]);
+                                            cmd_list_->SetComputeRootConstantBufferView(4, exec_cs_cbvs[3]);
+                                            cmd_list_->SetComputeRootShaderResourceView(5, exec_cs_srv);
+                                            cmd_list_->SetComputeRootUnorderedAccessView(6, diag_va);
+                                        } else {
+                                            cmd_list_->SetPipelineState(exec_pso);
+                                        }
+
+                                        exec_arg_buf = san_buf;
+                                        exec_arg_off = san_arg_off;
+                                        if (nat_cnt) {
+                                            exec_cnt_buf = san_buf;
+                                            exec_cnt_off = san_cnt_off;
+                                        }
+                                    }
+                                }
+                                cmd_list_->ExecuteIndirect(nat_sig, safe_max, exec_arg_buf, exec_arg_off, exec_cnt_buf, exec_cnt_off);
                                 did_exec = true;
                                 if (rpg_capturing_now && ik != IndirectExecKind::Dispatch) {
                                     const char* ik_name = (ik == IndirectExecKind::DispatchMesh)
@@ -3239,7 +3716,7 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
                                     Dx12RenderPassGraph::instance().probe_indirect_gpu(
                                         cmd_list_, rt0_va, rt0_w, rt0_h, ind_num_rtvs,
                                         op.pso_key, is_fallback, ik_name, safe_max,
-                                        nat_arg, arg_off, arg_is_default,
+                                        nat_arg, arg_off + probe_arg_delta, arg_is_default,
                                         nat_cnt, cnt_off, cnt_is_default);
                                 }
                             }
@@ -3264,9 +3741,72 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
                 uint32_t cpu_first_args[4]{};
                 bool cpu_args_captured = false;
                 for (UINT i = 0; i < actual_cnt; ++i) {
-                    const auto* entry = reinterpret_cast<const uint8_t*>(
-                        arg_base + static_cast<uint64_t>(i) * stride + op.indirect_exec_off);
+                    const uint64_t entry_va = arg_base + static_cast<uint64_t>(i) * stride;
+                    const auto* entry = reinterpret_cast<const uint8_t*>(entry_va + op.indirect_exec_off);
                     if (!com_is_mem_readable(entry, min_stride)) break;
+                    if (op.indirect_has_roots && op.num_indirect_root_args > 0u) {
+                        RecordedOp entry_op = op;
+                        bool updated_roots = false;
+                        for (uint8_t ri = 0; ri < op.num_indirect_root_args && ri < kMaxIndirectRootArgs; ++ri) {
+                            const auto& ra = op.indirect_root_args[ri];
+                            const void* ra_ptr = reinterpret_cast<const void*>(entry_va + ra.byte_offset);
+                            if (ra.kind == RecordedRootKind::None) {
+                                const size_t bytes = static_cast<size_t>(ra.num_values) * sizeof(uint32_t);
+                                if (bytes > 0u && com_is_mem_readable(ra_ptr, bytes)) {
+                                    uint32_t vals[32]{};
+                                    std::memcpy(vals, ra_ptr, (std::min<size_t>)(bytes, sizeof(vals)));
+                                    for (uint8_t k = 0; k < ra.num_values && (ra.sgpr_offset + k) < 32u; ++k) {
+                                        entry_op.consts[ra.sgpr_offset + k] = vals[k];
+                                    }
+                                    updated_roots = true;
+                                }
+                            } else if (com_is_mem_readable(ra_ptr, sizeof(uint64_t))) {
+                                uint64_t va = 0;
+                                std::memcpy(&va, ra_ptr, sizeof(va));
+                                if (va >= 0x10000ULL) {
+                                    bool replaced = false;
+                                    for (uint8_t bi = 0; bi < entry_op.num_root_bindings && bi < kMaxRecordedRootBindings; ++bi) {
+                                        if (entry_op.root_bindings[bi].sgpr_offset == ra.sgpr_offset) {
+                                            entry_op.root_bindings[bi].kind = ra.kind;
+                                            entry_op.root_bindings[bi].shader_reg = ra.shader_reg;
+                                            entry_op.root_bindings[bi].va_or_handle = va;
+                                            replaced = true;
+                                            break;
+                                        }
+                                    }
+                                    if (!replaced && entry_op.num_root_bindings < kMaxRecordedRootBindings) {
+                                        auto& nb = entry_op.root_bindings[entry_op.num_root_bindings++];
+                                        nb.kind = ra.kind;
+                                        nb.sgpr_offset = ra.sgpr_offset;
+                                        nb.shader_reg = ra.shader_reg;
+                                        nb.va_or_handle = va;
+                                    }
+                                    updated_roots = true;
+                                }
+                            }
+                        }
+                        if (updated_roots) {
+                            uint32_t e_consts[32]{};
+                            D3D12_GPU_VIRTUAL_ADDRESS e_cbvs[4]{dummy_va, dummy_va, dummy_va, dummy_va};
+                            D3D12_GPU_VIRTUAL_ADDRESS e_srv = dummy_va;
+                            resolve_op_roots(entry_op, e_consts, e_cbvs, e_srv);
+                            if (ik == IndirectExecKind::Dispatch) {
+                                cmd_list_->SetComputeRoot32BitConstants(0, 32, e_consts, 0);
+                                cmd_list_->SetComputeRootConstantBufferView(1, e_cbvs[0]);
+                                cmd_list_->SetComputeRootConstantBufferView(2, e_cbvs[1]);
+                                cmd_list_->SetComputeRootConstantBufferView(3, e_cbvs[2]);
+                                cmd_list_->SetComputeRootConstantBufferView(4, e_cbvs[3]);
+                                cmd_list_->SetComputeRootShaderResourceView(5, e_srv);
+                            } else {
+                                cmd_list_->SetGraphicsRoot32BitConstants(0, 32, e_consts, 0);
+                                cmd_list_->SetGraphicsRootConstantBufferView(1, e_cbvs[0]);
+                                cmd_list_->SetGraphicsRootConstantBufferView(2, e_cbvs[1]);
+                                cmd_list_->SetGraphicsRootConstantBufferView(3, e_cbvs[2]);
+                                cmd_list_->SetGraphicsRootConstantBufferView(4, e_cbvs[3]);
+                                cmd_list_->SetGraphicsRootShaderResourceView(5, e_srv);
+                            }
+                        }
+                    }
                     if (!cpu_args_captured) {
                         const size_t cpy = (std::min<size_t>)(sizeof(cpu_first_args), min_stride);
                         std::memcpy(cpu_first_args, entry, cpy);
@@ -3345,7 +3885,15 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
                             rec.blend_op = bd.RenderTarget[0].BlendOp;
                             rec.depth_enable = dd.DepthEnable != FALSE;
                             rec.depth_write = dd.DepthWriteMask == D3D12_DEPTH_WRITE_MASK_ALL;
+                            rec.stencil_enable = dd.StencilEnable != FALSE;
+                            rec.stencil_read_mask = dd.StencilReadMask;
+                            rec.stencil_write_mask = dd.StencilWriteMask;
+                            rec.stencil_func = static_cast<uint32_t>(dd.FrontFace.StencilFunc);
+                            rec.stencil_front_fail = static_cast<uint32_t>(dd.FrontFace.StencilFailOp);
+                            rec.stencil_front_depth_fail = static_cast<uint32_t>(dd.FrontFace.StencilDepthFailOp);
+                            rec.stencil_front_pass = static_cast<uint32_t>(dd.FrontFace.StencilPassOp);
                         }
+                        rec.stencil_ref = op.has_stencil_ref ? op.stencil_ref : 0u;
                     }
                     if (ind_num_rtvs > 0) {
                         rec.num_rtvs = ind_num_rtvs;
@@ -3388,7 +3936,7 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
                 if (ik == IndirectExecKind::Dispatch) {
                     D3D12_RESOURCE_BARRIER uav_b{};
                     uav_b.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-                    uav_b.UAV.pResource = diag_uav_buf_;
+                    uav_b.UAV.pResource = nullptr;
                     cmd_list_->ResourceBarrier(1, &uav_b);
                     dx12_dispatches_total_.fetch_add(1, std::memory_order_relaxed);
                 } else {
@@ -3433,6 +3981,12 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
 
     if (si_active_now) {
         Dx12StageInspector::instance().capture_batch_snapshots(cmd_list_);
+    }
+
+    if (ind_san_bufs_[slot] && ind_san_cur_state != D3D12_RESOURCE_STATE_COMMON) {
+        emit_transition(cmd_list_, ind_san_bufs_[slot], ind_san_cur_state,
+                        D3D12_RESOURCE_STATE_COMMON);
+        ind_san_cur_state = D3D12_RESOURCE_STATE_COMMON;
     }
 
     {

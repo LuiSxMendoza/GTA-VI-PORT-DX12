@@ -77,6 +77,7 @@ set(MENDOZA_SOURCES
     src/gpu_dx12/dx12_context.cpp
     src/gpu_dx12/dx12_swapchain.cpp
     src/gpu_dx12/dx12_bink_overlay.cpp
+    src/gpu_dx12/dx12_precompile_ui.cpp
     src/gpu_dx12/dx12_guest_blit.cpp
     src/gpu_dx12/dx12_device_x.cpp
     src/gpu_dx12/dx12_objects_x.cpp
@@ -98,17 +99,6 @@ set(MENDOZA_SOURCES
     src/gpu_dx12/dx12_command_list.cpp
     src/gpu_dx12/d3d12_device_dx12.cpp
     src/gpu_dx12/dx12_stubs.cpp
-
-    # Shader / RDNA2 → DXIL
-    src/shader_dxil/dxil_translator.cpp
-    src/shader_dxil/dxil_compiler.cpp
-    src/shader_dxil/rdna2_cfg.cpp
-    src/shader_dxil/rdna2_ir.cpp
-    src/shader_dxil/hlsl_emitter.cpp
-    src/shader_dxil/hlsl_emitter_mesh.cpp
-    src/shader_dxil/rdna2/rdna2_decoder.cpp
-    src/shader_dxil/rdna2/rdna2_pso_parser.cpp
-    src/shader_dxil/rdna2/rdna2_shader_hash.cpp
 
     # Audio
     src/audio/xaudio2_shim.cpp
@@ -138,6 +128,30 @@ set(MENDOZA_SOURCES
     src/mendoza_dll_main.cpp
 )
 
+# ── Shared Static Library: RDNA2 -> DXIL Lifter + ISA Cache (Ronda 3) ──────
+add_library(mendoza_shader_dxil STATIC
+    src/shader_dxil/dxil_translator.cpp
+    src/shader_dxil/dxil_compiler.cpp
+    src/shader_dxil/isa_cache.cpp
+    src/shader_dxil/rdna2_cfg.cpp
+    src/shader_dxil/rdna2_ir.cpp
+    src/shader_dxil/hlsl_emitter.cpp
+    src/shader_dxil/hlsl_emitter_mesh.cpp
+    src/shader_dxil/rdna2/rdna2_decoder.cpp
+    src/shader_dxil/rdna2/rdna2_pso_parser.cpp
+    src/shader_dxil/rdna2/rdna2_shader_hash.cpp
+)
+
+target_include_directories(mendoza_shader_dxil PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+target_compile_definitions(mendoza_shader_dxil PUBLIC
+    WIN32_LEAN_AND_MEAN
+    NOMINMAX
+    _CRT_SECURE_NO_WARNINGS
+)
+target_link_libraries(mendoza_shader_dxil PUBLIC spdlog::spdlog)
+
 # ── Main DLL ────────────────────────────────────────────────────────────────
 add_library(mendoza_gtavi SHARED ${MENDOZA_SOURCES})
 
@@ -152,6 +166,8 @@ target_link_directories(mendoza_gtavi PRIVATE
 )
 
 target_link_libraries(mendoza_gtavi PRIVATE
+    mendoza_shader_dxil
+
     # Native DirectX 12 / DXGI
     d3d12
     dxgi
@@ -188,6 +204,9 @@ target_compile_definitions(mendoza_gtavi PRIVATE
 )
 
 # ── Launcher EXE ────────────────────────────────────────────────────────────
+set_source_files_properties(src/launcher/mendoza.rc PROPERTIES
+    OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/assets/mendoza.ico"
+)
 add_executable(mendoza_launcher
     src/launcher/launcher_main.cpp
     src/os_vfs/runtime_config.cpp
@@ -226,30 +245,26 @@ target_link_libraries(import_scanner PRIVATE spdlog::spdlog)
 # ── Offline RDNA2 -> DXIL Micro-Test (M3) ──────────────────────────────────
 add_executable(mendoza_dxil_microtest
     tools/dxil_microtest.cpp
-    src/shader_dxil/dxil_translator.cpp
-    src/shader_dxil/dxil_compiler.cpp
-    src/shader_dxil/rdna2_cfg.cpp
-    src/shader_dxil/rdna2_ir.cpp
-    src/shader_dxil/hlsl_emitter.cpp
-    src/shader_dxil/hlsl_emitter_mesh.cpp
-    src/shader_dxil/rdna2/rdna2_decoder.cpp
-    src/shader_dxil/rdna2/rdna2_shader_hash.cpp
 )
 
-target_include_directories(mendoza_dxil_microtest PRIVATE
-    ${CMAKE_CURRENT_SOURCE_DIR}/src
+target_link_libraries(mendoza_dxil_microtest PRIVATE mendoza_shader_dxil)
+
+# ── Offline RDNA2 -> DXIL + Native PSO Baker (Ronda 3 / 3c) ─────────────────
+add_executable(mendoza_shader_precompile
+    tools/shader_precompile_main.cpp
+    src/launcher/mendoza.rc
 )
-target_compile_definitions(mendoza_dxil_microtest PRIVATE
-    WIN32_LEAN_AND_MEAN
-    NOMINMAX
-    _CRT_SECURE_NO_WARNINGS
-)
-target_link_libraries(mendoza_dxil_microtest PRIVATE spdlog::spdlog)
+
+target_link_libraries(mendoza_shader_precompile PRIVATE mendoza_shader_dxil d3d12 dxgi dxguid)
 
 # ── Output directories ─────────────────────────────────────────────────────
-set_target_properties(mendoza_gtavi mendoza_launcher import_scanner mendoza_dxil_microtest PROPERTIES
+set_target_properties(mendoza_gtavi mendoza_launcher import_scanner mendoza_dxil_microtest mendoza_shader_precompile PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
     LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
+    ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib"
+    PDB_OUTPUT_DIRECTORY     "${CMAKE_BINARY_DIR}/pdb"
+)
+set_target_properties(mendoza_shader_dxil PROPERTIES
     ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib"
     PDB_OUTPUT_DIRECTORY     "${CMAKE_BINARY_DIR}/pdb"
 )
@@ -356,6 +371,14 @@ if(CMAKE_BUILD_TYPE STREQUAL "RelWithDebInfo")
             "${CMAKE_SOURCE_DIR}/"
         COMMAND_EXPAND_LISTS
         COMMENT "Deploying mendoza_gtavi.dll and runtime DLLs to repo root"
+    )
+    add_custom_command(TARGET mendoza_shader_precompile POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "$<TARGET_FILE:mendoza_shader_precompile>"
+            $<TARGET_RUNTIME_DLLS:mendoza_shader_precompile>
+            "${CMAKE_SOURCE_DIR}/"
+        COMMAND_EXPAND_LISTS
+        COMMENT "Deploying mendoza_shader_precompile.exe to repo root"
     )
 endif()
 

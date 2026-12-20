@@ -5,6 +5,7 @@
 #include "dx12_swapchain.h"
 
 #include "dx12_context.h"
+#include "diagnostics/mendoza_icon_rgba.h"
 #include "diagnostics/renderdoc_bridge.h"
 #include "input/input_bridge.h"
 #include "os_vfs/runtime_config.h"
@@ -206,6 +207,16 @@ bool Dx12Swapchain::initialize(HWND hwnd, uint32_t width, uint32_t height) {
             return false;
         }
         owns_sdl_ = true;
+        // Apply high-contrast Mendoza x GTA VI window/taskbar icon (64x64 RGBA)
+        if (SDL_Surface* icon_surf = SDL_CreateSurfaceFrom(
+                mendoza::kMendozaIconWidth,
+                mendoza::kMendozaIconHeight,
+                SDL_PIXELFORMAT_RGBA32,
+                const_cast<uint8_t*>(mendoza::kMendozaIconRgba),
+                mendoza::kMendozaIconWidth * 4)) {
+            SDL_SetWindowIcon(sdl_window_, icon_surf);
+            SDL_DestroySurface(icon_surf);
+        }
         SDL_ShowWindow(sdl_window_);
         SDL_RaiseWindow(sdl_window_);
 
@@ -371,7 +382,15 @@ void Dx12Swapchain::wait_all_frames() {
         if (completed == UINT64_MAX) return;
         if (completed < val) {
             if (SUCCEEDED(fence_->SetEventOnCompletion(val, fence_event_))) {
-                WaitForSingleObject(fence_event_, 5000);
+                const DWORD wr = WaitForSingleObject(fence_event_, 5000);
+                const uint64_t post = fence_->GetCompletedValue();
+                if (wr != WAIT_OBJECT_0 || post < val) {
+                    spdlog::warn("[Dx12Swapchain] wait_all_frames wait={} completed={} target={}",
+                                 static_cast<uint32_t>(wr), post, val);
+                    if (post == UINT64_MAX && ctx.device) {
+                        Dx12ContextManager::instance().dump_dred_report(ctx.device->GetDeviceRemovedReason());
+                    }
+                }
             }
         }
     }
@@ -379,6 +398,10 @@ void Dx12Swapchain::wait_all_frames() {
 
 void Dx12Swapchain::resize(uint32_t width, uint32_t height) {
     if (!valid_ || !swapchain_ || width == 0 || height == 0) return;
+    if (Dx12ContextManager::instance().device_lost_count() > 0u) {
+        valid_ = false;
+        return;
+    }
     if (width == width_ && height == height_) return;
 
     wait_all_frames();
@@ -442,9 +465,49 @@ bool Dx12Swapchain::ensure_readback_buffer(uint32_t width, uint32_t height) {
     return true;
 }
 
+void Dx12Swapchain::pump_hwnd_messages_if_owner(HWND hwnd) {
+    if (!hwnd) return;
+    DWORD owner_tid = GetWindowThreadProcessId(hwnd, nullptr);
+    if (owner_tid != GetCurrentThreadId()) return;
+    MSG msg{};
+    while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+        if (msg.message == WM_QUIT) {
+            Dx12Swapchain::instance().request_quit();
+        }
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+}
+
+DWORD Dx12Swapchain::wait_event_pumping_hwnd(HANDLE ev, HWND hwnd, DWORD timeout_ms) {
+    if (!ev) return WAIT_FAILED;
+    if (!hwnd || GetWindowThreadProcessId(hwnd, nullptr) != GetCurrentThreadId()) {
+        return WaitForSingleObject(ev, timeout_ms);
+    }
+    const uint64_t t0 = GetTickCount64();
+    while (true) {
+        const uint64_t elapsed = GetTickCount64() - t0;
+        if (elapsed >= timeout_ms) {
+            pump_hwnd_messages_if_owner(hwnd);
+            return (WaitForSingleObject(ev, 0) == WAIT_OBJECT_0) ? WAIT_OBJECT_0 : WAIT_TIMEOUT;
+        }
+        const DWORD rem = static_cast<DWORD>(timeout_ms - elapsed);
+        const DWORD slice = (rem < 16u) ? rem : 16u;
+        const DWORD wr = MsgWaitForMultipleObjects(1, &ev, FALSE, slice, QS_ALLINPUT);
+        if (wr == WAIT_OBJECT_0) {
+            return WAIT_OBJECT_0;
+        }
+        pump_hwnd_messages_if_owner(hwnd);
+        if (WaitForSingleObject(ev, 0) == WAIT_OBJECT_0) {
+            return WAIT_OBJECT_0;
+        }
+    }
+}
+
 ID3D12GraphicsCommandList* Dx12Swapchain::begin_frame(uint32_t& out_frame_idx,
                                                       D3D12_CPU_DESCRIPTOR_HANDLE& out_rtv,
                                                       ID3D12Resource*& out_backbuffer) {
+    pump_hwnd_messages_if_owner(hwnd_);
     if (!valid_ || !swapchain_) return nullptr;
 
     const uint32_t idx = swapchain_->GetCurrentBackBufferIndex();
@@ -463,7 +526,23 @@ ID3D12GraphicsCommandList* Dx12Swapchain::begin_frame(uint32_t& out_frame_idx,
         }
         if (completed < wait_val) {
             if (SUCCEEDED(fence_->SetEventOnCompletion(wait_val, fence_event_))) {
-                WaitForSingleObject(fence_event_, 5000);
+                const DWORD wr = wait_event_pumping_hwnd(fence_event_, hwnd_, 5000);
+                const uint64_t post = fence_->GetCompletedValue();
+                if (post == UINT64_MAX) {
+                    const Dx12Context& ctx = Dx12ContextManager::instance().ctx();
+                    Dx12ContextManager::instance().dump_dred_report(
+                        ctx.device ? ctx.device->GetDeviceRemovedReason() : DXGI_ERROR_DEVICE_REMOVED);
+                    valid_ = false;
+                    return nullptr;
+                }
+                if (wr != WAIT_OBJECT_0 || post < wait_val) {
+                    static uint32_t s_begin_timeout_logs = 0u;
+                    if (++s_begin_timeout_logs <= 20u) {
+                        spdlog::warn("[Dx12Swapchain] begin_frame slot={} wait={} completed={} target={} — skipping frame to protect in-flight allocator",
+                                     idx, static_cast<uint32_t>(wr), post, wait_val);
+                    }
+                    return nullptr;
+                }
             }
         }
     }
@@ -494,7 +573,8 @@ ID3D12GraphicsCommandList* Dx12Swapchain::begin_frame(uint32_t& out_frame_idx,
 
 bool Dx12Swapchain::finalize_readback_and_write_png(uint64_t frame_num,
                                                     const char* source_tag,
-                                                    VerifyCaptureMetrics& m) {
+                                                    VerifyCaptureMetrics& m,
+                                                    const char* custom_png_path) {
     if (!readback_buf_ || readback_w_ == 0 || readback_h_ == 0) return false;
 
     void* mapped = nullptr;
@@ -567,18 +647,26 @@ bool Dx12Swapchain::finalize_readback_and_write_png(uint64_t frame_num,
         m.bbox_y1 = max_y;
     }
 
-    std::filesystem::path log_dir("logs");
-    char env_log_dir[MAX_PATH]{};
-    if (GetEnvironmentVariableA("MENDOZA_LOG_DIR", env_log_dir, MAX_PATH) > 0 && env_log_dir[0] != '\0') {
-        log_dir = std::filesystem::path(env_log_dir);
-    }
     std::error_code dir_ec;
-    std::filesystem::create_directories(log_dir, dir_ec);
+    std::filesystem::path full_png;
+    if (custom_png_path && custom_png_path[0] != '\0') {
+        full_png = std::filesystem::path(custom_png_path);
+        if (full_png.has_parent_path()) {
+            std::filesystem::create_directories(full_png.parent_path(), dir_ec);
+        }
+    } else {
+        std::filesystem::path log_dir("logs");
+        char env_log_dir[MAX_PATH]{};
+        if (GetEnvironmentVariableA("MENDOZA_LOG_DIR", env_log_dir, MAX_PATH) > 0 && env_log_dir[0] != '\0') {
+            log_dir = std::filesystem::path(env_log_dir);
+        }
+        std::filesystem::create_directories(log_dir, dir_ec);
 
-    char name_buf[64];
-    std::snprintf(name_buf, sizeof(name_buf), "verify_frame_%06llu.png",
-                  static_cast<unsigned long long>(frame_num));
-    const std::filesystem::path full_png = log_dir / name_buf;
+        char name_buf[64];
+        std::snprintf(name_buf, sizeof(name_buf), "verify_frame_%06llu.png",
+                      static_cast<unsigned long long>(frame_num));
+        full_png = log_dir / name_buf;
+    }
     m.png_path = full_png.string();
 
     const bool png_ok = write_rgba8_png(m.png_path, pixels, readback_w_, readback_h_, readback_pitch_);
@@ -609,7 +697,8 @@ bool Dx12Swapchain::end_frame_and_present(uint32_t frame_idx,
                                           bool capture_verify_png,
                                           uint64_t present_frame_number,
                                           const char* source_tag,
-                                          VerifyCaptureMetrics* out_metrics) {
+                                          VerifyCaptureMetrics* out_metrics,
+                                          const char* custom_png_path) {
     if (!valid_ || !swapchain_ || frame_idx >= kBackBufferCount) return false;
 
     ID3D12Resource* bb = backbuffers_[frame_idx];
@@ -661,8 +750,18 @@ bool Dx12Swapchain::end_frame_and_present(uint32_t frame_idx,
 
     HRESULT hr = cmd_list_->Close();
     if (FAILED(hr)) {
-        spdlog::error("[Dx12Swapchain] CommandList::Close failed: 0x{:08X}",
-                      static_cast<uint32_t>(hr));
+        static uint32_t s_close_err_logs = 0u;
+        if (++s_close_err_logs <= 3u) {
+            spdlog::error("[Dx12Swapchain] CommandList::Close failed: 0x{:08X}",
+                          static_cast<uint32_t>(hr));
+        }
+        if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET ||
+            Dx12ContextManager::instance().device_lost_count() > 0u) {
+            const Dx12Context& ctx_err = Dx12ContextManager::instance().ctx();
+            Dx12ContextManager::instance().dump_dred_report(
+                ctx_err.device ? ctx_err.device->GetDeviceRemovedReason() : hr);
+            valid_ = false;
+        }
         return false;
     }
 
@@ -675,9 +774,13 @@ bool Dx12Swapchain::end_frame_and_present(uint32_t frame_idx,
     const UINT present_flags = (sync_interval == 0 && allow_tearing_) ? DXGI_PRESENT_ALLOW_TEARING : 0;
     hr = swapchain_->Present(sync_interval, present_flags);
     if (FAILED(hr)) {
-        spdlog::error("[Dx12Swapchain] IDXGISwapChain4::Present failed: 0x{:08X}",
-                      static_cast<uint32_t>(hr));
+        static uint32_t s_present_err_logs = 0u;
+        if (++s_present_err_logs <= 3u) {
+            spdlog::error("[Dx12Swapchain] IDXGISwapChain4::Present failed: 0x{:08X}",
+                          static_cast<uint32_t>(hr));
+        }
         if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
+            valid_ = false;
             Dx12ContextManager::instance().dump_dred_report(
                 ctx.device ? ctx.device->GetDeviceRemovedReason() : hr);
         }
@@ -689,20 +792,36 @@ bool Dx12Swapchain::end_frame_and_present(uint32_t frame_idx,
     frame_fences_[frame_idx] = signal_val;
 
     if (did_readback) {
-        const uint64_t completed = fence_->GetCompletedValue();
+        uint64_t completed = fence_->GetCompletedValue();
         if (completed == UINT64_MAX) {
+            valid_ = false;
             Dx12ContextManager::instance().dump_dred_report(
                 ctx.device ? ctx.device->GetDeviceRemovedReason() : DXGI_ERROR_DEVICE_REMOVED);
             return false;
         }
-        if (completed < signal_val) {
+        bool readback_ready = (completed >= signal_val);
+        if (!readback_ready) {
             if (SUCCEEDED(fence_->SetEventOnCompletion(signal_val, fence_event_))) {
-                WaitForSingleObject(fence_event_, 5000);
+                const DWORD wr = wait_event_pumping_hwnd(fence_event_, hwnd_, 5000);
+                completed = fence_->GetCompletedValue();
+                if (completed == UINT64_MAX) {
+                    valid_ = false;
+                    Dx12ContextManager::instance().dump_dred_report(
+                        ctx.device ? ctx.device->GetDeviceRemovedReason() : DXGI_ERROR_DEVICE_REMOVED);
+                    return false;
+                }
+                readback_ready = (wr == WAIT_OBJECT_0 && completed >= signal_val);
             }
         }
-        VerifyCaptureMetrics metrics{};
-        if (finalize_readback_and_write_png(present_frame_number, source_tag, metrics) && out_metrics) {
-            *out_metrics = metrics;
+        if (!readback_ready) {
+            spdlog::warn("[Dx12Swapchain] Readback fence timeout (frame={} completed={} < signal={}) — skipping stale PNG write ({})",
+                         present_frame_number, completed, signal_val,
+                         custom_png_path ? custom_png_path : source_tag);
+        } else {
+            VerifyCaptureMetrics metrics{};
+            if (finalize_readback_and_write_png(present_frame_number, source_tag, metrics, custom_png_path) && out_metrics) {
+                *out_metrics = metrics;
+            }
         }
     }
 

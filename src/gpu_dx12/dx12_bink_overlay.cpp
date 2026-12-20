@@ -8,12 +8,16 @@
 #include "dx12_context.h"
 #include "dx12_framedump.h"
 #include "dx12_memory.h"
+#include "dx12_pipeline.h"
+#include "dx12_precompile_ui.h"
 #include "dx12_resource_tracker.h"
 #include "dx12_stage_inspector.h"
 #include "dx12_swapchain.h"
 #include "audio/bink_video_bridge.h"
+#include "audio/xaudio2_shim.h"
 #include "diagnostics/renderdoc_bridge.h"
 #include "input/input_bridge.h"
+#include "os_vfs/xgameruntime_shim.h"
 
 #include <SDL3/SDL.h>
 #include <imgui.h>
@@ -23,8 +27,10 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 
 namespace mendoza::gpu {
 
@@ -404,7 +410,16 @@ bool Dx12BinkOverlay::initialize() {
     const Dx12Context& ctx = Dx12ContextManager::instance().ctx();
 
     show_overlay_ = env_flag("MENDOZA_OVERLAY", true);
-    verify_enabled_ = env_flag("MENDOZA_VERIFY_BACKBUFFER", true);
+    verify_enabled_          = env_flag("MENDOZA_VERIFY_BACKBUFFER", true);
+    precompile_gate_enabled_ = env_flag("MENDOZA_PRECOMPILE_GATE", true);
+    if (const char* v = std::getenv("MENDOZA_PRECOMPILE_GATE_MAX_SEC"); v && *v) {
+        const unsigned long parsed = std::strtoul(v, nullptr, 10);
+        if (parsed >= 10u) precompile_gate_max_sec_ = static_cast<uint32_t>(parsed);
+    }
+    if (const char* v = std::getenv("MENDOZA_PRECOMPILE_CAPTURE_SEC"); v && *v) {
+        const unsigned long parsed = std::strtoul(v, nullptr, 10);
+        if (parsed >= 10u) precompile_capture_sec_ = static_cast<uint32_t>(parsed);
+    }
     sync_interval_ = env_flag("MENDOZA_VSYNC", true) ? 1u : 0u;
     bink_mode_.store(static_cast<uint8_t>(bink_overlay_mode_from_env()), std::memory_order_relaxed);
     spdlog::info("[Dx12BinkOverlay] BinkOverlayMode inicial -> {} (env MENDOZA_BINK_OVERLAY_MODE, F2 rota)",
@@ -457,6 +472,9 @@ bool Dx12BinkOverlay::initialize() {
     init_info.SrvDescriptorHeap = srv_heap_;
     init_info.SrvDescriptorAllocFn = &imgui_alloc_srv_cb;
     init_info.SrvDescriptorFreeFn = &imgui_free_srv_cb;
+
+    // R3 Bloque 3.1: load Segoe UI Bold (19 px) & Regular (15.5 px) BEFORE ImGui_ImplDX12_Init().
+    Dx12PrecompileUI::instance().load_fonts();
 
     if (ImGui_ImplDX12_Init(&init_info)) {
         imgui_ready_ = true;
@@ -754,7 +772,12 @@ bool Dx12BinkOverlay::render_and_present(uint64_t present_frame,
                                          bool& out_guest_blitted,
                                          uint32_t& out_bink_w,
                                          uint32_t& out_bink_h) {
+    auto& sc = Dx12Swapchain::instance();
+    // R3c.1 Bloque 1: Always pump Win32 + SDL3 messages before any early return so clicks/close never freeze.
+    Dx12Swapchain::pump_hwnd_messages_if_owner(sc.hwnd());
+
     if (!initialized_ && !initialize()) {
+        pump_sdl_events(present_frame);
         out_bink_active = false;
         out_guest_blitted = false;
         out_bink_w = 0;
@@ -763,6 +786,15 @@ bool Dx12BinkOverlay::render_and_present(uint64_t present_frame,
     }
 
     pump_sdl_events(present_frame);
+
+    if (Dx12ContextManager::instance().device_lost_count() > 0u || !sc.is_valid()) {
+        Sleep(16);
+        out_bink_active = false;
+        out_guest_blitted = false;
+        out_bink_w = 0;
+        out_bink_h = 0;
+        return false;
+    }
 
     const double xinput_ms =
         static_cast<double>(mendoza::input::InputBridge::instance().last_poll_total_us()) * 1e-3;
@@ -774,7 +806,6 @@ bool Dx12BinkOverlay::render_and_present(uint64_t present_frame,
     const double exec_ops_ms   = static_cast<double>(exec_sub.ops_us) * 1e-3;
     double bink_upload_ms = 0.0;
 
-    auto& sc = Dx12Swapchain::instance();
     uint32_t frame_idx = 0;
     D3D12_CPU_DESCRIPTOR_HANDLE rtv{};
     ID3D12Resource* bb = nullptr;
@@ -867,7 +898,20 @@ bool Dx12BinkOverlay::render_and_present(uint64_t present_frame,
             guest_blitted = si.render_view(cmd, sc.width(), sc.height());
         } else if (guest_present_va != 0) {
             guest_blitted = try_blit_guest_present(cmd, frame_idx, guest_present_va, sc.width(), sc.height(), dx12_draws);
+            // R3c.1 Bloque 2: NEVER overwrite loading backdrop reference with black fade (dx12_draws <= 2)
+            // or a 3D frame (dx12_draws >= 500).
+            if (guest_blitted && world3d_frames_seen_ == 0u && dx12_draws > 2u && dx12_draws < 500u) {
+                last_valid_loading_guest_va_ = guest_present_va;
+            }
         }
+    }
+
+    // R3c.1 Bloque 2: Snapshot the real pre-3D loading screen (Bink2 Art Deco 2560x1440 or guest UI/loading)
+    // into a dedicated GPU texture BEFORE ImGui HUD is drawn, strictly forbidding dx12_draws <= 2 or >= 500.
+    if (bb && world3d_frames_seen_ == 0u && dx12_draws < 500u &&
+        (bink_drawn || (guest_blitted && dx12_draws > 2u))) {
+        capture_loading_backdrop_snapshot(cmd, bb);
+        loading_snapshot_draws_ = bink_drawn ? 100u : dx12_draws;
     }
 
     const bool bink_just_changed = (bink_drawn != last_bink_active_);
@@ -898,6 +942,7 @@ bool Dx12BinkOverlay::render_and_present(uint64_t present_frame,
     st.bink_suppressed_h     = bink_suppressed_h_;
     st.bink_active = bink_drawn;
     st.guest_blitted = guest_blitted;
+    st.in_3d_world = (!bink_drawn && (world3d_frames_seen_ > 0u || dx12_draws >= 500u));
     st.iat_hooks = iat_hooks_.load(std::memory_order_relaxed);
     st.vram_budget_mb = vram_budget_mb_.load(std::memory_order_relaxed);
 
@@ -1013,7 +1058,380 @@ bool Dx12BinkOverlay::render_and_present(uint64_t present_frame,
     return presented;
 }
 
+namespace {
+
+// Safely toggles the engine's native Xbox suspend-pause flag for its 30s render-thread watchdog
+// (game_scarlett_master.exe+0x2215B50 checks byte [base+0x71B6330], reset flag [base+0x71B6331]).
+// Without this, holding PresentX >30s in Mode A triggers an intentional null-write crash (0x4D8BD421).
+bool probe_watchdog_signature(uintptr_t base) noexcept {
+    static constexpr uint8_t kSig[9] = {0x8A, 0x0D, 0xDA, 0x07, 0xFA, 0x04, 0xF6, 0xC1, 0x01};
+    __try {
+        const auto* p = reinterpret_cast<const uint8_t*>(base + 0x2215B50ULL);
+        return std::memcmp(p, kSig, sizeof(kSig)) == 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+class ScopedGameWatchdogPause {
+public:
+    ScopedGameWatchdogPause() noexcept {
+        HMODULE exe = GetModuleHandleW(nullptr);
+        if (!exe) return;
+        const auto base = reinterpret_cast<uintptr_t>(exe);
+        if (!probe_watchdog_signature(base)) return;
+        pause_flag_ = reinterpret_cast<volatile uint8_t*>(base + 0x71B6330ULL);
+        reset_flag_ = reinterpret_cast<volatile uint8_t*>(base + 0x71B6331ULL);
+        prev_val_   = *pause_flag_;
+        *pause_flag_ = 1u;
+        active_ = true;
+        spdlog::info("[PrecompileGate] Game 30s watchdog paused safely (flag=0x{:016X} prev={})",
+                     static_cast<uint64_t>(base + 0x71B6330ULL), static_cast<unsigned>(prev_val_));
+    }
+    ~ScopedGameWatchdogPause() noexcept {
+        if (!active_) return;
+        *reset_flag_ = 1u;
+        *pause_flag_ = prev_val_;
+        spdlog::info("[PrecompileGate] Game 30s watchdog resumed (timer reset, restored={})",
+                     static_cast<unsigned>(prev_val_));
+    }
+    ScopedGameWatchdogPause(const ScopedGameWatchdogPause&) = delete;
+    ScopedGameWatchdogPause& operator=(const ScopedGameWatchdogPause&) = delete;
+
+private:
+    volatile uint8_t* pause_flag_ = nullptr;
+    volatile uint8_t* reset_flag_ = nullptr;
+    uint8_t           prev_val_   = 0u;
+    bool              active_     = false;
+};
+
+} // namespace
+
+void Dx12BinkOverlay::run_precompile_gate_if_needed(uint64_t present_frame,
+                                                    double fps,
+                                                    uint32_t draws,
+                                                    uint32_t dx12_draws,
+                                                    uint64_t guest_present_va,
+                                                    uint64_t invalid_guest_descs) {
+    if (!initialized_ || !precompile_gate_enabled_) return;
+    // Strict Gate 1 lock: NEVER trigger during Bink2 4K intro (3840x2160) or Onboarding.
+    if (mendoza::bink::is_bink_video_active()) return;
+    const bool post_onboarding = mendoza::os::has_post_onboarding_gamesave();
+    // R3c.1: Wait until the actual post-Terms loading screen (#20202C, dx12_draws in 4..20)
+    // is active for at least 3 consecutive frames before latching ModeA, so we NEVER pop up
+    // over the Terms of Service screen (dx12_draws ~42) and instead loop the real loading screen.
+    if (post_onboarding && world3d_frames_seen_ == 0u && dx12_draws >= 4u && dx12_draws <= 20u) {
+        ++loading_screen_frames_seen_;
+    } else if (!post_onboarding) {
+        loading_screen_frames_seen_ = 0u;
+    }
+    const bool in_loading_screen = post_onboarding && (loading_screen_frames_seen_ >= 3u);
+    const bool in_loading_or_3d = in_loading_screen || (dx12_draws >= 500u) || (world3d_frames_seen_ > 0u);
+    if (!in_loading_or_3d) return;
+
+    // R3b Bloque 4: Never mute audio outside Mode A. Guarantee unmuted state outside the gate.
+    auto& pipe = Dx12PipelineManager::instance();
+    auto snap = pipe.precompile_progress();
+
+    // R3c Bloque 2: Strict ONE-SHOT Mode A per session. Once Mode A has run (drained or timed out),
+    // NEVER re-block PresentX or re-mute audio; any late PSOs compile asynchronously in Mode B.
+    if (mode_a_completed_) {
+        return;
+    }
+
+    // R3c.1 Bloque 2: Trigger proactive manifest prewarm IMMEDIATELY upon entering post-onboarding loading
+    // BEFORE checking pending_total < kModeABurstThreshold, so ModeA runs right after confirming Terms
+    // instead of waiting 30s for the first black 3D frame.
+    if (post_onboarding && !post_onboarding_prewarm_done_) {
+        post_onboarding_prewarm_done_ = true;
+        pipe.trigger_proactive_prewarm_from_manifest();
+        snap = pipe.precompile_progress();
+    }
+
+    constexpr uint64_t kModeABurstThreshold = 10u;
+    if (snap.pending_total < kModeABurstThreshold) {
+        return;
+    }
+
+    auto& sc = Dx12Swapchain::instance();
+    if (!sc.is_valid()) return;
+
+    if (ID3D12Device* dev = Dx12ContextManager::instance().ctx().device) {
+        const HRESULT dr = dev->GetDeviceRemovedReason();
+        if (FAILED(dr)) {
+            spdlog::error("[PrecompileGate] ModeA aborted before ENTER: device already removed (hr=0x{:08X})",
+                          static_cast<uint32_t>(dr));
+            Dx12ContextManager::instance().dump_dred_report(dr);
+            return;
+        }
+    }
+
+    // R3b Bloque 1/2: Pull in any newly registered manifest PSOs before entering Mode A.
+    pipe.trigger_proactive_prewarm_from_manifest();
+    snap = pipe.precompile_progress();
+
+    ScopedGameWatchdogPause wdog_pause;
+    struct ScopedLoadingAudioMute {
+        std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+        ScopedLoadingAudioMute() {
+            mendoza::audio::set_loading_audio_mute(true);
+        }
+        ~ScopedLoadingAudioMute() {
+            mendoza::audio::set_loading_audio_mute(false);
+            const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            spdlog::info("[PrecompileGate] ModeA audio unmuted immediately (muted_for={:.1f}s)", s);
+        }
+    } audio_mute_guard;
+    struct ScopedLoadingGateTurbo {
+        Dx12PipelineManager& pm;
+        bool armed = false;
+        explicit ScopedLoadingGateTurbo(Dx12PipelineManager& p) : pm(p) {}
+        void arm() {
+            if (!armed) {
+                armed = true;
+                pm.set_loading_gate_turbo(true);
+            }
+        }
+        ~ScopedLoadingGateTurbo() {
+            if (armed) {
+                pm.set_loading_gate_turbo(false);
+            }
+        }
+    } turbo_guard(pipe);
+
+    const auto gate_t0 = std::chrono::steady_clock::now();
+    auto last_log_tp   = gate_t0;
+    auto last_cap_tp   = gate_t0 - std::chrono::seconds(precompile_capture_sec_);
+    bool took_initial_cap = false;
+
+    const uint64_t base_done = snap.completed_jobs;
+    const uint64_t base_fb   = snap.fallback_uses;
+    uint64_t peak_total      = snap.pending_total;
+
+    std::string cap_dir;
+    if (const char* env_cd = std::getenv("MENDOZA_PRECOMPILE_CAPTURE_DIR"); env_cd && *env_cd) {
+        cap_dir = env_cd;
+        std::error_code ec;
+        std::filesystem::create_directories(cap_dir, ec);
+    }
+
+    spdlog::info(
+        "[PrecompileGate] ModeA ENTER frame={} post_onb={} w3d_f={} dx12_draws={} pending={} (dxil={} var={}) max_sec={} cap_dir={}",
+        present_frame, post_onboarding ? 1 : 0, world3d_frames_seen_, dx12_draws,
+        snap.pending_total, snap.pending_dxil_jobs, snap.pending_variant_jobs,
+        precompile_gate_max_sec_, cap_dir.empty() ? "<none>" : cap_dir);
+
+    uint32_t tick_idx = 0;
+    bool timed_out = false;
+    double zero_since_s = -1.0;
+    constexpr double kZeroStabilizationSec = 0.8;
+    while (true) {
+        const auto tick_t0 = std::chrono::steady_clock::now();
+        const double elapsed_s = std::chrono::duration<double>(tick_t0 - gate_t0).count();
+
+        // Pump native Win32 messages explicitly + SDL3 events to guarantee 0 Window Ghosting
+        // and keep Steam Link / ImGui / resize / close responsive.
+        MSG msg{};
+        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        pump_sdl_events(present_frame);
+        if (sc.quit_requested() || Dx12ContextManager::instance().device_lost_count() > 0u) {
+            spdlog::warn("[PrecompileGate] ModeA interrupted (quit={} device_lost={}) after {:.1f}s",
+                         sc.quit_requested() ? 1 : 0,
+                         Dx12ContextManager::instance().device_lost_count(), elapsed_s);
+            break;
+        }
+
+        snap = pipe.precompile_progress();
+        const uint64_t delta_done = (snap.completed_jobs >= base_done)
+            ? (snap.completed_jobs - base_done) : 0u;
+        const uint64_t needed = delta_done + snap.pending_total;
+        if (needed > peak_total) peak_total = needed;
+
+        if (elapsed_s >= static_cast<double>(precompile_gate_max_sec_)) {
+            timed_out = true;
+        }
+
+        if (snap.pending_total == 0u) {
+            if (zero_since_s < 0.0) {
+                zero_since_s = elapsed_s;
+            }
+        } else {
+            zero_since_s = -1.0;
+        }
+        const bool zero_stable_ok = (zero_since_s >= 0.0) &&
+                                    ((elapsed_s - zero_since_s) >= kZeroStabilizationSec);
+        const bool exiting_now = (zero_stable_ok && tick_idx >= 1u) || timed_out;
+
+        // Decide periodic screenshot capture (initial right after first presented frame, every precompile_capture_sec_, and final).
+        bool do_cap = false;
+        std::string cap_path;
+        if (!cap_dir.empty()) {
+            const double since_cap = std::chrono::duration<double>(tick_t0 - last_cap_tp).count();
+            if ((!took_initial_cap && tick_idx >= 1u) ||
+                (took_initial_cap && since_cap >= static_cast<double>(precompile_capture_sec_)) ||
+                exiting_now) {
+                do_cap = true;
+                char fname[96]{};
+                std::snprintf(fname, sizeof(fname), "cold_progress_%03u_f%llu_%us.png",
+                              precompile_capture_seq_ + 1u,
+                              static_cast<unsigned long long>(present_frame),
+                              static_cast<unsigned>(elapsed_s));
+                cap_path = (std::filesystem::path(cap_dir) / fname).string();
+            }
+        }
+
+        const auto t_sub0 = std::chrono::steady_clock::now();
+        uint32_t frame_idx = 0;
+        D3D12_CPU_DESCRIPTOR_HANDLE rtv{};
+        ID3D12Resource* bb = nullptr;
+        ID3D12GraphicsCommandList* cmd = sc.begin_frame(frame_idx, rtv, bb);
+        const auto t_sub1 = std::chrono::steady_clock::now();
+        auto t_sub2 = t_sub1;
+        auto t_sub3 = t_sub1;
+        auto t_sub4 = t_sub1;
+        bool frame_presented = false;
+        if (cmd) {
+            const float bg_col[4] = {0.043f, 0.024f, 0.094f, 1.0f};
+            cmd->ClearRenderTargetView(rtv, bg_col, 0, nullptr);
+            // R3c Bloque 3: Use dedicated GPU snapshot of the real pre-3D loading screen.
+            // NEVER sample a 3D frame (dx12_draws >= 500) as loading backdrop; if no valid
+            // pre-3D snapshot exists, fall back cleanly to the Vice City synthetic backdrop.
+            bool guest_blitted = false;
+            if (loading_snapshot_valid_) {
+                guest_blitted = try_blit_loading_snapshot(cmd, sc.width(), sc.height());
+            } else if (last_valid_loading_guest_va_ != 0u && dx12_draws < 500u) {
+                guest_blitted = try_blit_guest_present(cmd, frame_idx, last_valid_loading_guest_va_,
+                                                       sc.width(), sc.height(), dx12_draws);
+            }
+
+            const auto pstats = pipe.stats();
+            PresentOverlayStats st{};
+            st.frame_count         = present_frame;
+            st.fps                 = fps;
+            st.draws               = draws;
+            st.dx12_draws          = dx12_draws;
+            st.dxil_ok             = static_cast<uint32_t>(pstats.dxil_ok);
+            st.dx12_pso            = static_cast<uint32_t>(pstats.pso_gfx_ready + pstats.pso_cs_ready);
+            st.invalid_guest_descs = invalid_guest_descs;
+            st.bink_mode           = static_cast<uint8_t>(bink_mode());
+            st.bink_active         = false;
+            st.guest_blitted       = guest_blitted;
+            st.in_3d_world         = true;
+            st.iat_hooks           = iat_hooks_.load(std::memory_order_relaxed);
+            st.vram_budget_mb      = vram_budget_mb_.load(std::memory_order_relaxed);
+
+            PrecompileUiRenderState ui{};
+            ui.mode                  = PrecompileUiMode::BlockingGateA;
+            ui.snap                  = snap;
+            ui.display_total         = (std::max<uint64_t>)(peak_total, 1u);
+            ui.display_done          = (snap.pending_total >= ui.display_total)
+                ? 0u : (ui.display_total - snap.pending_total);
+            ui.display_fallbacks     = (snap.fallback_uses >= base_fb) ? (snap.fallback_uses - base_fb) : 0u;
+            ui.elapsed_sec           = elapsed_s;
+            ui.alpha_scale           = 1.0f;
+            ui.draw_loading_backdrop = !guest_blitted ||
+                (!loading_snapshot_valid_ || loading_snapshot_draws_ <= 14u);
+
+            draw_imgui_hud(st, &ui);
+            t_sub2 = std::chrono::steady_clock::now();
+            if (imgui_ready_) {
+                if (ImDrawData* draw_data = ImGui::GetDrawData()) {
+                    if (tick_idx == 0u && draw_data->Textures) {
+                        uint32_t pending_tex_updates = 0u;
+                        for (ImTextureData* tex : *draw_data->Textures) {
+                            if (tex && tex->Status != ImTextureStatus_OK) {
+                                ++pending_tex_updates;
+                            }
+                        }
+                        if (pending_tex_updates > 0u) {
+                            spdlog::warn("[PrecompileGate] ModeA tick 0 has {} ImGui texture(s) pending upload",
+                                         pending_tex_updates);
+                        }
+                    }
+                    ID3D12DescriptorHeap* heaps[1] = { srv_heap_ };
+                    cmd->SetDescriptorHeaps(1, heaps);
+                    ImGui_ImplDX12_RenderDrawData(draw_data, cmd);
+                }
+            }
+            t_sub3 = std::chrono::steady_clock::now();
+
+            frame_presented = sc.end_frame_and_present(frame_idx, 1u, do_cap, present_frame, "precompile_gate",
+                                                       nullptr, do_cap ? cap_path.c_str() : nullptr);
+            t_sub4 = std::chrono::steady_clock::now();
+            if (do_cap && frame_presented) {
+                std::error_code cap_ec;
+                if (std::filesystem::exists(cap_path, cap_ec) && !cap_ec) {
+                    ++precompile_capture_seq_;
+                    took_initial_cap = true;
+                    last_cap_tp = tick_t0;
+                }
+            }
+        }
+
+        // R3 Bloque 4: Wait for tick 0 GPU completion (flushes frame N-1 + displays loading screen & popup)
+        // BEFORE arming Turbo workers so the Vice City loading screen & card are visibly on screen first.
+        if (tick_idx == 0u && frame_presented) {
+            const auto t_drain0 = std::chrono::steady_clock::now();
+            sc.wait_all_frames();
+            const auto t_wake0 = std::chrono::steady_clock::now();
+            turbo_guard.arm();
+            pipe.wake_workers_for_gate();
+            const auto t_wake1 = std::chrono::steady_clock::now();
+            auto ms = [](auto a, auto b) {
+                return std::chrono::duration<double, std::milli>(b - a).count();
+            };
+            spdlog::info(
+                "[PrecompileGate] ModeA first_frame={:.1f}ms (begin={:.1f} imgui={:.1f} render_dd={:.1f} present={:.1f} drain={:.1f} wake={:.1f})",
+                ms(gate_t0, t_wake1), ms(t_sub0, t_sub1), ms(t_sub1, t_sub2),
+                ms(t_sub2, t_sub3), ms(t_sub3, t_sub4), ms(t_drain0, t_wake0), ms(t_wake0, t_wake1));
+        } else if (tick_idx == 0u) {
+            turbo_guard.arm();
+            pipe.wake_workers_for_gate();
+        }
+
+        if (std::chrono::duration<double>(tick_t0 - last_log_tp).count() >= 15.0) {
+            last_log_tp = tick_t0;
+            const uint64_t done_disp = (snap.pending_total >= peak_total) ? 0u : (peak_total - snap.pending_total);
+            const double pct = peak_total > 0u ? (100.0 * static_cast<double>(done_disp) / static_cast<double>(peak_total)) : 100.0;
+            spdlog::info(
+                "[PrecompileGate] ModeA progress elapsed={:.1f}s done={}/{} ({:.1f}%) pending={} (dxil={} var={}) active=st{}:0x{:016X} isa_blobs={}",
+                elapsed_s, done_disp, peak_total, pct,
+                snap.pending_total, snap.pending_dxil_jobs, snap.pending_variant_jobs,
+                static_cast<unsigned>(snap.active_stage), snap.active_hash,
+                snap.isa_persisted_blobs);
+            pipe.wake_workers_for_gate();
+        }
+
+        if (exiting_now) {
+            break;
+        }
+
+        ++tick_idx;
+        // Target ~30 FPS (~33 ms/tick) so CPU stays >98% free for DXC compilation workers.
+        const auto tick_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - tick_t0).count();
+        if (tick_ms < 33) {
+            Sleep(static_cast<DWORD>(33 - tick_ms));
+        }
+    }
+
+    const double total_elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - gate_t0).count();
+    spdlog::info(
+        "[PrecompileGate] ModeA EXIT frame={} elapsed={:.1f}s drained={} pending={} (cold={} cache={} var={}) timed_out={} isa_blobs={} w3d_f={}",
+        present_frame, total_elapsed, peak_total, snap.pending_total,
+        snap.pending_dxil_jobs, snap.pending_cache_jobs, snap.pending_variant_jobs,
+        timed_out ? 1 : 0, snap.isa_persisted_blobs, world3d_frames_seen_);
+
+    // R3c Bloque 2: Strict one-shot lock — never re-enter Mode A in this session.
+    mode_a_completed_ = true;
+    spdlog::info("[PrecompileGate] ModeA one-shot lock ENGAGED (mode_a_completed=1); switching permanently to ModeB");
+}
+
 void Dx12BinkOverlay::shutdown() {
+    mendoza::audio::set_loading_audio_mute(false);
     if (!initialized_) return;
 
     Dx12Swapchain::instance().wait_all_frames();
@@ -1024,11 +1442,17 @@ void Dx12BinkOverlay::shutdown() {
             ImGui_ImplSDL3_Shutdown();
         }
         ImGui::DestroyContext();
+        Dx12PrecompileUI::instance().reset_fonts();
         imgui_ready_ = false;
     }
 
     Dx12StageInspector::instance().shutdown();
     release_bink_textures();
+    safe_release(loading_backdrop_snapshot_);
+    loading_snapshot_valid_ = false;
+    loading_snapshot_w_ = 0;
+    loading_snapshot_h_ = 0;
+    loading_snapshot_fmt_ = DXGI_FORMAT_UNKNOWN;
     for (uint32_t i = 0; i < kSlotsInFlight; ++i) {
         safe_release(guest_blit_keepalive_[i]);
     }

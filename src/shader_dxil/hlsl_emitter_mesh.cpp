@@ -77,10 +77,13 @@ bool emit_hlsl_mesh_sm66(const IrProgram& ir, uint64_t shader_hash, HlslEmitResu
        << "    v[0] = sv_gidx;\n"
        << "    v[1] = sv_gtid.x;\n"
        << "    v[2] = sv_gtid.y;\n"
-       << "    v[3] = sv_dtid.x;\n"
-       << "    s[12] = sv_gid.x;\n"
-       << "    s[13] = sv_gid.y;\n"
-       << "    s[14] = sv_gid.z;\n";
+       << "    v[3] = sv_dtid.x;\n";
+    if (ir.num_vgprs > 5u) {
+        os << "    v[5] = (sv_gid.x << 7u);\n";
+    }
+    if (ir.num_sgprs > 3u) {
+        os << "    s[3] = (((sv_gidx >> 6u) & 0xFu) << 24u);\n";
+    }
 
     if (ir.blocks.size() == 1u) {
         for (const auto& inst : ir.blocks[0].insts) {
@@ -114,7 +117,7 @@ bool emit_hlsl_mesh_sm66(const IrProgram& ir, uint64_t shader_hash, HlslEmitResu
        << "    SetMeshOutputCounts(_final_v, _final_p);\n"
        << "    if (sv_gidx < _final_v) { _out_verts[sv_gidx] = _ms_vout; }\n"
        << "    if (sv_gidx < _final_p) {\n"
-       << "        uint _vmax = (_final_v > 0u) ? (_final_v - 1u) : 0u;\n"
+       << "        uint _vmax = select(_final_v > 0u, _final_v - 1u, 0u);\n"
        << "        _out_tris[sv_gidx] = min(_ms_prim, uint3(_vmax, _vmax, _vmax));\n"
        << "    }\n"
        << "}\n";

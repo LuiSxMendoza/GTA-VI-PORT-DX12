@@ -5,6 +5,7 @@
 #include "dx12_descriptors.h"
 
 #include "dx12_context.h"
+#include "dx12_pso_shared.h"
 
 #include <spdlog/spdlog.h>
 
@@ -265,15 +266,42 @@ bool make_srv_format_and_plane(DXGI_FORMAT res_fmt, DXGI_FORMAT view_fmt,
         }
         return true;
     }
+    if (res_fmt == DXGI_FORMAT_R8_TYPELESS && view_fmt == DXGI_FORMAT_A8_UNORM) {
+        // In native D3D12, A8_UNORM is not cast-compatible with R8_TYPELESS.
+        // View as R8_UNORM and let write_srv swizzle (0,0,0,R) to emulate A8_UNORM.
+        out_fmt = DXGI_FORMAT_R8_UNORM;
+        return true;
+    }
     if (!is_typeless_dxgi_format(res_fmt)) {
         // Concrete resource format: must match exactly
         out_fmt = res_fmt;
         return true;
     }
+    auto is_compatible_typeless_view = [](DXGI_FORMAT typeless, DXGI_FORMAT view) noexcept -> bool {
+        switch (typeless) {
+            case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+                return view == DXGI_FORMAT_R8G8B8A8_UNORM || view == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB ||
+                       view == DXGI_FORMAT_R8G8B8A8_UINT || view == DXGI_FORMAT_R8G8B8A8_SNORM ||
+                       view == DXGI_FORMAT_R8G8B8A8_SINT;
+            case DXGI_FORMAT_B8G8R8A8_TYPELESS:
+                return view == DXGI_FORMAT_B8G8R8A8_UNORM || view == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
+            case DXGI_FORMAT_BC1_TYPELESS:
+                return view == DXGI_FORMAT_BC1_UNORM || view == DXGI_FORMAT_BC1_UNORM_SRGB;
+            case DXGI_FORMAT_BC2_TYPELESS:
+                return view == DXGI_FORMAT_BC2_UNORM || view == DXGI_FORMAT_BC2_UNORM_SRGB;
+            case DXGI_FORMAT_BC3_TYPELESS:
+                return view == DXGI_FORMAT_BC3_UNORM || view == DXGI_FORMAT_BC3_UNORM_SRGB;
+            case DXGI_FORMAT_BC7_TYPELESS:
+                return view == DXGI_FORMAT_BC7_UNORM || view == DXGI_FORMAT_BC7_UNORM_SRGB;
+            default:
+                return true;
+        }
+    };
     DXGI_FORMAT chosen = (view_fmt != DXGI_FORMAT_UNKNOWN &&
                           !is_typeless_dxgi_format(view_fmt) &&
                           !is_depth_only_or_ds_format(view_fmt) &&
-                          !is_stencil_view_format(view_fmt))
+                          !is_stencil_view_format(view_fmt) &&
+                          is_compatible_typeless_view(res_fmt, view_fmt))
         ? view_fmt
         : default_concrete_for_typeless(res_fmt);
     if (is_typeless_dxgi_format(chosen) || is_depth_only_or_ds_format(chosen)) {
@@ -333,69 +361,11 @@ bool Dx12DescriptorManager::create_global_heaps(ID3D12Device10* dev) {
 }
 
 bool Dx12DescriptorManager::create_global_root_signature(ID3D12Device10* dev) {
-    // Global SM 6.6+ Root Signature (total cost: 32 + 4*2 + 2*2 = 44 DWORDs <= 64 DWORDs):
-    //   Param 0    : 32 Root Constants (b0, space0) — RDNA2 user-SGPRs + draw/indirect meta
-    //   Param 1..4 : 4 Root CBVs (b1..b4, space0)
-    //   Param 5    : Root SRV (t0, space0) — global bindless VA->heap_idx table
-    //   Param 6    : Root UAV (u0, space0) — indirect args / auxiliary output
-    D3D12_ROOT_PARAMETER1 params[7]{};
-
-    params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-    params[0].Constants.ShaderRegister = 0;
-    params[0].Constants.RegisterSpace = 0;
-    params[0].Constants.Num32BitValues = 32;
-    params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
-
-    for (UINT i = 0; i < 4; ++i) {
-        params[1 + i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
-        params[1 + i].Descriptor.ShaderRegister = 1 + i;
-        params[1 + i].Descriptor.RegisterSpace = 0;
-        params[1 + i].Descriptor.Flags = D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE;
-        params[1 + i].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
-    }
-
-    params[5].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
-    params[5].Descriptor.ShaderRegister = 0;
-    params[5].Descriptor.RegisterSpace = 0;
-    params[5].Descriptor.Flags = D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE;
-    params[5].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
-
-    params[6].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
-    params[6].Descriptor.ShaderRegister = 0;
-    params[6].Descriptor.RegisterSpace = 0;
-    params[6].Descriptor.Flags = D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE;
-    params[6].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
-
-    D3D12_VERSIONED_ROOT_SIGNATURE_DESC rs_desc{};
-    rs_desc.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
-    rs_desc.Desc_1_1.NumParameters = static_cast<UINT>(std::size(params));
-    rs_desc.Desc_1_1.pParameters = params;
-    rs_desc.Desc_1_1.NumStaticSamplers = 0;
-    rs_desc.Desc_1_1.pStaticSamplers = nullptr;
-    rs_desc.Desc_1_1.Flags =
-        D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED |
-        D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED;
-
-    ID3DBlob* sig_blob = nullptr;
-    ID3DBlob* err_blob = nullptr;
-    HRESULT hr = D3D12SerializeVersionedRootSignature(&rs_desc, &sig_blob, &err_blob);
-    if (FAILED(hr) || !sig_blob) {
-        const char* msg = (err_blob && err_blob->GetBufferPointer())
-            ? static_cast<const char*>(err_blob->GetBufferPointer()) : "<none>";
-        spdlog::error("[Dx12Descriptors] D3D12SerializeVersionedRootSignature failed (0x{:08X}): {}",
-                      static_cast<uint32_t>(hr), msg);
-        if (err_blob) err_blob->Release();
-        if (sig_blob) sig_blob->Release();
-        return false;
-    }
-
-    hr = dev->CreateRootSignature(0, sig_blob->GetBufferPointer(), sig_blob->GetBufferSize(),
-                                  IID_PPV_ARGS(&global_root_sig_));
-    sig_blob->Release();
-    if (err_blob) err_blob->Release();
+    std::string rs_err;
+    const HRESULT hr = pso_shared::create_global_bindless_root_signature(dev, &global_root_sig_, &rs_err);
     if (FAILED(hr) || !global_root_sig_) {
-        spdlog::error("[Dx12Descriptors] CreateRootSignature(GlobalBindless SM6.6) failed: 0x{:08X}",
-                      static_cast<uint32_t>(hr));
+        spdlog::error("[Dx12Descriptors] CreateRootSignature(GlobalBindless SM6.6) failed (0x{:08X}): {}",
+                      static_cast<uint32_t>(hr), rs_err.empty() ? "<none>" : rs_err);
         return false;
     }
     global_root_sig_->SetName(L"Mendoza_GlobalBindless_SM66_RootSig");
@@ -730,8 +700,8 @@ GuestDescKind Dx12DescriptorManager::write_srv(uint32_t slot, ID3D12Resource* na
             ? GuestDescKind::RawBuf : GuestDescKind::Null;
     }
 
-    // Only expose non-MS Texture2D as valid Texture2D<float4> SRV for HLSL bindless safety
-    if (rdesc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || rdesc.SampleDesc.Count > 1u) {
+    if (rdesc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
+        rdesc.SampleDesc.Count > 1u) {
         write_null_srv_at(ctx.device, slot);
         return GuestDescKind::Null;
     }
@@ -744,13 +714,67 @@ GuestDescKind Dx12DescriptorManager::write_srv(uint32_t slot, ID3D12Resource* na
         return GuestDescKind::Null;
     }
 
+    auto is_valid_component_mapping = [](UINT m) noexcept -> bool {
+        if (m == 0u || (m & ~0x1FFFu) != 0u) return false;
+        for (int i = 0; i < 4; ++i) {
+            const UINT c = D3D12_DECODE_SHADER_4_COMPONENT_MAPPING(i, m);
+            if (c > D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_1) return false;
+        }
+        return true;
+    };
+
     D3D12_SHADER_RESOURCE_VIEW_DESC s{};
-    s.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    const UINT caller_swz = (desc && is_valid_component_mapping(desc->Shader4ComponentMapping))
+        ? desc->Shader4ComponentMapping
+        : D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    const bool emulate_a8_on_r8 =
+        (rdesc.Format == DXGI_FORMAT_R8_TYPELESS || rdesc.Format == DXGI_FORMAT_R8_UNORM) &&
+        desc && desc->Format == DXGI_FORMAT_A8_UNORM;
+    if (emulate_a8_on_r8 && caller_swz == D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING) {
+        s.Shader4ComponentMapping = D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(
+            D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_0,
+            D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_0,
+            D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_0,
+            D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_0);
+    } else {
+        s.Shader4ComponentMapping = caller_swz;
+    }
     s.Format = srv_fmt;
+    UINT most_detailed = 0u;
+    UINT mip_levels = rdesc.MipLevels;
+    FLOAT min_lod = 0.0f;
     s.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-    s.Texture2D.MostDetailedMip = 0;
-    s.Texture2D.MipLevels = rdesc.MipLevels;
+    if (desc && desc->ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2D) {
+        if (desc->Texture2D.MostDetailedMip < rdesc.MipLevels) {
+            most_detailed = desc->Texture2D.MostDetailedMip;
+        }
+        const UINT avail_mips = (rdesc.MipLevels > most_detailed) ? (rdesc.MipLevels - most_detailed) : 1u;
+        if (desc->Texture2D.MipLevels != 0u && desc->Texture2D.MipLevels != static_cast<UINT>(-1)) {
+            mip_levels = (std::min<UINT>)(desc->Texture2D.MipLevels, avail_mips);
+        } else {
+            mip_levels = avail_mips;
+        }
+        if (desc->Texture2D.ResourceMinLODClamp > 0.0f) {
+            min_lod = desc->Texture2D.ResourceMinLODClamp;
+        }
+    } else if (desc && desc->ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2DARRAY) {
+        if (desc->Texture2DArray.MostDetailedMip < rdesc.MipLevels) {
+            most_detailed = desc->Texture2DArray.MostDetailedMip;
+        }
+        const UINT avail_mips = (rdesc.MipLevels > most_detailed) ? (rdesc.MipLevels - most_detailed) : 1u;
+        if (desc->Texture2DArray.MipLevels != 0u && desc->Texture2DArray.MipLevels != static_cast<UINT>(-1)) {
+            mip_levels = (std::min<UINT>)(desc->Texture2DArray.MipLevels, avail_mips);
+        } else {
+            mip_levels = avail_mips;
+        }
+        if (desc->Texture2DArray.ResourceMinLODClamp > 0.0f) {
+            min_lod = desc->Texture2DArray.ResourceMinLODClamp;
+        }
+    }
+    s.Texture2D.MostDetailedMip = most_detailed;
+    s.Texture2D.MipLevels = (std::max<UINT>)(mip_levels, 1u);
     s.Texture2D.PlaneSlice = srv_plane;
+    s.Texture2D.ResourceMinLODClamp = min_lod;
     ctx.device->CreateShaderResourceView(native_res, &s, cbv_srv_uav_cpu(slot));
     return GuestDescKind::Srv;
 }

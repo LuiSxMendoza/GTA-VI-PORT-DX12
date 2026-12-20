@@ -392,6 +392,71 @@ int main(int argc, char* argv[]) {
     spdlog::info("[Launcher] DLL:     {}", dll_path);
     spdlog::info("[Launcher] Log dir: {}", log_dir.string());
 
+    // R3 Bloque 2: launch PowerShell Prelaunch shader compiler window before game process
+    // (strictly skipped when MENDOZA_SKIP_PRELAUNCH=1 for Gate 1 / fast automated runs).
+    {
+        char skip_buf[16]{};
+        const bool skip_prelaunch =
+            GetEnvironmentVariableA("MENDOZA_SKIP_PRELAUNCH", skip_buf, sizeof(skip_buf)) > 0 &&
+            skip_buf[0] == '1';
+        if (!skip_prelaunch) {
+            std::filesystem::path script_path;
+            const std::filesystem::path script_candidates[] = {
+                bin_dir / "tools" / "Mendoza_GTAVI_Prelaunch.ps1",
+                bin_dir.parent_path() / "tools" / "Mendoza_GTAVI_Prelaunch.ps1",
+                bin_dir.parent_path().parent_path() / "tools" / "Mendoza_GTAVI_Prelaunch.ps1",
+                std::filesystem::current_path() / "tools" / "Mendoza_GTAVI_Prelaunch.ps1",
+            };
+            for (const auto& c : script_candidates) {
+                std::error_code ec;
+                if (std::filesystem::exists(c, ec) && !ec) {
+                    script_path = std::filesystem::weakly_canonical(c, ec);
+                    if (ec) script_path = c;
+                    break;
+                }
+            }
+
+            std::filesystem::path precomp_exe;
+            const std::filesystem::path exe_candidates[] = {
+                bin_dir / "mendoza_shader_precompile.exe",
+                bin_dir.parent_path().parent_path() / "mendoza_shader_precompile.exe",
+                std::filesystem::current_path() / "mendoza_shader_precompile.exe",
+            };
+            for (const auto& c : exe_candidates) {
+                std::error_code ec;
+                if (std::filesystem::exists(c, ec) && !ec) {
+                    precomp_exe = std::filesystem::weakly_canonical(c, ec);
+                    if (ec) precomp_exe = c;
+                    break;
+                }
+            }
+
+            if (!script_path.empty() && !precomp_exe.empty()) {
+                std::wstring cmdline = L"powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"" +
+                                       script_path.wstring() + L"\" -PrecompileExe \"" +
+                                       precomp_exe.wstring() + L"\" -BakePso";
+                std::vector<wchar_t> cmd_buf(cmdline.begin(), cmdline.end());
+                cmd_buf.push_back(L'\0');
+                STARTUPINFOW psi{};
+                psi.cb = sizeof(psi);
+                PROCESS_INFORMATION ppi{};
+                spdlog::info("[Launcher] Launching pre-compile window: {}", script_path.string());
+                if (CreateProcessW(nullptr, cmd_buf.data(), nullptr, nullptr, FALSE,
+                                   CREATE_NEW_CONSOLE, nullptr,
+                                   bin_dir.wstring().c_str(), &psi, &ppi)) {
+                    WaitForSingleObject(ppi.hProcess, INFINITE);
+                    DWORD pre_rc = 0;
+                    GetExitCodeProcess(ppi.hProcess, &pre_rc);
+                    CloseHandle(ppi.hThread);
+                    CloseHandle(ppi.hProcess);
+                    spdlog::info("[Launcher] Pre-compile window finished (exit={})", pre_rc);
+                } else {
+                    spdlog::warn("[Launcher] Failed to start Mendoza_GTAVI_Prelaunch.ps1 (err={})", GetLastError());
+                }
+            }
+        }
+    }
+
     auto work_dir = std::filesystem::path(target).parent_path().string();
 
     STARTUPINFOA si{};
@@ -651,6 +716,22 @@ int main(int argc, char* argv[]) {
                     spdlog::info("[LoaderEvent] Initial loader breakpoint hit at 0x{:016X} — ALL static imports resolved!", addr);
                     cont_status = DBG_CONTINUE;
                     break;
+                }
+
+                // R3c.1 Bloque 1: Deduplicate/rate-limit repetitive First-Chance exceptions by (code, addr)
+                // (max 2 detailed blocks per pair; always keep SecondChance fatal exceptions intact).
+                if (ex.dwFirstChance) {
+                    static std::unordered_map<uint64_t, uint32_t> s_fc_counts;
+                    const uint64_t fc_key = (static_cast<uint64_t>(code) << 40) ^ (addr * 0x9E3779B97F4A7C15ULL);
+                    const uint32_t seen = ++s_fc_counts[fc_key];
+                    if (seen > 2u) {
+                        if (seen == 3u) {
+                            spdlog::warn("[Launcher] Suppressing further First-Chance logs for code=0x{:08X} addr=0x{:016X}",
+                                         code, addr);
+                        }
+                        cont_status = DBG_EXCEPTION_NOT_HANDLED;
+                        break;
+                    }
                 }
 
                 // Find module containing faulting address

@@ -84,4 +84,9 @@ void install_audio_hooks();
 uint64_t audio_command_count();
 void     note_audio_command();
 
+/// R3 Bloque 4: Temporary audio mute (Spatial Audio + WASAPI) while blocking Mode A
+/// pipeline precompilation gate is active so ambient 3D audio does not play over the popup.
+void set_loading_audio_mute(bool muted);
+bool is_loading_audio_muted();
+
 } // namespace mendoza::audio

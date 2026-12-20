@@ -30,6 +30,7 @@ namespace mendoza::os {
 namespace {
 
 std::atomic<bool> g_xgame_runtime_initialized{false};
+std::atomic<bool> g_post_onboarding_gamesave{false};
 
 // ---------------------------------------------------------------------------
 // Verified GDK GUIDs from game_scarlett_master.exe (.rdata 0x145F41020..1F0)
@@ -1306,6 +1307,9 @@ public:
             return E_POINTER;
         }
         auto* c = new MendozaGameSaveContainer{0x4753434E5401ULL, name ? name : "default"};
+        if (name && std::strcmp(name, "Player") == 0) {
+            g_post_onboarding_gamesave.store(true, std::memory_order_release);
+        }
         *out_container = c;
         mendoza::diagnostics::record_breadcrumb("XGameSave::CreateContainer:exit");
         spdlog::info("[xgameruntime.dll] XGameSaveCreateContainer EXIT ({}) -> 0x{:016X} (S_OK)",
@@ -1837,5 +1841,9 @@ MENDOZA_API BOOL __stdcall Mendoza_XGame_XErrorReport(HRESULT hr, const char* me
 }
 
 } // extern "C"
+
+bool has_post_onboarding_gamesave() noexcept {
+    return g_post_onboarding_gamesave.load(std::memory_order_acquire);
+}
 
 } // namespace mendoza::os

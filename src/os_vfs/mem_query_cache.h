@@ -21,7 +21,12 @@ struct FreedEvent {
 
 constexpr size_t kFreedRingSize = 512;
 inline std::atomic<uint64_t> g_free_seq{0};
+inline std::atomic<uint64_t> g_map_epoch{0};
 inline std::array<FreedEvent, kFreedRingSize> g_free_ring{};
+
+inline void notify_mem_mapped() noexcept {
+    g_map_epoch.fetch_add(1, std::memory_order_release);
+}
 
 inline void notify_mem_freed(const void* ptr, size_t size = 4096) {
     if (!ptr) return;

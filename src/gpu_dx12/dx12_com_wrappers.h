@@ -173,6 +173,7 @@ struct MendozaRootSignatureX : MendozaComObject {
     uint64_t                          blob_size   = 0;
     std::vector<MendozaRootParamInfo> params;
     uint32_t                          total_sgprs = 0;
+    bool                              has_tables  = false;
 };
 
 struct MendozaPipelineStateX : MendozaComObject {

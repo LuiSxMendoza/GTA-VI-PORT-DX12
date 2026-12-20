@@ -1,10 +1,10 @@
-# Reporte Técnico DirectX 12 Nativo — Mendoza | GTA VI (Ronda 2d — `pre-v0.11-dx12`)
+# Reporte Técnico DirectX 12 Nativo — Mendoza | GTA VI (`v0.11-dx12` — Cierre Pre-3D Validado en Vivo)
 
-**Fecha:** 2026-12-16  
-**Hito / Tag:** Checkpoint **Ronda 2d** sobre `pre-v0.11-dx12` (`main`, sin tag nuevo hasta encender 3D real)  
+**Fecha:** 2026-12-20  
+**Hito / Tag:** Cierre verificado **`v0.11-dx12`** (Rondas 1 → 3c.1 validadas en prueba manual en vivo, listas para abrir Ronda 4 — 3D)  
 **Hardware de prueba:** AMD Ryzen 7 5700X · NVIDIA GeForce RTX 3070 Ti 8 GB (cap VRAM `7 054 MB`) · 24 GB RAM host (cap emulador `16 384 MB`) · Windows 11 x64  
-**Build:** `build-relwithdebinfo` (`C++20`, `0` errores) · DirectX 12 Agility SDK `618` (`D3D12Core.dll 1.618.5.0`) · DXC `1.8.2505.32` (`dxc/dxcompiler.dll` + `dxc/dxil.dll`) · `kLifterAbiHash = 0x4D330008u`  
-**Evidencia visual consolidada:** [`logs/CONTACTO_NOCTURNO_DX12.png`](logs/CONTACTO_NOCTURNO_DX12.png) (`v0.10-dx12`) + validación Gate 1/Gate 2 Ronda 2d (`0` errores y `0` warnings `[D3D12-DEBUG]`, `0` corte diagonal `BL→TR`, `0` verde `(0,207,0)`, `4-Stage Pipeline Inspector` `F3`/`F4`)
+**Build:** `build-relwithdebinfo` (`C++20`, `0` errores) · DirectX 12 Agility SDK `618` (`D3D12Core.dll 1.618.5.0`) · DXC `1.8.2505.32` (`dxc/dxcompiler.dll` + `dxc/dxil.dll`) · ABIs por etapa `VS/PS/GS=0x4D330008u`, `MS=0x4D330009u`, `CS=0x4D33000Au`  
+**Evidencia consolidada:** `BLOQUEOS_SUPERADOS.md` (`#1..#33`) + validación Gate 1 `DEBUG=1` (`0/0` @ `62.1 FPS`), Gate 2B caliente (`ModeA=0`, `-BakePso` `0.26 s`, `RAM=14 958.4 MB`, `VRAM=4 907.0 MB`) y prueba manual en vivo del usuario (`2026-12-20`)
 
 ---
 
@@ -17,6 +17,7 @@
 | **`stable v0.10-dx12` (Rondas 1–13 nocturnas + Cierre Limpio)** | **Bink2 4K tiempo real exacto (`15.00 s`)**, **Alpha Blending RDNA2 (`CB_BLEND0..7_CONTROL`)**, **cruce autónomo Onboarding 13/13 + `XGameSave` + ~85 s carga + 4× Bink2 1440p Art Deco**, **entrada al Mundo 3D real (`f=6840`)**, **6 workers SJF**, **`0` sondas `[TEMP-DIAG-*]`** | **`DebugLayer: 0 err`**<br>**`DRED: 0`**<br>**`device_lost = 0`**<br>**`VEH-Breakpoint = 0`** | **`kLifterAbiHash=0x4D330007`**<br>**`InvDesc = 0`**<br>**3D (R13): `644` DXIL / `425` PSOs (`108` gfx / `310` cs / `92` mesh)**<br>`real/draws: 9.2% → 43.9%` | **Bink2 4K: `15.00 s` (`450/450` @ `54.5–62.0 FPS`)**<br>**3D R12: `f=6 840` (`16.4` avg / `29.6` max FPS), `exec_batch p50 = 59.60 ms` (`-39×`)**<br>**`305 926` `DispatchMesh` · `1 653 655` `ExecuteIndirect`**<br>**Créditos reales + minimapa `(N)`** | **Smoke `DEBUG=1`: `1 849 MB` VRAM / `6 596 MB` priv**<br>**Mundo 3D: `<= 4 853 MB` VRAM / `<= 10 269 MB` priv** |
 | **`pre-v0.11-dx12` (Rondas 1–2b + Auditoría Forense)** | **Corte diagonal `BL→TR` eliminado** (`is_rectlist_vs` → GS `G3R2`), **Mesh PSOs desbloqueados** (`early_cs_only` vs stub `q[5]`/`q[13]`), **Lifter `SDWA`+`S_BFM_B32`+`v[1]` PS**, **filtro Bink2 in-world TV (`F2`)**, **`CopyResource` GPU→GPU**, **`rtv_cap=0`/`dsv_cap=0`/`ops_trunc=0`**, **`[RenderPassGraph]`** | **`DebugLayer: 0 err`**<br>**`DRED: 0`**<br>**`device_lost = 0`**<br>**`[TEMP-DIAG-*] = 0`** | **`kLifterAbiHash=0x4D330008`**<br>**`InvDesc = 0`**<br>**`687` DXIL (`914` en caché disco) / `428` PSOs (`115` gfx / `313` cs / `122` mesh, `mesh_stub=0`)**<br>Cola fría pendiente: `comp=1 265` | **Gate 1 `DEBUG=1`: `61.9 FPS`, Bink2 4K `15.00 s`**<br>**`ppResources[0]`: rectángulo completo `3840×1920` (0 corte diagonal)**<br>**Subtítulos 100% limpios sin ghosting**<br>**Corrida continua >11m 25s hasta control jugable de Lucía** | **Gate 1 `DEBUG=1`: `2 248 MB` VRAM / `6 586 MB` priv**<br>**Gate 2 3D: `5 507 MB` VRAM / `10 835 MB` priv** |
 | **Ronda 2c–2d (`main`, `2026-12-16`)** | **Verde `(0,207,0)` erradicado (`0` frames)** (`bink_is_artdeco_closing_hold`), **`0` falsos vetos `2560×1440`**, **Fast-Path O(1) aislado (`DISPATCH` real `10.83% → 87.50%`)**, **promoción general 31 VS-only → `cs_6_6` (`0` `cs_hash=0`)**, **4-Stage Pipeline Inspector (`F3`/`F4`, SRV `R32_FLOAT_X8X24_TYPELESS`)**, **RPG `cap=32` + `128` `indirect_probes`** | **`DebugLayer: 0 err, 0 warn`**<br>**`DRED: 0`**<br>**`device_lost = 0`**<br>**`[TEMP-DIAG-*] = 0`** | **`kLifterAbiHash=0x4D330008`**<br>**`InvDesc = 0`**<br>**`1 034` DXIL en disco (`429 cs`, `217 ms`, `239 ps`, `146 vs`, `3 gs`)**<br>**`cs=428`, `mesh=217`, `gfx=180`, `fast=809`** | **Gate 1 `DEBUG=1`: `61.9 FPS`, Bink2 4K `15.0 s`**<br>**Gate 2 3D (`f=5400`): `0` verde, `0` falsos vetos, `ops_trunc=0`**<br>**`Depth`/`GBuf0`/`GBuf1`/`SceneColor`/`Post0`: `non_clear_pct = 0.00%` (bloqueo acotado a R2e)** | **Gate 1 `DEBUG=1`: `1 697 MB` VRAM / `6 658 MB` priv**<br>**Gate 2 3D: `5 135 MB` VRAM / `11 790 MB` priv** |
+| **`v0.11-dx12` (Rondas 2e → 3 → 3b → 3c → 3c.1 + Limpieza/Ícono, `2026-12-20`)** | **Precompilador offline DXIL + `--bake-pso` DX12 headless (`0.26 s` caliente, `1 826/1 826` PSO hits, `0` MS FAIL)**, **`ModeA` one-shot (`ENTER=0` en caliente) + `[EN VIVO]` `-27%` asíncrono**, **UI Onboarding (`A8_UNORM` `_A8B1` + `SW_4KB_S v8` + `_TYPELESS` + `TEXTURE1D→2D` + deferred release)**, **brújula HUD Dinámico**, **telón Vice City + spinner**, **DRED one-shot sin spam + bombeo Win32**, **emblema Mendoza "M" × GTA VI (`16..1024 px`) + limpieza `4.37 GiB`** | **`DebugLayer: 0 err, 0 corrupt, 0 warn`**<br>**`Gate 1 DRED: 0`**<br>**`InvDesc = 0`**<br>**`[TEMP-DIAG-*] = 0`** | **ABIs `0x08/09/0A` (`4/4 PASS`)**<br>**`2 415/2 415` DXIL hits**<br>**`1 826/1 826` PSOs en `PipelineLibrary` (`348.2 MB`, cap `2 048 MB`)**<br>**Gate 2B: `lib_hit = 1 294 → 1 358`** | **Gate 1 `DEBUG=1`: `62.1 FPS`, Bink2 4K `15.0 s`, `0` popup**<br>**Gate 2B caliente + prueba manual en vivo: `ModeA=0`, `SavedLib=0`, telón+spinner hasta 3D (`f=6 295`), brújula HUD limpia, prólogo hasta `f=6 311` (`0x887A0001` objetivo R4)** | **Gate 1 `DEBUG=1`: `1 981 MB` VRAM / `8 760.4 MB` priv**<br>**Gate 2B caliente: `4 907.0 MB` VRAM / `14 958.4 MB` priv** |
 
 ---
 
@@ -71,11 +72,13 @@ Tras completar Rondas 2c y 2d (`render_pass_graph_f4840.json`, `stage_probe_f484
 
 ---
 
-## 5. Siguiente Paso Recomendado (Ronda 2e → `v0.11-dx12`)
+## 5. Siguiente Paso — Ronda 4 (`v0.12-dx12`: Encender 3D Real)
 
-1. **Cierre de Fase 2 (Ronda 2e — Embudo de 3 Frentes):** (Frente 0) auditar estado fijo común sin tocar el lifter primero (trampa Reverse-Z `clear_depth` vs `DepthFunc`, viewport/scissor/cull y `g_user_sgpr`/CBVs en los `88` `DISPATCH_MESH` directos y `8` `DRAW_INDEXED` directos); (Frente 1) auditar ISA/HLSL de `0xfdc8cfd0a1e42db2` ×46 (`USER_SGPR` vs `s[12..14] = sv_gid.xyz`, `SetMeshOutputCounts`, `SV_Position`, solo tocando `src/shader_dxil/` si hay prueba dura); (Frente 2) auditar layout `CommandSignature` y Compute productores de `arg_dwords = [0,0,0,0]` en `ExecuteIndirect`. Meta: romper `0.00%` en `Depth`/`GBuf0`.
-2. **Fase 3 (`DB_DEPTH_CONTROL` + optimización SSA/DXC + rendimiento 3D):** extraer `DB_DEPTH_CONTROL` en blobs RDNA2 `0x4005D800` por contraste binario controlado, optimizar la explosión SSA (`15 675` nodos / `createHandleFromHeap`) que causa `p50 = 42.8 s` en DXC y reducir `wait`/`ops` en `exec_batch`.
-3. **Fase 4 (iteración rápida, UI y compilación en 3 fases):** persistencia opt-in en disco de `XGameSave` (`save_data`), pulido UI menor (`COPYRIGHT` / flechas / texto chico), erradicación raíz del UAF `+0x1A4`, compilación de shaders en 3 fases y modularización de archivos `>950` líneas al cerrar el debugging gráfico.
+Hoja de ruta completa registrada en `.agent_bridge/plan_ronda4_pendiente.md`:
+
+1. **Herramienta `--audit-3d` (antes de tocar ABIs):** barrido estático de opcodes RDNA2 en fallback sobre `Depth` (`op=45`), `GBuf0` (`op=723`, `0xc2c869457130551a`, `0xaa5d79faa9143dd1`) y `last_pso=0x4A444A01A5C399FD` antes de hacer un único bump global de ABI a `0x4D33000Bu`.
+2. **4 Fixes Nucleares 3D + TDR `f=6 311`:** `V_MBCNT_LO/HI` (`lane = sv_gidx & 63u`, prohibido `WaveGetLaneIndex()`), `S_BITCMP0/1` + `S_CMPK_*`, Mesh Shaders de 128 hilos respetando el presupuesto de 32 KB, Indirecto NGG (`[47104/55296, 1, 0, 0]`) + causa raíz de `DEVICE_REMOVED 0x887A0001` en `f=6 311`, más las 4 pistas de logs (`BCPack mode=6`, `ID3D12DeviceX slot 71`, `Dx12ClrDrop` `fmt=86/115`, `Dx12CopySkip` `19→39`) y visor `MENDOZA_FORCE_3D_VIS=1`.
+3. **4 detalles visuales menores dentro de Ronda 4:** candado `loading_backdrop_retired_`, rayas verticales blancas (`ps=0x8A9328353D388E99`), destello verde de 1 frame al cerrar logo Rockstar y `TEXTURE3D` LUT para ícono Rockstar en `4. BRILLO`.
 
 ---
 
@@ -85,7 +88,7 @@ Tras completar Rondas 2c y 2d (`render_pass_graph_f4840.json`, `stage_probe_f484
 - **`local_tbl` anti-Write-Combined:** nunca leer directamente tablas en memoria Write-Combined del Upload Ring.
 - **Integridad de GPU durante Bink2:** nunca omitir `Dispatch` (compute), `Copy*`, barreras ni `WriteBufferImmediate`/fences durante la cinemática Bink2 (solo draws gráficos ocultos cuando el overlay fullscreen esté realmente activo y sustituyendo el blit).
 - **Memoria del host:** nunca activar Page Heap global (`gflags`) sobre `game_scarlett_master.exe` (riesgo inmediato de OOM).
-- **ABI del lifter:** mantener `kLifterAbiHash = 0x4D330008u` intacto salvo bug comprobado en `src/shader_dxil/` (en cuyo caso validar `mendoza_dxil_microtest` `4/4 PASS` y regenerar caché limpio).
+- **ABI del lifter:** mantener ABIs por etapa `VS/PS/GS=0x4D330008u`, `MS=0x4D330009u`, `CS=0x4D33000Au` intactos hasta el bump único de Ronda 4 (`0x4D33000Bu`, validando `mendoza_dxil_microtest` 100% PASS y regenerando DXIL + `--bake-pso` limpio).
 
 ---
 

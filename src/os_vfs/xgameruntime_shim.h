@@ -33,4 +33,8 @@ MENDOZA_API BOOL    __stdcall Mendoza_XGame_XErrorReport(HRESULT hr, const char*
 
 } // extern "C"
 
+/// True once the game has created the "Player" XGameSave container (post-Onboarding loading screen).
+/// Strictly false during boot, Bink2 4K intro and Onboarding.
+bool has_post_onboarding_gamesave() noexcept;
+
 } // namespace mendoza::os

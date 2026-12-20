@@ -11,6 +11,7 @@
 #include "dx12_memory.h"
 #include "dx12_render_pass_graph.h"
 #include "dx12_resource_tracker.h"
+#include "scarlett_texture_layout.h"
 #include "diagnostics/renderdoc_bridge.h"
 #include "os_vfs/memory_emulation.h"
 
@@ -328,6 +329,14 @@ void __stdcall cmd_om_set_render_targets(void* self,
                                      numRtvs, pRtvs, singleHandle, pDsv);
 }
 
+void __stdcall cmd_om_set_blend_factor(void* self, const FLOAT pBlendFactor[4]) {
+    cmd_record_om_set_blend_factor(static_cast<MendozaCommandListX*>(self), pBlendFactor);
+}
+
+void __stdcall cmd_om_set_stencil_ref(void* self, UINT stencilRef) {
+    cmd_record_om_set_stencil_ref(static_cast<MendozaCommandListX*>(self), stencilRef);
+}
+
 void __stdcall cmd_copy_buffer_region(void* /*self*/, void* pDst, UINT64 dstOff,
                                       void* pSrc, UINT64 srcOff, UINT64 numBytes) {
     g_m2_copy_buffer_region.fetch_add(1, std::memory_order_relaxed);
@@ -429,37 +438,130 @@ void __stdcall cmd_copy_texture_region(void* self,
                                                          dst_w, dst_h, dst_fmt);
     }
 
-    const bool dst_tiled = (dst->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER);
+    bool wrote_cpu = false;
+    bool clear_sw4kbs = false;
+    uint32_t notify_row_pitch = 0u;
+    const uint32_t dst_layout_raw = static_cast<uint32_t>(dst->desc.Layout);
+    // In Scarlett D3D12.X, Layout == 0x100u is LINEAR (256B-aligned row pitch), not tiled.
+    bool dst_tiled = (dst->desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER &&
+                      (dst_layout_raw > 0x100u ||
+                       dst->desc.Layout == D3D12_TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE));
     if (pSrc && com_is_mem_readable(pSrc, sizeof(*pSrc)) && is_mendoza_com_obj(pSrc->pResource)) {
         auto* src = reinterpret_cast<MendozaResourceX*>(pSrc->pResource);
         if (src->kind == ComObjKind::Resource && dst->cpu_ptr && src->cpu_ptr && dst != src) {
-            uint64_t src_off = (pSrc->Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT)
-                ? pSrc->PlacedFootprint.Offset : 0ULL;
-            uint64_t dst_off = (pDst->Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT)
-                ? pDst->PlacedFootprint.Offset : 0ULL;
-            uint64_t copy_bytes = 0ULL;
-            if (pSrc->Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT) {
-                const auto& fp = pSrc->PlacedFootprint.Footprint;
-                const uint64_t h = (std::max<uint64_t>)(1ULL, fp.Height);
-                copy_bytes = static_cast<uint64_t>(fp.RowPitch) * h;
+            const bool footprint_to_tex2d =
+                pSrc->Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT &&
+                pDst->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX &&
+                dst->desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+            if (footprint_to_tex2d) {
+                // Only subresource 0 / slice 0 is backed by linear cpu_ptr in the current detiler path.
+                if (pDst->SubresourceIndex == 0u && dstZ == 0u) {
+                    const auto& fp = pSrc->PlacedFootprint.Footprint;
+                    const uint64_t src_off = pSrc->PlacedFootprint.Offset;
+                    const DXGI_FORMAT fmt = (fp.Format != DXGI_FORMAT_UNKNOWN) ? fp.Format : dst->desc.Format;
+                    const ScarlettFormatInfo fi = get_scarlett_format_info(fmt);
+                    const uint32_t bdim = (fi.block_dim > 0u) ? fi.block_dim : 1u;
+                    const uint32_t bpe = fi.bytes_per_element;
+                    if (bpe > 0u && fp.Width > 0u && fp.Height > 0u && fp.RowPitch > 0u &&
+                        dst->desc.Width > 0ULL && dst->desc.Height > 0u) {
+                        uint32_t src_l = 0u, src_t = 0u, src_r = fp.Width, src_b = fp.Height;
+                        bool box_ok = true;
+                        if (pSrcBox) {
+                            if (com_is_mem_readable(pSrcBox, sizeof(*pSrcBox))) {
+                                if (pSrcBox->right > pSrcBox->left && pSrcBox->bottom > pSrcBox->top &&
+                                    pSrcBox->back > pSrcBox->front) {
+                                    src_l = (std::min<uint32_t>)(pSrcBox->left, fp.Width);
+                                    src_t = (std::min<uint32_t>)(pSrcBox->top, fp.Height);
+                                    src_r = (std::min<uint32_t>)(pSrcBox->right, fp.Width);
+                                    src_b = (std::min<uint32_t>)(pSrcBox->bottom, fp.Height);
+                                    if (src_r <= src_l || src_b <= src_t) box_ok = false;
+                                } else {
+                                    box_ok = false;
+                                }
+                            } else {
+                                box_ok = false;
+                            }
+                        }
+                        if (box_ok) {
+                            const uint32_t dst_w_px = static_cast<uint32_t>(dst->desc.Width);
+                            const uint32_t dst_h_px = dst->desc.Height;
+                            const uint32_t dst_w_elems = (std::max<uint32_t>)(1u, (dst_w_px + bdim - 1u) / bdim);
+                            const uint32_t dst_h_elems = (std::max<uint32_t>)(1u, (dst_h_px + bdim - 1u) / bdim);
+                            const uint32_t dst_x0 = dstX / bdim;
+                            const uint32_t dst_y0 = dstY / bdim;
+                            const uint32_t src_x0 = src_l / bdim;
+                            const uint32_t src_y0 = src_t / bdim;
+                            const uint32_t copy_w_elems = (std::max<uint32_t>)(1u, (src_r - src_l + bdim - 1u) / bdim);
+                            const uint32_t copy_h_elems = (std::max<uint32_t>)(1u, (src_b - src_t + bdim - 1u) / bdim);
+                            if (dst_x0 < dst_w_elems && dst_y0 < dst_h_elems) {
+                                const uint32_t cw = (std::min<uint32_t>)(copy_w_elems, dst_w_elems - dst_x0);
+                                const uint32_t ch = (std::min<uint32_t>)(copy_h_elems, dst_h_elems - dst_y0);
+                                const uint64_t row_bytes = static_cast<uint64_t>(cw) * bpe;
+                                // Match dx12_detile_shader.h linear layout: linear_pitch = g_width_elems * g_bpe.
+                                const uint64_t dst_row_pitch = static_cast<uint64_t>(dst_w_elems) * bpe;
+                                const uint64_t src_row_pitch = static_cast<uint64_t>(fp.RowPitch);
+                                const uint64_t max_src_need = src_off + static_cast<uint64_t>(src_y0 + ch - 1u) * src_row_pitch +
+                                                              static_cast<uint64_t>(src_x0) * bpe + row_bytes;
+                                const uint64_t max_dst_need = static_cast<uint64_t>(dst_y0 + ch - 1u) * dst_row_pitch +
+                                                              static_cast<uint64_t>(dst_x0) * bpe + row_bytes;
+                                if (row_bytes > 0u && max_src_need <= src->size_bytes &&
+                                    max_dst_need <= dst->size_bytes &&
+                                    static_cast<uint64_t>(ch) * row_bytes <= (64ULL * 1024ULL * 1024ULL)) {
+                                    uint8_t* dst_base = static_cast<uint8_t*>(dst->cpu_ptr);
+                                    const uint8_t* src_base = static_cast<const uint8_t*>(src->cpu_ptr) + src_off;
+                                    for (uint32_t row = 0; row < ch; ++row) {
+                                        uint8_t* d = dst_base + static_cast<uint64_t>(dst_y0 + row) * dst_row_pitch +
+                                                     static_cast<uint64_t>(dst_x0) * bpe;
+                                        const uint8_t* s = src_base + static_cast<uint64_t>(src_y0 + row) * src_row_pitch +
+                                                           static_cast<uint64_t>(src_x0) * bpe;
+                                        if (com_is_mem_writable(d, static_cast<size_t>(row_bytes)) &&
+                                            com_is_mem_readable(s, static_cast<size_t>(row_bytes))) {
+                                            std::memcpy(d, s, static_cast<size_t>(row_bytes));
+                                        }
+                                    }
+                                    wrote_cpu = true;
+                                    dst_tiled = false;
+                                    clear_sw4kbs = true;
+                                    notify_row_pitch = static_cast<uint32_t>(dst_row_pitch);
+                                }
+                            }
+                        }
+                    }
+                }
             } else {
-                copy_bytes = (std::min<uint64_t>)(dst->size_bytes, src->size_bytes);
-            }
-            if (copy_bytes > 0 && copy_bytes <= (64ULL * 1024ULL * 1024ULL) &&
-                src_off + copy_bytes <= src->size_bytes &&
-                dst_off + copy_bytes <= dst->size_bytes) {
-                uint8_t* d = static_cast<uint8_t*>(dst->cpu_ptr) + dst_off;
-                const uint8_t* s = static_cast<const uint8_t*>(src->cpu_ptr) + src_off;
-                if (com_is_mem_writable(d, static_cast<size_t>(copy_bytes)) &&
-                    com_is_mem_readable(s, static_cast<size_t>(copy_bytes))) {
-                    std::memcpy(d, s, static_cast<size_t>(copy_bytes));
+                const uint64_t src_off = (pSrc->Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT)
+                    ? pSrc->PlacedFootprint.Offset : 0ULL;
+                const uint64_t dst_off = (pDst->Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT)
+                    ? pDst->PlacedFootprint.Offset : 0ULL;
+                uint64_t copy_bytes = 0ULL;
+                if (pSrc->Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT) {
+                    const auto& fp = pSrc->PlacedFootprint.Footprint;
+                    const uint64_t h = (std::max<uint64_t>)(1ULL, fp.Height);
+                    copy_bytes = static_cast<uint64_t>(fp.RowPitch) * h;
+                    dst_tiled = false;
+                    clear_sw4kbs = true;
+                    notify_row_pitch = fp.RowPitch;
+                } else {
+                    copy_bytes = (std::min<uint64_t>)(dst->size_bytes, src->size_bytes);
+                }
+                if (copy_bytes > 0 && copy_bytes <= (64ULL * 1024ULL * 1024ULL) &&
+                    src_off + copy_bytes <= src->size_bytes &&
+                    dst_off + copy_bytes <= dst->size_bytes) {
+                    uint8_t* d = static_cast<uint8_t*>(dst->cpu_ptr) + dst_off;
+                    const uint8_t* s = static_cast<const uint8_t*>(src->cpu_ptr) + src_off;
+                    if (com_is_mem_writable(d, static_cast<size_t>(copy_bytes)) &&
+                        com_is_mem_readable(s, static_cast<size_t>(copy_bytes))) {
+                        std::memcpy(d, s, static_cast<size_t>(copy_bytes));
+                        wrote_cpu = true;
+                    }
                 }
             }
         }
     }
-    if (dst->gpu_va && dst->size_bytes > 0) {
+    if (wrote_cpu && dst->gpu_va && dst->size_bytes > 0) {
         const size_t notify_sz = static_cast<size_t>((std::min<uint64_t>)(dst->size_bytes, 64ULL * 1024ULL * 1024ULL));
-        Dx12ResourceTracker::instance().notify_range_cpu_write(dst->gpu_va, notify_sz, dst_tiled);
+        Dx12ResourceTracker::instance().notify_range_cpu_write(
+            dst->gpu_va, notify_sz, dst_tiled, clear_sw4kbs, notify_row_pitch);
     }
 }
 
@@ -741,8 +843,8 @@ void* const* make_cmd_vtbl_impl(std::index_sequence<Is...>) {
         // Standard no-op slots not yet needed for M3
         table[18] = reinterpret_cast<void*>(&cmd_noop_void_diag<18>);
         table[19] = reinterpret_cast<void*>(&cmd_noop_void_diag<19>);
-        table[23] = reinterpret_cast<void*>(&cmd_noop_void_diag<23>);
-        table[24] = reinterpret_cast<void*>(&cmd_noop_void_diag<24>);
+        table[23] = reinterpret_cast<void*>(&cmd_om_set_blend_factor);
+        table[24] = reinterpret_cast<void*>(&cmd_om_set_stencil_ref);
         table[27] = reinterpret_cast<void*>(&cmd_noop_void_diag<27>);
         table[28] = reinterpret_cast<void*>(&cmd_noop_void_diag<28>);
         table[29] = reinterpret_cast<void*>(&cmd_noop_void_diag<29>);

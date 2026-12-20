@@ -505,6 +505,7 @@ bool Dx12DetilePipeline::run_smoke_dispatch() {
     rc.is_linear     = 0u;
     rc.src_size      = 4096u;
     rc.dst_size      = 4096u;
+    rc.src_row_pitch = 0u;
 
     cmd_list_->SetComputeRootSignature(root_sig_);
     cmd_list_->SetComputeRoot32BitConstants(0, sizeof(rc) / 4u, &rc, 0);
@@ -655,6 +656,7 @@ bool Dx12DetilePipeline::detile_to_native_texture(ID3D12Resource* dst_texture,
     rc.is_linear     = desc.is_linear ? 1u : 0u;
     rc.src_size      = static_cast<uint32_t>(upload_sz);
     rc.dst_size      = static_cast<uint32_t>(scratch_uav_sz_);
+    rc.src_row_pitch = desc.src_row_pitch;
 
     uint32_t dispatch_w = w_elems;
     if (bpe == 2u) dispatch_w = (w_elems + 1u) / 2u;
@@ -740,7 +742,8 @@ void Dx12DetilePipeline::on_xg_subresource_upload(uint64_t texture_base_va,
                                                   uint32_t subresource,
                                                   bool is_tiled_4kb_s,
                                                   const void* src_data,
-                                                  size_t src_bytes) {
+                                                  size_t src_bytes,
+                                                  uint32_t src_row_pitch) {
     xg_hooks_seen_.fetch_add(1, std::memory_order_relaxed);
     if (!ready_.load(std::memory_order_acquire) || !texture_base_va || !src_data || src_bytes == 0) {
         return;
@@ -761,6 +764,7 @@ void Dx12DetilePipeline::on_xg_subresource_upload(uint64_t texture_base_va,
         d.format = (format != DXGI_FORMAT_UNKNOWN) ? format : rd.Format;
         d.subresource = subresource;
         d.is_linear = !is_tiled_4kb_s;
+        d.src_row_pitch = d.is_linear ? src_row_pitch : 0u;
         d.src_data = src_data;
         d.src_bytes = src_bytes;
         if (detile_to_native_texture(native_tex, D3D12_RESOURCE_STATE_COMMON, d)) {

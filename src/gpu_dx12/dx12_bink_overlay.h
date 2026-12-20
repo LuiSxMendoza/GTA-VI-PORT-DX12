@@ -36,6 +36,7 @@ struct PresentOverlayStats {
     uint32_t bink_suppressed_h     = 0;
     bool     bink_active         = false;
     bool     guest_blitted       = false;
+    bool     in_3d_world         = false;
     uint64_t iat_hooks           = 0;
     uint64_t vram_budget_mb      = 7054;
 };
@@ -51,10 +52,11 @@ bool bink_overlay_replacing_swapchain() noexcept;
 
 class Dx12BinkOverlay {
 public:
-    static constexpr uint32_t kSlotsInFlight = 3;
-    static constexpr uint32_t kGuestSrvBase  = 3; // 3..5 per-frame guest PresentX SRV
-    static constexpr uint32_t kImGuiSrvBase  = kGuestSrvBase + kSlotsInFlight; // 6..63 ImGui
-    static constexpr uint32_t kSrvHeapSize   = 64; // 0..2 Bink, 3..5 Guest, 6..63 ImGui
+    static constexpr uint32_t kSlotsInFlight          = 3;
+    static constexpr uint32_t kGuestSrvBase           = 3; // 3..5 per-frame guest PresentX SRV
+    static constexpr uint32_t kLoadingSnapshotSrvSlot = 6; // 6 dedicated GPU loading backdrop snapshot SRV
+    static constexpr uint32_t kImGuiSrvBase           = 7; // 7..63 ImGui
+    static constexpr uint32_t kSrvHeapSize            = 64; // 0..2 Bink, 3..5 Guest, 6 LoadingSnap, 7..63 ImGui
 
     static Dx12BinkOverlay& instance();
 
@@ -75,6 +77,15 @@ public:
                             bool& out_guest_blitted,
                             uint32_t& out_bink_w,
                             uint32_t& out_bink_h);
+
+    /// R3 Bloque 3 (Mode A): Blocking 30 FPS PresentX precompile gate during 3D loading.
+    /// Invoked BEFORE presenting the frame; strictly locked out during Bink2 4K and Onboarding.
+    void run_precompile_gate_if_needed(uint64_t present_frame,
+                                       double fps,
+                                       uint32_t draws,
+                                       uint32_t dx12_draws,
+                                       uint64_t guest_present_va,
+                                       uint64_t invalid_guest_descs);
 
     void shutdown();
 
@@ -106,6 +117,8 @@ private:
                                 uint32_t win_w,
                                 uint32_t win_h,
                                 uint32_t dx12_draws = 0);
+    void capture_loading_backdrop_snapshot(ID3D12GraphicsCommandList* cmd, ID3D12Resource* src_rt);
+    bool try_blit_loading_snapshot(ID3D12GraphicsCommandList* cmd, uint32_t win_w, uint32_t win_h);
     bool ensure_bink_textures(uint32_t y_w, uint32_t y_h, uint32_t c_w, uint32_t c_h);
     void release_bink_textures();
     bool upload_bink_planes(ID3D12GraphicsCommandList* cmd,
@@ -114,7 +127,8 @@ private:
                             const void* cr_ptr, uint32_t c_pitch,
                             const void* cb_ptr);
     void pump_sdl_events(uint64_t present_frame);
-    void draw_imgui_hud(const PresentOverlayStats& st);
+    void draw_imgui_hud(const PresentOverlayStats& st,
+                        const struct PrecompileUiRenderState* forced_precompile_ui = nullptr);
     bool should_capture_verify(uint64_t frame, bool bink_active, bool bink_just_changed,
                                uint32_t dx12_draws) const;
 
@@ -186,6 +200,22 @@ private:
     double                world3d_perf_dbuf_ms_   = 0.0;
     double                world3d_perf_ops_ms_    = 0.0;
     double                world3d_perf_present_ms_ = 0.0;
+
+    // [R3c Bloque 2 & 3] Strict one-shot Mode A gate + dedicated GPU loading backdrop snapshot
+    bool                  precompile_gate_enabled_     = true;
+    uint32_t              precompile_gate_max_sec_     = 2400;
+    uint32_t              precompile_capture_sec_      = 70;
+    uint32_t              precompile_capture_seq_      = 0;
+    bool                  mode_a_completed_            = false;
+    bool                  post_onboarding_prewarm_done_ = false;
+    uint32_t              loading_screen_frames_seen_  = 0;
+    uint64_t              last_valid_loading_guest_va_ = 0;
+    ID3D12Resource*       loading_backdrop_snapshot_   = nullptr;
+    uint32_t              loading_snapshot_w_          = 0;
+    uint32_t              loading_snapshot_h_          = 0;
+    DXGI_FORMAT           loading_snapshot_fmt_        = DXGI_FORMAT_UNKNOWN;
+    uint32_t              loading_snapshot_draws_      = 0;
+    bool                  loading_snapshot_valid_      = false;
 };
 
 } // namespace mendoza::gpu

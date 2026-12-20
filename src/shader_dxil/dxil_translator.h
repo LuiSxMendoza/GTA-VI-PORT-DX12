@@ -35,6 +35,7 @@ struct TranslatedShader {
     bool                 uses_depth = false;
     bool                 from_cache = false;
     bool                 is_mega    = false;
+    bool                 giant_busy = false;
     bool                 ok         = false;
     std::string          error_msg;
 };
@@ -57,7 +58,8 @@ public:
     bool translate_stage_detailed(const mendoza::gpu::rdna2::XboxShaderStageInfo& stage,
                                   TranslatedShader& out,
                                   bool offline_o3 = false,
-                                  bool bypass_cache = false);
+                                  bool bypass_cache = false,
+                                  bool allow_giant_wait = true);
 
     /// Generates a safe signed fallback SM 6.6 DXIL for async PSO compilation.
     bool get_fallback_stage(mendoza::gpu::rdna2::ShaderStage stage,

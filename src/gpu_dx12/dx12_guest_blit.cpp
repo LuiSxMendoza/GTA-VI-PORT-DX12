@@ -5,6 +5,8 @@
 #include "dx12_bink_overlay.h"
 
 #include "dx12_context.h"
+#include "dx12_pipeline.h"
+#include "dx12_precompile_ui.h"
 #include "dx12_resource_tracker.h"
 #include "dx12_stage_inspector.h"
 #include "input/input_bridge.h"
@@ -144,12 +146,142 @@ bool Dx12BinkOverlay::try_blit_guest_present(ID3D12GraphicsCommandList* cmd,
     return true;
 }
 
-void Dx12BinkOverlay::draw_imgui_hud(const PresentOverlayStats& st) {
+void Dx12BinkOverlay::capture_loading_backdrop_snapshot(ID3D12GraphicsCommandList* cmd,
+                                                        ID3D12Resource* src_rt) {
+    if (!cmd || !src_rt || !srv_heap_) return;
+    const auto& ctx = Dx12ContextManager::instance().ctx();
+    if (!ctx.device) return;
+
+    const D3D12_RESOURCE_DESC srd = src_rt->GetDesc();
+    const DXGI_FORMAT srv_fmt = sanitize_guest_srv_format(srd.Format);
+    if (srd.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || srd.SampleDesc.Count != 1 ||
+        srd.Width == 0 || srd.Height == 0 || srv_fmt == DXGI_FORMAT_UNKNOWN) {
+        return;
+    }
+
+    const uint32_t w = static_cast<uint32_t>(srd.Width);
+    const uint32_t h = srd.Height;
+    if (!loading_backdrop_snapshot_ || loading_snapshot_w_ != w ||
+        loading_snapshot_h_ != h || loading_snapshot_fmt_ != srd.Format) {
+        safe_release(loading_backdrop_snapshot_);
+        loading_snapshot_valid_ = false;
+        loading_snapshot_w_ = 0;
+        loading_snapshot_h_ = 0;
+        loading_snapshot_fmt_ = DXGI_FORMAT_UNKNOWN;
+
+        D3D12_HEAP_PROPERTIES hp{};
+        hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+        D3D12_RESOURCE_DESC td{};
+        td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        td.Width = w;
+        td.Height = h;
+        td.DepthOrArraySize = 1;
+        td.MipLevels = 1;
+        td.Format = srd.Format;
+        td.SampleDesc.Count = 1;
+        td.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+        td.Flags = D3D12_RESOURCE_FLAG_NONE;
+
+        HRESULT hr = ctx.device->CreateCommittedResource(
+            &hp, D3D12_HEAP_FLAG_NONE, &td,
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr,
+            IID_PPV_ARGS(&loading_backdrop_snapshot_));
+        if (FAILED(hr) || !loading_backdrop_snapshot_) {
+            loading_backdrop_snapshot_ = nullptr;
+            return;
+        }
+        loading_backdrop_snapshot_->SetName(L"Mendoza_LoadingBackdropSnapshot");
+        loading_snapshot_w_ = w;
+        loading_snapshot_h_ = h;
+        loading_snapshot_fmt_ = srd.Format;
+
+        D3D12_CPU_DESCRIPTOR_HANDLE cpu = srv_heap_->GetCPUDescriptorHandleForHeapStart();
+        cpu.ptr += static_cast<SIZE_T>(kLoadingSnapshotSrvSlot) * srv_stride_;
+        D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+        srv.Format = srv_fmt;
+        srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        srv.Texture2D.MipLevels = 1;
+        ctx.device->CreateShaderResourceView(loading_backdrop_snapshot_, &srv, cpu);
+    }
+
+    // src_rt is currently in RENDER_TARGET state (active swapchain backbuffer before ImGui).
+    D3D12_RESOURCE_BARRIER pre[2]{};
+    pre[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    pre[0].Transition.pResource = src_rt;
+    pre[0].Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+    pre[0].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    pre[0].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+
+    pre[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    pre[1].Transition.pResource = loading_backdrop_snapshot_;
+    pre[1].Transition.StateBefore = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    pre[1].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+    pre[1].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    cmd->ResourceBarrier(2, pre);
+
+    cmd->CopyResource(loading_backdrop_snapshot_, src_rt);
+
+    D3D12_RESOURCE_BARRIER post[2]{};
+    post[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    post[0].Transition.pResource = src_rt;
+    post[0].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    post[0].Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
+    post[0].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+
+    post[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    post[1].Transition.pResource = loading_backdrop_snapshot_;
+    post[1].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+    post[1].Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+    post[1].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    cmd->ResourceBarrier(2, post);
+
+    loading_snapshot_valid_ = true;
+}
+
+bool Dx12BinkOverlay::try_blit_loading_snapshot(ID3D12GraphicsCommandList* cmd,
+                                                uint32_t win_w,
+                                                uint32_t win_h) {
+    if (!cmd || !guest_blit_pso_ || !guest_blit_rs_ || !srv_heap_ ||
+        !loading_backdrop_snapshot_ || !loading_snapshot_valid_ ||
+        loading_snapshot_w_ == 0 || loading_snapshot_h_ == 0) {
+        return false;
+    }
+    D3D12_GPU_DESCRIPTOR_HANDLE gpu = srv_heap_->GetGPUDescriptorHandleForHeapStart();
+    gpu.ptr += static_cast<UINT64>(kLoadingSnapshotSrvSlot) * srv_stride_;
+
+    const float win_aspect = static_cast<float>(win_w) / static_cast<float>((std::max<uint32_t>)(win_h, 1u));
+    const float src_aspect = static_cast<float>(loading_snapshot_w_) / static_cast<float>((std::max<uint32_t>)(loading_snapshot_h_, 1u));
+    float uv_const[4] = {1.0f, 1.0f, 0.0f, 0.0f};
+    if (win_aspect > src_aspect) {
+        uv_const[0] = win_aspect / src_aspect;
+        uv_const[2] = 0.5f * (1.0f - uv_const[0]);
+    } else if (win_aspect < src_aspect) {
+        uv_const[1] = src_aspect / win_aspect;
+        uv_const[3] = 0.5f * (1.0f - uv_const[1]);
+    }
+
+    ID3D12DescriptorHeap* heaps[1] = { srv_heap_ };
+    cmd->SetDescriptorHeaps(1, heaps);
+    cmd->SetGraphicsRootSignature(guest_blit_rs_);
+    cmd->SetPipelineState(guest_blit_pso_);
+    cmd->SetGraphicsRoot32BitConstants(0, 4, uv_const, 0);
+    cmd->SetGraphicsRootDescriptorTable(1, gpu);
+    cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    cmd->DrawInstanced(3, 1, 0, 0);
+    return true;
+}
+
+void Dx12BinkOverlay::draw_imgui_hud(const PresentOverlayStats& st,
+                                     const PrecompileUiRenderState* forced_precompile_ui) {
     if (!imgui_ready_) return;
 
     ImGui_ImplDX12_NewFrame();
     ImGui_ImplSDL3_NewFrame();
     ImGui::NewFrame();
+
+    // R3 Bloque 4: prewarm Vice City title/body font glyphs on frame 1 while GPU is idle.
+    Dx12PrecompileUI::instance().prewarm_fonts_if_needed();
 
     if (show_overlay_) {
         const auto& ctx_mgr = Dx12ContextManager::instance();
@@ -246,6 +378,26 @@ void Dx12BinkOverlay::draw_imgui_hud(const PresentOverlayStats& st) {
             }
         }
         ImGui::End();
+    }
+
+    // R3 Bloque 3: Top-Center Vice City pipeline compilation popup (Mode A or Mode B).
+    if (forced_precompile_ui) {
+        Dx12PrecompileUI::instance().draw_popup(*forced_precompile_ui);
+    } else {
+        auto& pipe = Dx12PipelineManager::instance();
+        const auto snap = pipe.precompile_progress();
+        // R3c.1 Bloque 2: Keep the Vice City loading backdrop + animated spinner visible continuously
+        // during post-Terms asset loading while the guest RT is flat gray (#20202C) — even when
+        // Mode A did not need to block yet due to warm cache — disappearing as soon as 3D starts.
+        if (!st.bink_active && !st.in_3d_world && loading_screen_frames_seen_ >= 3u && st.dx12_draws <= 20u) {
+            Dx12PrecompileUI::instance().draw_loading_backdrop_and_spinner(
+                1.0f, ImGui::GetTime(), "CARGANDO MUNDO 3D  -  PREPARANDO RECURSOS");
+        }
+        // R3c.1: NEVER show the precompile popup during Bink2 or Onboarding/Terms.
+        // Mode B floating toast only appears silently after Mode A (post-onboarding / 3D world).
+        const bool allow_pre_3d_toast = !st.bink_active && mode_a_completed_;
+        Dx12PrecompileUI::instance().draw_live_toast_if_needed(
+            st.in_3d_world, st.bink_active, allow_pre_3d_toast, snap);
     }
 
     ImGui::Render();

@@ -9,6 +9,7 @@
 #include "dx12_memory.h"
 #include "dx12_resource_tracker.h"
 #include "scarlett_texture_layout.h"
+#include "../os_vfs/memory_emulation.h"
 
 #include <spdlog/spdlog.h>
 
@@ -97,6 +98,41 @@ uint64_t pack_aux_stride_fmt(uint32_t fmt, uint32_t high32) {
     return static_cast<uint64_t>(fmt) | (static_cast<uint64_t>(high32) << 32);
 }
 
+bool is_valid_d3d12_shader4_mapping(uint32_t m) noexcept {
+    if ((m & 0x1000u) == 0u || (m & ~0x1FFFu) != 0u) return false;
+    for (uint32_t shift = 0u; shift < 12u; shift += 3u) {
+        if (((m >> shift) & 7u) > static_cast<uint32_t>(D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_1)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+UINT gfx10_dst_sel_to_d3d12_mapping(uint32_t dst_sel_12bit) noexcept {
+    auto map_ch = [](uint32_t sel, uint32_t fallback_comp) noexcept -> uint32_t {
+        switch (sel & 7u) {
+            case 0u: return D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_0;
+            case 1u: return D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_1;
+            case 4u: return D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_0;
+            case 5u: return D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_1;
+            case 6u: return D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_2;
+            case 7u: return D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_3;
+            default: return fallback_comp;
+        }
+    };
+    const uint32_t c0 = map_ch(dst_sel_12bit & 7u, 0u);
+    const uint32_t c1 = map_ch((dst_sel_12bit >> 3) & 7u, 1u);
+    const uint32_t c2 = map_ch((dst_sel_12bit >> 6) & 7u, 2u);
+    const uint32_t c3 = map_ch((dst_sel_12bit >> 9) & 7u, 3u);
+    return D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(c0, c1, c2, c3);
+}
+
+uint32_t pack_fmt_with_swizzle(uint32_t fmt, UINT shader4_mapping) noexcept {
+    const uint32_t fmt16 = fmt & 0xFFFFu;
+    const uint32_t swz16 = is_valid_d3d12_shader4_mapping(shader4_mapping) ? (shader4_mapping & 0x1FFFu) : 0u;
+    return fmt16 | (swz16 << 16);
+}
+
 uint32_t dxgi_format_elem_bytes(uint32_t fmt_raw) {
     const auto fmt = static_cast<DXGI_FORMAT>(fmt_raw);
     if (fmt == DXGI_FORMAT_UNKNOWN || fmt == DXGI_FORMAT_R32_TYPELESS) return 4u;
@@ -135,6 +171,118 @@ DXGI_FORMAT gfx10_img_format_to_dxgi(uint32_t img_fmt) {
 bool is_plausible_guest_va(uint64_t va) {
     // 48-bit canonical user VA, non-null, above first 64 KiB
     return va >= 0x10000ULL && va < 0x0000800000000000ULL;
+}
+
+DXGI_FORMAT dxgi_format_family(DXGI_FORMAT f) noexcept {
+    switch (f) {
+        case DXGI_FORMAT_R32G32B32A32_TYPELESS: case DXGI_FORMAT_R32G32B32A32_FLOAT:
+        case DXGI_FORMAT_R32G32B32A32_UINT: case DXGI_FORMAT_R32G32B32A32_SINT:
+            return DXGI_FORMAT_R32G32B32A32_TYPELESS;
+        case DXGI_FORMAT_R16G16B16A16_TYPELESS: case DXGI_FORMAT_R16G16B16A16_FLOAT:
+        case DXGI_FORMAT_R16G16B16A16_UNORM: case DXGI_FORMAT_R16G16B16A16_UINT:
+        case DXGI_FORMAT_R16G16B16A16_SNORM: case DXGI_FORMAT_R16G16B16A16_SINT:
+            return DXGI_FORMAT_R16G16B16A16_TYPELESS;
+        case DXGI_FORMAT_R32G32_TYPELESS: case DXGI_FORMAT_R32G32_FLOAT:
+        case DXGI_FORMAT_R32G32_UINT: case DXGI_FORMAT_R32G32_SINT:
+            return DXGI_FORMAT_R32G32_TYPELESS;
+        case DXGI_FORMAT_R32G8X24_TYPELESS: case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
+        case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS: case DXGI_FORMAT_X32_TYPELESS_G8X24_UINT:
+            return DXGI_FORMAT_R32G8X24_TYPELESS;
+        case DXGI_FORMAT_R10G10B10A2_TYPELESS: case DXGI_FORMAT_R10G10B10A2_UNORM:
+        case DXGI_FORMAT_R10G10B10A2_UINT:
+            return DXGI_FORMAT_R10G10B10A2_TYPELESS;
+        case DXGI_FORMAT_R8G8B8A8_TYPELESS: case DXGI_FORMAT_R8G8B8A8_UNORM:
+        case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB: case DXGI_FORMAT_R8G8B8A8_UINT:
+        case DXGI_FORMAT_R8G8B8A8_SNORM: case DXGI_FORMAT_R8G8B8A8_SINT:
+            return DXGI_FORMAT_R8G8B8A8_TYPELESS;
+        case DXGI_FORMAT_B8G8R8A8_TYPELESS: case DXGI_FORMAT_B8G8R8A8_UNORM:
+        case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+            return DXGI_FORMAT_B8G8R8A8_TYPELESS;
+        case DXGI_FORMAT_R16G16_TYPELESS: case DXGI_FORMAT_R16G16_FLOAT:
+        case DXGI_FORMAT_R16G16_UNORM: case DXGI_FORMAT_R16G16_UINT:
+        case DXGI_FORMAT_R16G16_SNORM: case DXGI_FORMAT_R16G16_SINT:
+            return DXGI_FORMAT_R16G16_TYPELESS;
+        case DXGI_FORMAT_R32_TYPELESS: case DXGI_FORMAT_D32_FLOAT:
+        case DXGI_FORMAT_R32_FLOAT: case DXGI_FORMAT_R32_UINT: case DXGI_FORMAT_R32_SINT:
+            return DXGI_FORMAT_R32_TYPELESS;
+        case DXGI_FORMAT_R24G8_TYPELESS: case DXGI_FORMAT_D24_UNORM_S8_UINT:
+        case DXGI_FORMAT_R24_UNORM_X8_TYPELESS: case DXGI_FORMAT_X24_TYPELESS_G8_UINT:
+            return DXGI_FORMAT_R24G8_TYPELESS;
+        case DXGI_FORMAT_R8G8_TYPELESS: case DXGI_FORMAT_R8G8_UNORM:
+        case DXGI_FORMAT_R8G8_UINT: case DXGI_FORMAT_R8G8_SNORM: case DXGI_FORMAT_R8G8_SINT:
+            return DXGI_FORMAT_R8G8_TYPELESS;
+        case DXGI_FORMAT_R16_TYPELESS: case DXGI_FORMAT_R16_FLOAT:
+        case DXGI_FORMAT_D16_UNORM: case DXGI_FORMAT_R16_UNORM:
+        case DXGI_FORMAT_R16_UINT: case DXGI_FORMAT_R16_SNORM: case DXGI_FORMAT_R16_SINT:
+            return DXGI_FORMAT_R16_TYPELESS;
+        case DXGI_FORMAT_R8_TYPELESS: case DXGI_FORMAT_R8_UNORM:
+        case DXGI_FORMAT_R8_UINT: case DXGI_FORMAT_R8_SNORM: case DXGI_FORMAT_R8_SINT:
+        case DXGI_FORMAT_A8_UNORM:
+            return DXGI_FORMAT_R8_TYPELESS;
+        case DXGI_FORMAT_BC1_TYPELESS: case DXGI_FORMAT_BC1_UNORM: case DXGI_FORMAT_BC1_UNORM_SRGB:
+            return DXGI_FORMAT_BC1_TYPELESS;
+        case DXGI_FORMAT_BC2_TYPELESS: case DXGI_FORMAT_BC2_UNORM: case DXGI_FORMAT_BC2_UNORM_SRGB:
+            return DXGI_FORMAT_BC2_TYPELESS;
+        case DXGI_FORMAT_BC3_TYPELESS: case DXGI_FORMAT_BC3_UNORM: case DXGI_FORMAT_BC3_UNORM_SRGB:
+            return DXGI_FORMAT_BC3_TYPELESS;
+        case DXGI_FORMAT_BC4_TYPELESS: case DXGI_FORMAT_BC4_UNORM: case DXGI_FORMAT_BC4_SNORM:
+            return DXGI_FORMAT_BC4_TYPELESS;
+        case DXGI_FORMAT_BC5_TYPELESS: case DXGI_FORMAT_BC5_UNORM: case DXGI_FORMAT_BC5_SNORM:
+            return DXGI_FORMAT_BC5_TYPELESS;
+        case DXGI_FORMAT_BC6H_TYPELESS: case DXGI_FORMAT_BC6H_UF16: case DXGI_FORMAT_BC6H_SF16:
+            return DXGI_FORMAT_BC6H_TYPELESS;
+        case DXGI_FORMAT_BC7_TYPELESS: case DXGI_FORMAT_BC7_UNORM: case DXGI_FORMAT_BC7_UNORM_SRGB:
+            return DXGI_FORMAT_BC7_TYPELESS;
+        default: return f;
+    }
+}
+
+bool same_dxgi_format_family(DXGI_FORMAT a, DXGI_FORMAT b) noexcept {
+    return dxgi_format_family(a) == dxgi_format_family(b);
+}
+
+bool try_replace_incompatible_texture_va(uint64_t gpu_va, DXGI_FORMAT view_fmt,
+                                           uint32_t hint_w = 0u, uint32_t hint_h = 0u) {
+    if (gpu_va == 0ULL || view_fmt == DXGI_FORMAT_UNKNOWN) return false;
+    auto& tracker = Dx12ResourceTracker::instance();
+    Dx12ResolvedResource rr{};
+    if (!tracker.resolve_va(gpu_va, rr)) return false;
+    if (rr.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) return false;
+    if ((rr.state_flags & (kDx12ResFlagRenderTarget | kDx12ResFlagDepthStencil | kDx12ResFlagBuffer)) != 0u) {
+        return false;
+    }
+    if (rr.base_va == gpu_va && same_dxgi_format_family(rr.desc.Format, view_fmt)) {
+        return false;
+    }
+    const uint64_t rva = mendoza::os::resolve_gpu_alias_readable_va(gpu_va);
+    if (!com_is_mem_readable(reinterpret_cast<const void*>(rva), 64u)) {
+        return false;
+    }
+    D3D12_RESOURCE_DESC nd = rr.desc;
+    nd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    if (hint_w >= 1u && hint_w <= 16384u && hint_h >= 1u && hint_h <= 16384u) {
+        nd.Width = hint_w;
+        nd.Height = hint_h;
+    }
+    nd.DepthOrArraySize = 1u;
+    nd.MipLevels = (std::max<UINT16>)(nd.MipLevels, static_cast<UINT16>(1u));
+    nd.Format = view_fmt;
+    nd.SampleDesc = {1u, 0u};
+    nd.Flags = D3D12_RESOURCE_FLAG_NONE;
+    const ScarlettTextureLayout layout_info = compute_scarlett_texture_layout(nd);
+    uint64_t sz = layout_info.size_bytes;
+    if (sz == 0ULL || sz > (64ULL * 1024ULL * 1024ULL)) return false;
+    if ((gpu_va & 0xFFFFULL) != 0ULL && layout_info.mips[0].size_bytes <= 4096ULL) {
+        sz = 4096ULL;
+    }
+    if (!tracker.register_untracked_texture(gpu_va, nd, sz, /*allow_replace=*/true)) {
+        return false;
+    }
+    {
+        std::lock_guard lk(g_raw_cache_mtx);
+        g_failed_promote_frame_cache.erase(gpu_va);
+    }
+    return true;
 }
 
 constexpr uint64_t kSlot70MaxPromoteBytes     = 128ULL * 1024ULL * 1024ULL;
@@ -241,21 +389,43 @@ void guest_create_srv(void* pRes,
 
     D3D12_SHADER_RESOURCE_VIEW_DESC desc_copy{};
     const D3D12_SHADER_RESOURCE_VIEW_DESC* valid_desc = nullptr;
+    UINT swizzle = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
     if (pDesc && com_is_mem_readable(pDesc, sizeof(*pDesc))) {
         desc_copy = *pDesc;
         valid_desc = &desc_copy;
         if (desc_copy.Format != DXGI_FORMAT_UNKNOWN) {
             fmt = static_cast<uint32_t>(desc_copy.Format);
         }
+        if (is_valid_d3d12_shader4_mapping(desc_copy.Shader4ComponentMapping)) {
+            swizzle = desc_copy.Shader4ComponentMapping;
+        }
         if (desc_copy.ViewDimension == D3D12_SRV_DIMENSION_BUFFER &&
             desc_copy.Buffer.StructureByteStride > 0) {
             stride_or_w = desc_copy.Buffer.StructureByteStride;
         }
     }
-    d.aux_stride_fmt = pack_aux_stride_fmt(fmt, stride_or_w);
+    d.aux_stride_fmt = pack_aux_stride_fmt(pack_fmt_with_swizzle(fmt, swizzle), stride_or_w);
 
     d.heap_idx = 0u;
     ID3D12Resource* native_res = try_acquire_existing_native(d.gpu_va, nullptr, /*allow_promote=*/false);
+    if (native_res && valid_desc && valid_desc->Format != DXGI_FORMAT_UNKNOWN) {
+        const D3D12_RESOURCE_DESC rdesc = native_res->GetDesc();
+        if (rdesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
+            !same_dxgi_format_family(rdesc.Format, valid_desc->Format)) {
+            uint32_t hw = 0u, hh = 0u;
+            if (pRes && is_mendoza_com_obj(pRes)) {
+                const auto* r = static_cast<const MendozaResourceX*>(pRes);
+                if (r->kind == ComObjKind::Resource) {
+                    hw = static_cast<uint32_t>(r->desc.Width & 0xFFFFFFFFULL);
+                    hh = r->desc.Height;
+                }
+            }
+            if (try_replace_incompatible_texture_va(d.gpu_va, valid_desc->Format, hw, hh)) {
+                native_res->Release();
+                native_res = try_acquire_existing_native(d.gpu_va, nullptr, /*allow_promote=*/false);
+            }
+        }
+    }
     if (native_res) {
         const uint32_t slot = dm.alloc_persistent_slot();
         if (slot != 0u) {
@@ -404,17 +574,28 @@ void guest_device_slot70(uint64_t a1, uint64_t a2, uint64_t dest_ptr,
 
     uint32_t width = 0;
     uint32_t height = 0;
+    uint16_t depth_or_array = 1u;
+    uint16_t mip_levels = 1u;
+    uint32_t layout_raw = 0u;
+    uint64_t align_raw = 0ULL;
     uint32_t fmt = 0;
     uint32_t dim = 0;
     uint64_t gpu_va = 0;
     uint64_t res_ptr = 0;
     uint32_t stride_or_meta = 0;
 
-    // a1 (q1[0..7]): width = q1[2] & 0xFFFFFFFF, height = q1[3] & 0xFFFFFFFF
+    // a1 (q1[0..7]): D3D12_RESOURCE_DESC (width=q1[2], height=q1[3]&0xFFFFFFFF,
+    // depth=(q1[3]>>32)&0xFFFF, mips=(q1[3]>>48)&0xFFFF, layout=q1[5]>>32)
     if (a1 && com_is_mem_readable(reinterpret_cast<const void*>(a1), 64)) {
         const auto* q1 = reinterpret_cast<const uint64_t*>(a1);
+        align_raw = q1[1];
         width = static_cast<uint32_t>(q1[2] & 0xFFFFFFFFULL);
         height = static_cast<uint32_t>(q1[3] & 0xFFFFFFFFULL);
+        const uint16_t d1 = static_cast<uint16_t>((q1[3] >> 32) & 0xFFFFULL);
+        const uint16_t m1 = static_cast<uint16_t>((q1[3] >> 48) & 0xFFFFULL);
+        if (d1 >= 1u && d1 <= 2048u) depth_or_array = d1;
+        if (m1 >= 1u && m1 <= 16u) mip_levels = m1;
+        layout_raw = static_cast<uint32_t>(q1[5] >> 32);
     }
 
     D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
@@ -452,14 +633,16 @@ void guest_device_slot70(uint64_t a1, uint64_t a2, uint64_t dest_ptr,
             }
             has_srv_desc = true;
         } else {
+            const uint32_t q2_swz = static_cast<uint32_t>(q2[1] & 0xFFFFFFFFULL);
+            if (is_valid_d3d12_shader4_mapping(q2_swz)) {
+                srv.Shader4ComponentMapping = q2_swz;
+            }
             if (dim >= 2u && dim <= 10u) {
                 if (dim == 8u) {
                     srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
                     srv.Texture3D.MipLevels = ~0u;
-                } else if (dim == 2u && height == 1u) {
-                    srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE1D;
-                    srv.Texture1D.MipLevels = ~0u;
                 } else {
+                    // Promote 1D (W x 1) as TEXTURE2D (W x 1) to match HLSL SM 6.6 Texture2D<float4>.
                     srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
                     srv.Texture2D.MipLevels = ~0u;
                 }
@@ -526,7 +709,8 @@ void guest_device_slot70(uint64_t a1, uint64_t a2, uint64_t dest_ptr,
             if (!is_non_stack_va(cand, stack_ref)) return false;
             Dx12ResolvedResource rr{};
             if (Dx12ResourceTracker::instance().resolve_va(cand, rr)) return true;
-            return com_is_mem_readable(reinterpret_cast<const void*>(cand), 16u);
+            const uint64_t rva = mendoza::os::resolve_gpu_alias_readable_va(cand);
+            return com_is_mem_readable(reinterpret_cast<const void*>(rva), 16u);
         };
 
         if (gpu_va == 0ULL && q2_ptr && is_valid_data_va(q2_ptr[4], a1)) {
@@ -580,9 +764,59 @@ void guest_device_slot70(uint64_t a1, uint64_t a2, uint64_t dest_ptr,
     d.magic_kind = make_guest_desc_magic(GuestDescKind::Slot70);
     d.gpu_va = gpu_va;
     d.resource_ptr = res_ptr;
-    d.aux_stride_fmt = pack_aux_stride_fmt(fmt, stride_or_meta);
+    d.aux_stride_fmt = pack_aux_stride_fmt(pack_fmt_with_swizzle(fmt, srv.Shader4ComponentMapping), stride_or_meta);
 
     d.heap_idx = 0u;
+    // Register untracked guest textures (e.g. RAGE UI/streaming textures placed directly in
+    // unified memory without CreatePlacedResource) so lazy promotion uploads/detiles them
+    // as Texture2D/3D instead of falling back to RawBuf.
+    if (gpu_va != 0ULL && dim >= 2u && dim <= 10u && fmt != 0u && fmt != 0x1688u &&
+        width >= 1u && width <= 16384u && height >= 1u && height <= 16384u) {
+        auto& tracker = Dx12ResourceTracker::instance();
+        Dx12ResolvedResource existing{};
+        const uint64_t readable_va = mendoza::os::resolve_gpu_alias_readable_va(gpu_va);
+        const bool has_existing = tracker.resolve_va(gpu_va, existing);
+        bool should_replace_untracked = false;
+        if (has_existing &&
+            (existing.state_flags & (kDx12ResFlagRenderTarget | kDx12ResFlagDepthStencil | kDx12ResFlagBuffer)) == 0u) {
+            const auto new_dim = (dim == 8u) ? D3D12_RESOURCE_DIMENSION_TEXTURE3D
+                                             : D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+            const auto req_fmt = static_cast<DXGI_FORMAT>(fmt);
+            if (existing.base_va != gpu_va ||
+                existing.desc.Dimension != new_dim ||
+                existing.desc.Width != width ||
+                existing.desc.Height != height ||
+                !same_dxgi_format_family(existing.desc.Format, req_fmt)) {
+                should_replace_untracked = true;
+            }
+        }
+        if ((!has_existing || should_replace_untracked) &&
+            com_is_mem_readable(reinterpret_cast<const void*>(readable_va), 64u)) {
+            D3D12_RESOURCE_DESC tdesc{};
+            tdesc.Dimension = (dim == 8u) ? D3D12_RESOURCE_DIMENSION_TEXTURE3D
+                                          : D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+            tdesc.Alignment = ((gpu_va & 0xFFFFULL) != 0ULL || align_raw == 4096ULL) ? 4096ULL : 0ULL;
+            tdesc.Width = width;
+            tdesc.Height = (dim == 2u && height <= 1u) ? 1u : height;
+            tdesc.DepthOrArraySize = (tdesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D) ? depth_or_array : 1u;
+            tdesc.MipLevels = mip_levels;
+            tdesc.Format = static_cast<DXGI_FORMAT>(fmt);
+            tdesc.SampleDesc = {1u, 0u};
+            tdesc.Layout = static_cast<D3D12_TEXTURE_LAYOUT>(layout_raw);
+            tdesc.Flags = D3D12_RESOURCE_FLAG_NONE;
+
+            const ScarlettTextureLayout layout_info = compute_scarlett_texture_layout(tdesc);
+            uint64_t sz = layout_info.size_bytes;
+            if (sz > 0ULL && sz <= (64ULL * 1024ULL * 1024ULL)) {
+                // If base_va is 4 KiB-aligned (packed small textures), avoid over-sizing beyond 4 KiB
+                // when mip0 fits in 4 KiB so adjacent textures at +0x1000 do not overlap.
+                if ((gpu_va & 0xFFFFULL) != 0ULL && layout_info.mips[0].size_bytes <= 4096ULL) {
+                    sz = 4096ULL;
+                }
+                tracker.register_untracked_texture(gpu_va, tdesc, sz, should_replace_untracked);
+            }
+        }
+    }
     uint64_t off = 0;
     ID3D12Resource* native_res = try_acquire_existing_native(gpu_va, &off, /*allow_promote=*/false);
     if (native_res) {
@@ -766,14 +1000,30 @@ CachedRawDescEntry resolve_raw_desc32_cached(const uint32_t raw_dwords[8], bool 
     const uint64_t target_va = img.valid ? img.gpu_va : buf.gpu_va;
     ID3D12Resource* native_res = try_acquire_existing_native(target_va);
     if (img.valid) {
+        if (img.rsrc_type == 10u) {
+            if (native_res) native_res->Release();
+            cache_store_raw(CachedRawDescEntry{});
+            if (record_invalid_stat) dm.record_invalid_guest_desc();
+            return {};
+        }
+        if (native_res && img.dxgi_format != DXGI_FORMAT_UNKNOWN) {
+            const D3D12_RESOURCE_DESC rdesc = native_res->GetDesc();
+            if (rdesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
+                !same_dxgi_format_family(rdesc.Format, img.dxgi_format) &&
+                try_replace_incompatible_texture_va(target_va, img.dxgi_format, img.width, img.height)) {
+                native_res->Release();
+                native_res = try_acquire_existing_native(target_va);
+            }
+        }
         D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
-        srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        srv.Shader4ComponentMapping = img.shader4_mapping;
         srv.Format = img.dxgi_format;
-        srv.ViewDimension = (img.rsrc_type == 10u) ? D3D12_SRV_DIMENSION_TEXTURE3D
-                                                   : D3D12_SRV_DIMENSION_TEXTURE2D;
+        srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
         srv.Texture2D.MipLevels = ~0u;
         const D3D12_SHADER_RESOURCE_VIEW_DESC* srv_ptr =
-            (img.dxgi_format != DXGI_FORMAT_UNKNOWN) ? &srv : nullptr;
+            (img.dxgi_format != DXGI_FORMAT_UNKNOWN ||
+             img.shader4_mapping != D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING)
+            ? &srv : nullptr;
         const GuestDescKind written = dm.write_srv(dyn_slot, native_res, srv_ptr);
         if (native_res) native_res->Release();
         if (written == GuestDescKind::Null) {
@@ -824,7 +1074,7 @@ CachedRawDescEntry resolve_raw_desc32_cached(const uint32_t raw_dwords[8], bool 
     // multi-MB redundant uploads per submit).
     auto& mem = Dx12MemoryManager::instance();
     const size_t max_upload = static_cast<size_t>((std::min<uint64_t>)(byte_len, 64ULL * 1024ULL));
-    const auto* src_bytes = reinterpret_cast<const uint8_t*>(target_va);
+    const auto* src_bytes = reinterpret_cast<const uint8_t*>(mendoza::os::resolve_gpu_alias_readable_va(target_va));
     size_t upload_bytes = 0u;
     if (mem.is_initialized() && max_upload > 0u) {
         upload_bytes = com_probe_readable_bytes(src_bytes, max_upload);
@@ -873,7 +1123,8 @@ DecodedRawBufRsrc decode_raw_sq_buf_rsrc(const uint32_t words[4]) {
         if (va >= 0x0000700000000000ULL) {
             return out;
         }
-        if (!com_is_mem_readable(reinterpret_cast<const void*>(va), 4u)) {
+        const uint64_t rva = mendoza::os::resolve_gpu_alias_readable_va(va);
+        if (!com_is_mem_readable(reinterpret_cast<const void*>(rva), 4u)) {
             return out;
         }
     }
@@ -896,6 +1147,7 @@ DecodedRawImgRsrc decode_raw_sq_img_rsrc(const uint32_t words[8]) {
     const uint32_t height = ((words[2] >> 14) & 0x3FFFu) + 1u;
     const uint32_t rsrc_type = (words[3] >> 28) & 0xFu;
     const uint32_t img_format = (words[1] >> 20) & 0x1FFu;
+    const uint32_t dst_sel = words[3] & 0x0FFFu;
     // Reject negative floats (e.g. -1.0f = 0xBF800000 -> rsrc_type=11) or non-image constants
     // in root tables by requiring the 256B-aligned VA to resolve to a tracked guest texture.
     Dx12ResolvedResource rr{};
@@ -908,6 +1160,8 @@ DecodedRawImgRsrc decode_raw_sq_img_rsrc(const uint32_t words[8]) {
     out.height = height;
     out.rsrc_type = rsrc_type;
     out.img_format = img_format;
+    out.dst_sel = dst_sel;
+    out.shader4_mapping = gfx10_dst_sel_to_d3d12_mapping(dst_sel);
     out.dxgi_format = gfx10_img_format_to_dxgi(img_format & 0x7Fu);
     out.valid = true;
     return out;
@@ -978,6 +1232,40 @@ bool resolve_guest_desc32_inplace(uint32_t dwords[8], bool is_sampler) {
 
         uint64_t off = 0;
         ID3D12Resource* native_res = try_acquire_existing_native(gd.gpu_va, &off, true);
+        if (!native_res && !want_uav && orig_kind == GuestDescKind::Slot70) {
+            // Lazy untracked registration if memory was not yet readable or was skipped during Slot70.
+            const uint32_t packed_lo = static_cast<uint32_t>(gd.aux_stride_fmt & 0xFFFFFFFFULL);
+            const uint32_t saved_fmt = packed_lo & 0xFFFFu;
+            const uint32_t packed_hi = static_cast<uint32_t>(gd.aux_stride_fmt >> 32);
+            const uint32_t hw = (packed_hi >> 16) & 0xFFFFu;
+            const uint32_t hh = packed_hi & 0xFFFFu;
+            if (saved_fmt != 0u && saved_fmt != 0x1688u && hw >= 1u && hw <= 16384u && hh >= 1u && hh <= 16384u) {
+                const uint64_t readable_va = mendoza::os::resolve_gpu_alias_readable_va(gd.gpu_va);
+                if (com_is_mem_readable(reinterpret_cast<const void*>(readable_va), 64u)) {
+                    D3D12_RESOURCE_DESC tdesc{};
+                    tdesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+                    tdesc.Alignment = ((gd.gpu_va & 0xFFFFULL) != 0ULL) ? 4096ULL : 0ULL;
+                    tdesc.Width = hw;
+                    tdesc.Height = hh;
+                    tdesc.DepthOrArraySize = 1u;
+                    tdesc.MipLevels = 1u;
+                    tdesc.Format = static_cast<DXGI_FORMAT>(saved_fmt);
+                    tdesc.SampleDesc = {1u, 0u};
+                    tdesc.Layout = static_cast<D3D12_TEXTURE_LAYOUT>(0x105u); // SW_4KB_S default for Scarlett UI textures
+                    tdesc.Flags = D3D12_RESOURCE_FLAG_NONE;
+                    const ScarlettTextureLayout layout_info = compute_scarlett_texture_layout(tdesc);
+                    uint64_t sz = layout_info.size_bytes;
+                    if (sz > 0ULL && sz <= (64ULL * 1024ULL * 1024ULL)) {
+                        if ((gd.gpu_va & 0xFFFFULL) != 0ULL && layout_info.mips[0].size_bytes <= 4096ULL) {
+                            sz = 4096ULL;
+                        }
+                        if (Dx12ResourceTracker::instance().register_untracked_texture(gd.gpu_va, tdesc, sz, false)) {
+                            native_res = try_acquire_existing_native(gd.gpu_va, &off, true);
+                        }
+                    }
+                }
+            }
+        }
         if (native_res) {
             const uint32_t dyn_slot = dm.alloc_dynamic_slot();
             GuestDescKind written = GuestDescKind::Null;
@@ -989,12 +1277,48 @@ bool resolve_guest_desc32_inplace(uint32_t dwords[8], bool is_sampler) {
                         : dm.write_raw_buffer_srv(dyn_slot, native_res, off, 0u);
                     if (ok) written = want_uav ? GuestDescKind::Uav : GuestDescKind::RawBuf;
                 } else {
-                    written = want_uav
-                        ? dm.write_uav(dyn_slot, native_res, nullptr)
-                        : dm.write_srv(dyn_slot, native_res, nullptr);
+                    if (want_uav) {
+                        written = dm.write_uav(dyn_slot, native_res, nullptr);
+                    } else {
+                        const uint32_t packed_lo = static_cast<uint32_t>(gd.aux_stride_fmt & 0xFFFFFFFFULL);
+                        const uint32_t saved_fmt = packed_lo & 0xFFFFu;
+                        const uint32_t saved_swz = (packed_lo >> 16) & 0xFFFFu;
+                        const bool has_saved_fmt = (saved_fmt != 0u && saved_fmt != 0x1688u);
+                        const bool has_custom_swz = is_valid_d3d12_shader4_mapping(saved_swz) &&
+                            saved_swz != D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                        if (has_saved_fmt && rdesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
+                            !same_dxgi_format_family(rdesc.Format, static_cast<DXGI_FORMAT>(saved_fmt))) {
+                            uint32_t hw = 0u, hh = 0u;
+                            if (orig_kind == GuestDescKind::Slot70) {
+                                const uint32_t hi = static_cast<uint32_t>(gd.aux_stride_fmt >> 32);
+                                hw = (hi >> 16) & 0xFFFFu;
+                                hh = hi & 0xFFFFu;
+                            }
+                            if (try_replace_incompatible_texture_va(gd.gpu_va, static_cast<DXGI_FORMAT>(saved_fmt), hw, hh)) {
+                                native_res->Release();
+                                native_res = try_acquire_existing_native(gd.gpu_va, &off, true);
+                            }
+                        }
+                        if (native_res) {
+                            if (has_saved_fmt || has_custom_swz) {
+                                D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+                                srv.Shader4ComponentMapping = is_valid_d3d12_shader4_mapping(saved_swz)
+                                    ? saved_swz
+                                    : D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                                srv.Format = has_saved_fmt
+                                    ? static_cast<DXGI_FORMAT>(saved_fmt)
+                                    : DXGI_FORMAT_UNKNOWN;
+                                srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+                                srv.Texture2D.MipLevels = ~0u;
+                                written = dm.write_srv(dyn_slot, native_res, &srv);
+                            } else {
+                                written = dm.write_srv(dyn_slot, native_res, nullptr);
+                            }
+                        }
+                    }
                 }
             }
-            native_res->Release();
+            if (native_res) native_res->Release();
             if (written != GuestDescKind::Null) {
                 cache_store_lazy(CachedRawDescEntry{dyn_slot, written, 0u, 0u});
                 dwords[0] = make_guest_desc_magic(written);
@@ -1014,7 +1338,7 @@ bool resolve_guest_desc32_inplace(uint32_t dwords[8], bool is_sampler) {
             auto& mem = Dx12MemoryManager::instance();
             const uint32_t hint_sz = static_cast<uint32_t>(gd.aux_stride_fmt >> 32);
             const size_t want_sz = (hint_sz >= 16u && hint_sz <= 65536u) ? hint_sz : 4096u;
-            const auto* src = reinterpret_cast<const uint8_t*>(gd.gpu_va);
+            const auto* src = reinterpret_cast<const uint8_t*>(mendoza::os::resolve_gpu_alias_readable_va(gd.gpu_va));
             const size_t avail = com_probe_readable_bytes(src, want_sz);
             if (mem.is_initialized() && avail > 0u) {
                 const size_t aligned = (avail + 255u) & ~size_t(255u);

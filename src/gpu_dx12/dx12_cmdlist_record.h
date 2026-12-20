@@ -16,6 +16,7 @@ namespace mendoza::gpu {
 
 constexpr uint32_t kMaxOpsPerCmdList = 32768u;
 constexpr uint32_t kMaxRecordedRootBindings = 16u;
+constexpr uint8_t kMaxIndirectRootArgs = 8u;
 constexpr uint8_t kMaxClearRects = 8u;
 
 enum class RecordedRootKind : uint8_t {
@@ -24,6 +25,14 @@ enum class RecordedRootKind : uint8_t {
     Srv   = 2,
     Uav   = 3,
     Table = 4,
+};
+
+struct RecordedIndirectRootArg {
+    RecordedRootKind kind        = RecordedRootKind::None; // None = 32-bit constants, else Cbv/Srv/Uav
+    uint8_t          sgpr_offset = 0;
+    uint8_t          num_values  = 0; // For 32-bit constants
+    uint8_t          shader_reg  = 0;
+    uint16_t         byte_offset = 0;
 };
 
 struct RecordedRootBinding {
@@ -55,9 +64,13 @@ struct RecordedOp {
     bool           has_vp  = false;
     bool           has_sc  = false;
     bool           indirect_has_roots = false;
+    bool           rs_has_tables = false;
+    uint8_t        rs_total_sgprs = 0;
     uint8_t        num_rtvs = 0;
     uint8_t        dsv_stencil = 0;
     uint8_t        num_root_bindings = 0;
+    uint8_t        num_indirect_root_args = 0;
+    RecordedIndirectRootArg indirect_root_args[kMaxIndirectRootArgs]{};
     IndirectExecKind indirect_kind = IndirectExecKind::Unknown;
     uint64_t       pso_key = 0;
     uint32_t       count = 0;
@@ -117,6 +130,11 @@ struct RecordedOp {
     uint32_t                 dst_z = 0;
     bool                     has_src_box = false;
     D3D12_BOX                src_box{};
+    // R3b Bloque 5: dynamic Output-Merger blend factor (slot 23) and stencil ref (slot 24).
+    bool                     has_blend_factor = false;
+    float                    blend_factor[4]  = {1.f, 1.f, 1.f, 1.f};
+    bool                     has_stencil_ref  = false;
+    uint32_t                 stencil_ref      = 0u;
 };
 
 struct GuestCmdRecordBuffer {
@@ -136,9 +154,17 @@ struct GuestCmdRecordBuffer {
     MendozaGuestDesc rtvs[8]{};
     bool             has_dsv = false;
     MendozaGuestDesc dsv{};
+    bool             has_blend_factor = false;
+    float            blend_factor[4]  = {1.f, 1.f, 1.f, 1.f};
+    bool             has_stencil_ref  = false;
+    uint32_t         stencil_ref      = 0u;
 
     std::vector<MendozaRootParamInfo> gfx_rs_params;
     std::vector<MendozaRootParamInfo> cs_rs_params;
+    uint8_t             gfx_rs_total_sgprs = 0;
+    uint8_t             cs_rs_total_sgprs  = 0;
+    bool                gfx_rs_has_tables  = false;
+    bool                cs_rs_has_tables   = false;
     uint32_t            gfx_consts[32]{};
     uint32_t            cs_consts[32]{};
     RecordedRootBinding gfx_root_bindings[kMaxRecordedRootBindings]{};
@@ -162,8 +188,16 @@ struct GuestCmdRecordBuffer {
         std::memset(rtvs, 0, sizeof(rtvs));
         has_dsv = false;
         dsv = {};
+        has_blend_factor = false;
+        blend_factor[0] = blend_factor[1] = blend_factor[2] = blend_factor[3] = 1.f;
+        has_stencil_ref = false;
+        stencil_ref = 0u;
         gfx_rs_params.clear();
         cs_rs_params.clear();
+        gfx_rs_total_sgprs = 0;
+        cs_rs_total_sgprs  = 0;
+        gfx_rs_has_tables  = false;
+        cs_rs_has_tables   = false;
         std::memset(gfx_consts, 0, sizeof(gfx_consts));
         std::memset(cs_consts, 0, sizeof(cs_consts));
         std::memset(gfx_root_bindings, 0, sizeof(gfx_root_bindings));

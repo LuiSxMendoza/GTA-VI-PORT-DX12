@@ -12,8 +12,11 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <Windows.h>
+#include <psapi.h>
 
+#include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdio>
 #include <cstring>
@@ -27,17 +30,86 @@ namespace {
 
 using namespace mendoza::gpu::detile_detail;
 
-// R2c: Concurrency control preserving RAM headroom while unlocking multi-core DXC.
-//   - Medium/heavy shaders (is_mega_shader && HLSL < 320 KB): up to 4 concurrent DXC compiles
-//     using independent thread_local IDxcCompiler3 instances.
-//   - Truly giant shaders (HLSL >= 320 KB): serialized to 1 concurrent compile.
-constexpr uint32_t kMaxConcurrentHeavyDxc = 3u;
+// R2c/R3: Concurrency control preserving RAM headroom while unlocking multi-core DXC.
+//   - Medium/heavy shaders (is_mega_shader && HLSL < 320 KB): up to 6 concurrent DXC compiles
+//     using independent thread_local IDxcCompiler3 instances (leaves CPU/RAM headroom for PresentX/DWM).
+//   - Giant shaders (HLSL >= 320 KB): default 1 concurrent compile in live gameplay (Mode B),
+//     raised dynamically during Mode A loading screen / offline precompiler (with physical + RSS RAM guard).
+constexpr uint32_t kMaxConcurrentHeavyDxc = 6u;
 constexpr size_t   kGiantHlslBytes        = 320u * 1024u;
+constexpr uint64_t kGiantRamGuardBytes    = 4096ULL * 1024ULL * 1024ULL; // keep >= 4 GB free host RAM
+constexpr uint64_t kGiantRssHardBytes     = 14336ULL * 1024ULL * 1024ULL; // throttle to 1 slot above 14 GB RSS/priv
+constexpr uint64_t kGiantRssSoftBytes     = 11776ULL * 1024ULL * 1024ULL; // throttle to 2 slots above 11.5 GB RSS/priv
 std::mutex              g_heavy_sem_mtx;
 std::condition_variable g_heavy_sem_cv;
 uint32_t                g_heavy_active = 0u;
-std::mutex              g_giant_shader_mtx;
+std::mutex              g_giant_sem_mtx;
+std::condition_variable g_giant_sem_cv;
+uint32_t                g_giant_active    = 0u;
+uint32_t                g_giant_max_slots = 1u;
 std::mutex              g_init_mtx;
+
+uint32_t effective_giant_limit_locked() noexcept {
+    uint32_t limit = g_giant_max_slots;
+    if (limit <= 1u) return 1u;
+    PROCESS_MEMORY_COUNTERS_EX pmc{};
+    pmc.cb = sizeof(pmc);
+    if (K32GetProcessMemoryInfo(GetCurrentProcess(),
+                                reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc),
+                                sizeof(pmc))) {
+        const uint64_t max_proc = (std::max)(static_cast<uint64_t>(pmc.PrivateUsage),
+                                             static_cast<uint64_t>(pmc.WorkingSetSize));
+        if (max_proc >= kGiantRssHardBytes) {
+            return 1u;
+        }
+        if (max_proc >= kGiantRssSoftBytes) {
+            limit = (std::min)(limit, 2u);
+        }
+    }
+    MEMORYSTATUSEX ms{};
+    ms.dwLength = sizeof(ms);
+    if (GlobalMemoryStatusEx(&ms)) {
+        if (ms.ullAvailPhys < kGiantRamGuardBytes) {
+            return 1u;
+        }
+        if (ms.ullAvailPhys < (kGiantRamGuardBytes + 3072ULL * 1024ULL * 1024ULL)) {
+            limit = (std::min)(limit, 2u);
+        }
+    }
+    return limit;
+}
+
+struct GiantDxcPermit {
+    bool acquired = false;
+    bool try_acquire() {
+        std::lock_guard<std::mutex> lk(g_giant_sem_mtx);
+        if (g_giant_active >= effective_giant_limit_locked()) {
+            return false;
+        }
+        ++g_giant_active;
+        acquired = true;
+        return true;
+    }
+    void acquire() {
+        std::unique_lock<std::mutex> lk(g_giant_sem_mtx);
+        for (;;) {
+            if (g_giant_active < effective_giant_limit_locked()) {
+                ++g_giant_active;
+                acquired = true;
+                return;
+            }
+            g_giant_sem_cv.wait_for(lk, std::chrono::milliseconds(150));
+        }
+    }
+    ~GiantDxcPermit() {
+        if (!acquired) return;
+        {
+            std::lock_guard<std::mutex> lk(g_giant_sem_mtx);
+            if (g_giant_active > 0u) --g_giant_active;
+        }
+        g_giant_sem_cv.notify_all();
+    }
+};
 
 struct HeavyDxcPermit {
     bool acquired = false;
@@ -228,6 +300,20 @@ uint32_t current_lifter_abi_hash() noexcept {
     return is_desc_diag_enabled() ? (kLifterAbiHash ^ 0x80000000u) : kLifterAbiHash;
 }
 
+uint32_t current_lifter_abi_hash_for_profile(const std::string& target_profile) noexcept {
+    uint32_t base = kLifterAbiHash;
+    if (target_profile.rfind("vs_", 0) == 0 ||
+        target_profile.rfind("ps_", 0) == 0 ||
+        target_profile.rfind("gs_", 0) == 0) {
+        base = kLifterAbiHashVsPsGs;
+    } else if (target_profile.rfind("ms_", 0) == 0) {
+        base = kLifterAbiHashMs;
+    } else if (target_profile.rfind("cs_", 0) == 0) {
+        base = kLifterAbiHashCs;
+    }
+    return is_desc_diag_enabled() ? (base ^ 0x80000000u) : base;
+}
+
 bool DxilCompiler::initialize(const std::filesystem::path& cache_dir) {
     std::lock_guard<std::mutex> lk(g_init_mtx);
     if (initialized_) return true;
@@ -268,7 +354,7 @@ std::filesystem::path DxilCompiler::make_cache_path(const std::string& target_pr
     std::snprintf(fname, sizeof(fname), "%s_%016llx_%08x.dxil",
                   target_profile.c_str(),
                   static_cast<unsigned long long>(shader_hash),
-                  current_lifter_abi_hash());
+                  current_lifter_abi_hash_for_profile(target_profile));
     return cache_dir_ / fname;
 }
 
@@ -294,6 +380,15 @@ bool DxilCompiler::try_load_cached(const std::string& target_profile,
     return true;
 }
 
+void DxilCompiler::set_max_concurrent_giants(uint32_t max_slots) noexcept {
+    const uint32_t clamped = std::clamp(max_slots, 1u, 12u);
+    {
+        std::lock_guard<std::mutex> lk(g_giant_sem_mtx);
+        g_giant_max_slots = clamped;
+    }
+    g_giant_sem_cv.notify_all();
+}
+
 bool DxilCompiler::compile(const DxilCompileRequest& req, DxilCompileResult& out) {
     out = DxilCompileResult{};
     if (!initialized_) {
@@ -311,9 +406,15 @@ bool DxilCompiler::compile(const DxilCompileRequest& req, DxilCompileResult& out
     }
 
     HeavyDxcPermit heavy_permit;
-    std::unique_lock<std::mutex> giant_lk(g_giant_shader_mtx, std::defer_lock);
+    GiantDxcPermit giant_permit;
     if (req.hlsl_source.size() >= kGiantHlslBytes) {
-        giant_lk.lock();
+        if (req.allow_giant_wait) {
+            giant_permit.acquire();
+        } else if (!giant_permit.try_acquire()) {
+            out.giant_busy = true;
+            out.error_msg  = "Giant DXC slot busy (deferred to dedicated giant worker)";
+            return false;
+        }
     } else if (req.is_mega_shader) {
         heavy_permit.acquire();
     }
@@ -377,8 +478,18 @@ bool DxilCompiler::compile(const DxilCompileRequest& req, DxilCompileResult& out
         return false;
     }
 
-    // Explicitly validate & sign with dxil.dll in-place if available.
-    if (g_tls_dxc.validator) {
+    // Only run explicit dxil.dll validation/signing if DXC::Compile did not already
+    // validate & sign the DXBC container (avoids paying full O(N^2) DXIL validation twice).
+    bool already_signed = false;
+    if (obj_blob->GetBufferSize() >= 64u) {
+        const auto* bp = static_cast<const uint8_t*>(obj_blob->GetBufferPointer());
+        if (bp[0] == 'D' && bp[1] == 'X' && bp[2] == 'B' && bp[3] == 'C') {
+            for (size_t i = 4u; i < 20u; ++i) {
+                if (bp[i] != 0u) { already_signed = true; break; }
+            }
+        }
+    }
+    if (!already_signed && g_tls_dxc.validator) {
         IDxcOperationResultLite* val_res = nullptr;
         HRESULT vhr = g_tls_dxc.validator->Validate(obj_blob, kDxcValInPlaceEdit, &val_res);
         if (SUCCEEDED(vhr) && val_res) {

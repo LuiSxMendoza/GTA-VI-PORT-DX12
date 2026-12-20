@@ -40,6 +40,7 @@ struct DetileSubresourceDesc {
     DXGI_FORMAT format         = DXGI_FORMAT_UNKNOWN;
     uint32_t    subresource    = 0;
     bool        is_linear      = false;
+    uint32_t    src_row_pitch  = 0;
     const void* src_data       = nullptr;
     size_t      src_bytes      = 0;
 };
@@ -67,7 +68,8 @@ public:
                                   uint32_t subresource,
                                   bool is_tiled_4kb_s,
                                   const void* src_data,
-                                  size_t src_bytes);
+                                  size_t src_bytes,
+                                  uint32_t src_row_pitch = 0u);
 
     /// Telemetry hook called from DStorage (ttdb/BCPack) on texture streaming writes.
     void on_dstorage_texture_write(uint64_t dst_va, size_t bytes, uint32_t swizzle_mode, uint32_t bcpack_mode);

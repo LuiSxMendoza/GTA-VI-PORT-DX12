@@ -26,13 +26,15 @@ struct DecodedRawBufRsrc {
 };
 
 struct DecodedRawImgRsrc {
-    uint64_t    gpu_va      = 0;
-    uint32_t    width       = 0;
-    uint32_t    height      = 0;
-    uint32_t    rsrc_type   = 0; // GFX10 SQ_RSRC_IMG_* (8=1D, 9=2D, 10=3D, 11=Cube, 12=1DArray, 13=2DArray)
-    uint32_t    img_format  = 0;
-    DXGI_FORMAT dxgi_format = DXGI_FORMAT_UNKNOWN;
-    bool        valid       = false;
+    uint64_t    gpu_va          = 0;
+    uint32_t    width           = 0;
+    uint32_t    height          = 0;
+    uint32_t    rsrc_type       = 0; // GFX10 SQ_RSRC_IMG_* (8=1D, 9=2D, 10=3D, 11=Cube, 12=1DArray, 13=2DArray)
+    uint32_t    img_format      = 0;
+    uint32_t    dst_sel         = 0; // GFX10 SQ_IMG_RSRC word3[11:0] (DST_SEL_X/Y/Z/W)
+    UINT        shader4_mapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    DXGI_FORMAT dxgi_format     = DXGI_FORMAT_UNKNOWN;
+    bool        valid           = false;
 };
 
 /// Reset per-frame raw T#/V# dynamic promotion cache.

@@ -16,13 +16,20 @@
 namespace mendoza::shader {
 
 /// Bump whenever RDNA2 lifter / HLSL emitter / RootSig ABI changes.
-inline constexpr uint32_t kLifterAbiHash = 0x4D330008u;
+inline constexpr uint32_t kLifterAbiHash       = 0x4D33000Au;
+/// Per-stage ABI hashes so unchanged stages reuse warm disk DXIL caches.
+inline constexpr uint32_t kLifterAbiHashVsPsGs = 0x4D330008u;
+inline constexpr uint32_t kLifterAbiHashMs     = 0x4D330009u;
+inline constexpr uint32_t kLifterAbiHashCs     = 0x4D33000Au;
 
 /// Returns true only when MENDOZA_DX12_DESC_DIAG=1 is set in the environment.
 bool is_desc_diag_enabled() noexcept;
 
 /// Effective ABI hash (separates normal vs. MENDOZA_DX12_DESC_DIAG=1 cache entries).
 uint32_t current_lifter_abi_hash() noexcept;
+
+/// Effective ABI hash for a specific DXC target profile ("vs_6_6", "ps_6_6", "gs_6_6", "ms_6_6", "cs_6_6").
+uint32_t current_lifter_abi_hash_for_profile(const std::string& target_profile) noexcept;
 
 struct DxilCompileRequest {
     std::string source_name;    // e.g. "vs_0123456789abcdef.hlsl"
@@ -33,6 +40,9 @@ struct DxilCompileRequest {
     bool        is_mega_shader = false;
     bool        offline_o3     = false;
     bool        bypass_cache   = false;
+    /// R3 Bloque 0.1: if false, HLSL >= kGiantHlslBytes uses try_lock() and returns
+    /// giant_busy=true instead of blocking cold pool workers behind g_giant_shader_mtx.
+    bool        allow_giant_wait = true;
 };
 
 struct DxilCompileResult {
@@ -40,6 +50,7 @@ struct DxilCompileResult {
     bool        ok         = false;
     bool        from_cache = false;
     bool        is_signed  = false;
+    bool        giant_busy = false;
     std::string error_msg;
 };
 
@@ -60,6 +71,10 @@ public:
 
     /// Compiles HLSL SM 6.6 -> signed DXIL (using disk cache unless bypass_cache=true).
     bool compile(const DxilCompileRequest& req, DxilCompileResult& out);
+
+    /// Sets max concurrent giant-HLSL (>=320 KB) DXC compiles (default 1 in live gameplay,
+    /// raised to 8-12 during Mode A loading screen / offline precompiler with RAM guard).
+    void set_max_concurrent_giants(uint32_t max_slots) noexcept;
 
     /// Verifies DXBC container header and non-zero 16-byte DXIL signature digest.
     static bool verify_signed_dxil(const std::vector<uint8_t>& blob);

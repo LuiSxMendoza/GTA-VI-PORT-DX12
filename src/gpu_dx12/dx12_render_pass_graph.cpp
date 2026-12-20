@@ -166,7 +166,8 @@ bool rpg_convert_row(DXGI_FORMAT fmt, const uint8_t* src, uint32_t width, uint8_
         case DXGI_FORMAT_R32_FLOAT:
         case DXGI_FORMAT_R32_TYPELESS:
         case DXGI_FORMAT_R8_UNORM:
-        case DXGI_FORMAT_R8_TYPELESS: {
+        case DXGI_FORMAT_R8_TYPELESS:
+        case DXGI_FORMAT_A8_UNORM: {
             const bool is_float = (fmt == DXGI_FORMAT_R32_FLOAT || fmt == DXGI_FORMAT_R32_TYPELESS);
             for (uint32_t x = 0; x < width; ++x) {
                 uint8_t g = 0;
@@ -1134,7 +1135,13 @@ void Dx12RenderPassGraph::on_frame_end(uint64_t frame, uint64_t present_va_arg) 
                       << ",\"cull_mode\":" << o.cull_mode
                       << ",\"blend_enable_rt0\":" << (o.blend_enable_rt0 ? "true" : "false")
                       << ",\"depth_enable\":" << (o.depth_enable ? "true" : "false")
-                      << ",\"depth_write\":" << (o.depth_write ? "true" : "false");
+                      << ",\"depth_write\":" << (o.depth_write ? "true" : "false")
+                      << ",\"stencil_enable\":" << (o.stencil_enable ? "true" : "false")
+                      << ",\"stencil_read_mask\":" << o.stencil_read_mask
+                      << ",\"stencil_write_mask\":" << o.stencil_write_mask
+                      << ",\"stencil_func\":" << o.stencil_func
+                      << ",\"stencil_front_ops\":[" << o.stencil_front_fail << "," << o.stencil_front_depth_fail << "," << o.stencil_front_pass << "]"
+                      << ",\"stencil_ref\":" << o.stencil_ref;
                     if (o.blend_enable_rt0) {
                         j << ",\"blend\":[" << o.blend_src << "," << o.blend_dst << "," << o.blend_op << "]";
                     }

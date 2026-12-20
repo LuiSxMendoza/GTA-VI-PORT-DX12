@@ -200,6 +200,37 @@ bool sanitize_dx12_resource_desc(const D3D12_RESOURCE_DESC& guest_desc,
         out_native_desc.Flags &= ~D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
     }
 
+    // Allow aliasing UNORM <-> SRGB views on 8-bit RTs and SRGB-capable SRV textures
+    // (Xbox Scarlett routinely binds UNORM_SRGB views on UNORM resources and vice versa).
+    switch (out_native_desc.Format) {
+        case DXGI_FORMAT_R8G8B8A8_UNORM:
+        case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+            out_native_desc.Format = DXGI_FORMAT_R8G8B8A8_TYPELESS;
+            break;
+        case DXGI_FORMAT_B8G8R8A8_UNORM:
+        case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+            out_native_desc.Format = DXGI_FORMAT_B8G8R8A8_TYPELESS;
+            break;
+        case DXGI_FORMAT_BC1_UNORM:
+        case DXGI_FORMAT_BC1_UNORM_SRGB:
+            out_native_desc.Format = DXGI_FORMAT_BC1_TYPELESS;
+            break;
+        case DXGI_FORMAT_BC2_UNORM:
+        case DXGI_FORMAT_BC2_UNORM_SRGB:
+            out_native_desc.Format = DXGI_FORMAT_BC2_TYPELESS;
+            break;
+        case DXGI_FORMAT_BC3_UNORM:
+        case DXGI_FORMAT_BC3_UNORM_SRGB:
+            out_native_desc.Format = DXGI_FORMAT_BC3_TYPELESS;
+            break;
+        case DXGI_FORMAT_BC7_UNORM:
+        case DXGI_FORMAT_BC7_UNORM_SRGB:
+            out_native_desc.Format = DXGI_FORMAT_BC7_TYPELESS;
+            break;
+        default:
+            break;
+    }
+
     // Strip Xbox-only high flag bits
     constexpr UINT kAllowedPcFlags =
         D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
@@ -774,6 +805,14 @@ ID3D12Resource* Dx12MemoryManager::create_default_resource(
         if (native_desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER &&
             (native_desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) != 0) {
             switch (native_desc.Format) {
+                case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+                    opt_clear.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+                    p_clear = &opt_clear;
+                    break;
+                case DXGI_FORMAT_B8G8R8A8_TYPELESS:
+                    opt_clear.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+                    p_clear = &opt_clear;
+                    break;
                 case DXGI_FORMAT_R8G8B8A8_UNORM:
                 case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
                 case DXGI_FORMAT_B8G8R8A8_UNORM:
@@ -785,11 +824,42 @@ ID3D12Resource* Dx12MemoryManager::create_default_resource(
                 case DXGI_FORMAT_R16G16_FLOAT:
                 case DXGI_FORMAT_R8G8_UNORM:
                 case DXGI_FORMAT_R8_UNORM:
+                case DXGI_FORMAT_A8_UNORM:
                     opt_clear.Format = native_desc.Format;
-                    opt_clear.Color[0] = 0.0f;
-                    opt_clear.Color[1] = 0.0f;
-                    opt_clear.Color[2] = 0.0f;
-                    opt_clear.Color[3] = 0.0f;
+                    p_clear = &opt_clear;
+                    break;
+                default:
+                    break;
+            }
+        } else if (native_desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER &&
+                   (native_desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0) {
+            switch (native_desc.Format) {
+                case DXGI_FORMAT_R32G8X24_TYPELESS:
+                case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
+                    opt_clear.Format = DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
+                    opt_clear.DepthStencil.Depth = 0.0f;
+                    opt_clear.DepthStencil.Stencil = 0u;
+                    p_clear = &opt_clear;
+                    break;
+                case DXGI_FORMAT_R32_TYPELESS:
+                case DXGI_FORMAT_D32_FLOAT:
+                    opt_clear.Format = DXGI_FORMAT_D32_FLOAT;
+                    opt_clear.DepthStencil.Depth = 0.0f;
+                    opt_clear.DepthStencil.Stencil = 0u;
+                    p_clear = &opt_clear;
+                    break;
+                case DXGI_FORMAT_R24G8_TYPELESS:
+                case DXGI_FORMAT_D24_UNORM_S8_UINT:
+                    opt_clear.Format = DXGI_FORMAT_D24_UNORM_S8_UINT;
+                    opt_clear.DepthStencil.Depth = 0.0f;
+                    opt_clear.DepthStencil.Stencil = 0u;
+                    p_clear = &opt_clear;
+                    break;
+                case DXGI_FORMAT_R16_TYPELESS:
+                case DXGI_FORMAT_D16_UNORM:
+                    opt_clear.Format = DXGI_FORMAT_D16_UNORM;
+                    opt_clear.DepthStencil.Depth = 0.0f;
+                    opt_clear.DepthStencil.Stencil = 0u;
                     p_clear = &opt_clear;
                     break;
                 default:

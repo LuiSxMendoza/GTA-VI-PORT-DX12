@@ -426,15 +426,18 @@ MendozaRootSignatureX* create_mendoza_root_sig_x(MendozaDeviceX* dev, const void
                                 info.shader_reg  = static_cast<uint16_t>(p.Constants.ShaderRegister);
                                 info.reg_space   = static_cast<uint16_t>(p.Constants.RegisterSpace);
                                 cursor += info.sgpr_count;
+                            } else if (p.ParameterType == D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE) {
+                                // Xbox Scarlett / D3D12.X packs Descriptor Tables into 1 User SGPR (32-bit base offset, no parity padding)
+                                info.sgpr_offset = static_cast<uint16_t>(cursor);
+                                info.sgpr_count  = 1u;
+                                rs->has_tables   = true;
+                                cursor += 1u;
                             } else {
-                                // Align pointer/descriptor pairs to even User SGPR index (RDNA2 SMEM sbase = even)
-                                cursor = (cursor + 1u) & ~1u;
+                                // Root CBV/SRV/UAV occupy 2 consecutive User SGPRs (64-bit GPU VA, no parity padding)
                                 info.sgpr_offset = static_cast<uint16_t>(cursor);
                                 info.sgpr_count  = 2u;
-                                if (p.ParameterType != D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE) {
-                                    info.shader_reg = static_cast<uint16_t>(p.Descriptor.ShaderRegister);
-                                    info.reg_space  = static_cast<uint16_t>(p.Descriptor.RegisterSpace);
-                                }
+                                info.shader_reg  = static_cast<uint16_t>(p.Descriptor.ShaderRegister);
+                                info.reg_space   = static_cast<uint16_t>(p.Descriptor.RegisterSpace);
                                 cursor += 2u;
                             }
                             rs->params.push_back(info);
@@ -452,37 +455,22 @@ MendozaRootSignatureX* create_mendoza_root_sig_x(MendozaDeviceX* dev, const void
                                 info.shader_reg  = static_cast<uint16_t>(p.Constants.ShaderRegister);
                                 info.reg_space   = static_cast<uint16_t>(p.Constants.RegisterSpace);
                                 cursor += info.sgpr_count;
+                            } else if (p.ParameterType == D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE) {
+                                info.sgpr_offset = static_cast<uint16_t>(cursor);
+                                info.sgpr_count  = 1u;
+                                rs->has_tables   = true;
+                                cursor += 1u;
                             } else {
-                                cursor = (cursor + 1u) & ~1u;
                                 info.sgpr_offset = static_cast<uint16_t>(cursor);
                                 info.sgpr_count  = 2u;
-                                if (p.ParameterType != D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE) {
-                                    info.shader_reg = static_cast<uint16_t>(p.Descriptor.ShaderRegister);
-                                    info.reg_space  = static_cast<uint16_t>(p.Descriptor.RegisterSpace);
-                                }
+                                info.shader_reg  = static_cast<uint16_t>(p.Descriptor.ShaderRegister);
+                                info.reg_space   = static_cast<uint16_t>(p.Descriptor.RegisterSpace);
                                 cursor += 2u;
                             }
                             rs->params.push_back(info);
                         }
                     }
                     rs->total_sgprs = cursor;
-
-                    static std::atomic<uint32_t> s_rs_logged{0};
-                    if (s_rs_logged.fetch_add(1, std::memory_order_relaxed) < 10u) {
-                        std::string layout;
-                        for (size_t i = 0; i < rs->params.size(); ++i) {
-                            const auto& pi = rs->params[i];
-                            const char* tag = (pi.type == D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE) ? "TBL"
-                                            : (pi.type == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS)  ? "C32"
-                                            : (pi.type == D3D12_ROOT_PARAMETER_TYPE_CBV)              ? "CBV"
-                                            : (pi.type == D3D12_ROOT_PARAMETER_TYPE_SRV)              ? "SRV" : "UAV";
-                            if (!layout.empty()) layout += ' ';
-                            layout += std::to_string(i) + ":" + tag + "@s" + std::to_string(pi.sgpr_offset) +
-                                      "+" + std::to_string(pi.sgpr_count);
-                        }
-                        spdlog::info("[Dx12RootSig] id={} blob={}B params={} sgprs={} [{}]",
-                                     rs->id, blob_size, rs->params.size(), rs->total_sgprs, layout);
-                    }
                 }
                 deser->Release();
             }
@@ -523,7 +511,7 @@ MendozaCommandSignatureX* create_mendoza_cmd_sig_x(MendozaDeviceX* dev,
             sig->arg_descs.assign(pDesc->pArgumentDescs, pDesc->pArgumentDescs + num_args);
             uint32_t cur_off = 0;
             for (const auto& ad : sig->arg_descs) {
-                switch (ad.Type) {
+                switch (static_cast<int>(ad.Type)) {
                     case D3D12_INDIRECT_ARGUMENT_TYPE_DRAW:
                         sig->exec_kind = IndirectExecKind::Draw;
                         sig->exec_arg_offset = cur_off;
@@ -535,6 +523,7 @@ MendozaCommandSignatureX* create_mendoza_cmd_sig_x(MendozaDeviceX* dev,
                         cur_off += sizeof(D3D12_DRAW_INDEXED_ARGUMENTS);
                         break;
                     case D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH:
+                    case 105: // Xbox Scarlett Dispatch (12-byte XYZ args)
                         sig->exec_kind = IndirectExecKind::Dispatch;
                         sig->exec_arg_offset = cur_off;
                         cur_off += sizeof(D3D12_DISPATCH_ARGUMENTS);

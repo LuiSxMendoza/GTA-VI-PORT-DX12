@@ -43,6 +43,8 @@ void cmd_record_om_set_render_targets(MendozaCommandListX* cl,
                                       const D3D12_CPU_DESCRIPTOR_HANDLE* rtv_handles,
                                       BOOL single_handle_range,
                                       const D3D12_CPU_DESCRIPTOR_HANDLE* dsv_handle);
+void cmd_record_om_set_blend_factor(MendozaCommandListX* cl, const FLOAT blend_factor[4]);
+void cmd_record_om_set_stencil_ref(MendozaCommandListX* cl, UINT stencil_ref);
 void cmd_record_set_root_32bit_const(MendozaCommandListX* cl,
                                      bool is_compute,
                                      UINT param_idx,
@@ -205,6 +207,10 @@ private:
     void release_slot_refs_locked(uint32_t slot);
     void flush_dirty_sw4kbs_locked();
     ID3D12CommandSignature* get_or_create_native_cmd_sig_locked(uint8_t exec_kind, uint32_t byte_stride);
+    ID3D12CommandSignature* get_or_create_native_cmd_sig_with_consts_locked(
+        uint8_t exec_kind, uint32_t byte_stride,
+        const D3D12_INDIRECT_ARGUMENT_DESC* const_args, uint32_t num_const_args,
+        ID3D12RootSignature* root_sig);
 
     struct FixedRootTableSlot {
         uint64_t va             = 0;
@@ -249,6 +255,7 @@ private:
     std::vector<FrameUploadedVbRange>                      frame_vb_ranges_;
     std::unordered_map<uint64_t, size_t>                   frame_vb_exact_;
     std::unordered_map<uint64_t, D3D12_GPU_VIRTUAL_ADDRESS> frame_ib_cache_;
+    std::vector<uint64_t>                                   frame_stencil_cleared_dsvs_;
     uint64_t          budget_frame_           = UINT64_MAX;
     uint64_t          frame_upload_wrap_epoch_ = 0;
     uint32_t          frame_detiles_used_     = 0;
@@ -281,6 +288,11 @@ private:
     ID3D12Resource*            diag_uav_buf_   = nullptr;
     ID3D12Resource*            diag_rb_buf_    = nullptr;
     ID3D12Resource*            dummy_cbv_buf_  = nullptr;
+
+    // GPU-side ExecuteIndirect argument sanitizer (prevents TDR on corrupted GPU indirect args)
+    ID3D12RootSignature*                                  ind_san_rs_     = nullptr;
+    ID3D12PipelineState*                                  ind_san_pso_    = nullptr;
+    std::array<ID3D12Resource*, kSlotsInFlight>           ind_san_bufs_{};
 
     std::atomic<uint32_t> frame_dx12_draws_{0};
     std::atomic<uint32_t> frame_mesh_dispatches_{0};

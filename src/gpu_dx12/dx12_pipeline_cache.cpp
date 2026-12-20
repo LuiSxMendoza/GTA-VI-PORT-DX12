@@ -6,6 +6,7 @@
 
 #include "dx12_context.h"
 #include "dx12_descriptors.h"
+#include "dx12_pso_shared.h"
 #include "shader_dxil/dxil_compiler.h"
 
 #include <spdlog/spdlog.h>
@@ -29,15 +30,7 @@ std::wstring make_cache_lib_key_w(const char* prefix, uint64_t a, uint64_t b) {
     return buf;
 }
 
-D3D12_PRIMITIVE_TOPOLOGY_TYPE sanitize_cache_topo_type(uint8_t raw) {
-    switch (static_cast<D3D12_PRIMITIVE_TOPOLOGY_TYPE>(raw)) {
-        case D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT:    return D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT;
-        case D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE:     return D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE;
-        case D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE: return D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
-        case D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH:    return D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE; // No HS/DS bound
-        default:                                     return D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
-    }
-}
+
 
 void maybe_dump_dred_on_device_removed(HRESULT hr, const Dx12Context& ctx) {
     if (hr != DXGI_ERROR_DEVICE_REMOVED && hr != DXGI_ERROR_DEVICE_RESET) return;
@@ -49,198 +42,7 @@ void maybe_dump_dred_on_device_removed(HRESULT hr, const Dx12Context& ctx) {
     }
 }
 
-bool is_integer_rtv_format(DXGI_FORMAT fmt) {
-    switch (fmt) {
-        case DXGI_FORMAT_R32G32B32A32_UINT:
-        case DXGI_FORMAT_R32G32B32A32_SINT:
-        case DXGI_FORMAT_R32G32B32_UINT:
-        case DXGI_FORMAT_R32G32B32_SINT:
-        case DXGI_FORMAT_R16G16B16A16_UINT:
-        case DXGI_FORMAT_R16G16B16A16_SINT:
-        case DXGI_FORMAT_R32G32_UINT:
-        case DXGI_FORMAT_R32G32_SINT:
-        case DXGI_FORMAT_R10G10B10A2_UINT:
-        case DXGI_FORMAT_R8G8B8A8_UINT:
-        case DXGI_FORMAT_R8G8B8A8_SINT:
-        case DXGI_FORMAT_R16G16_UINT:
-        case DXGI_FORMAT_R16G16_SINT:
-        case DXGI_FORMAT_R32_UINT:
-        case DXGI_FORMAT_R32_SINT:
-        case DXGI_FORMAT_R8G8_UINT:
-        case DXGI_FORMAT_R8G8_SINT:
-        case DXGI_FORMAT_R16_UINT:
-        case DXGI_FORMAT_R16_SINT:
-        case DXGI_FORMAT_R8_UINT:
-        case DXGI_FORMAT_R8_SINT:
-            return true;
-        default:
-            return false;
-    }
-}
 
-D3D12_BLEND sanitize_color_blend_factor(D3D12_BLEND b, D3D12_BLEND fallback, bool allow_dual_src) {
-    switch (b) {
-        case D3D12_BLEND_ZERO:
-        case D3D12_BLEND_ONE:
-        case D3D12_BLEND_SRC_COLOR:
-        case D3D12_BLEND_INV_SRC_COLOR:
-        case D3D12_BLEND_SRC_ALPHA:
-        case D3D12_BLEND_INV_SRC_ALPHA:
-        case D3D12_BLEND_DEST_ALPHA:
-        case D3D12_BLEND_INV_DEST_ALPHA:
-        case D3D12_BLEND_DEST_COLOR:
-        case D3D12_BLEND_INV_DEST_COLOR:
-        case D3D12_BLEND_SRC_ALPHA_SAT:
-        case D3D12_BLEND_BLEND_FACTOR:
-        case D3D12_BLEND_INV_BLEND_FACTOR:
-            return b;
-        case D3D12_BLEND_SRC1_COLOR:
-            return allow_dual_src ? b : D3D12_BLEND_SRC_COLOR;
-        case D3D12_BLEND_INV_SRC1_COLOR:
-            return allow_dual_src ? b : D3D12_BLEND_INV_SRC_COLOR;
-        case D3D12_BLEND_SRC1_ALPHA:
-            return allow_dual_src ? b : D3D12_BLEND_SRC_ALPHA;
-        case D3D12_BLEND_INV_SRC1_ALPHA:
-            return allow_dual_src ? b : D3D12_BLEND_INV_SRC_ALPHA;
-        default:
-            return fallback;
-    }
-}
-
-D3D12_BLEND sanitize_alpha_blend_factor(D3D12_BLEND b, D3D12_BLEND fallback, bool allow_dual_src) {
-    switch (b) {
-        case D3D12_BLEND_ZERO:
-        case D3D12_BLEND_ONE:
-        case D3D12_BLEND_SRC_ALPHA:
-        case D3D12_BLEND_INV_SRC_ALPHA:
-        case D3D12_BLEND_DEST_ALPHA:
-        case D3D12_BLEND_INV_DEST_ALPHA:
-        case D3D12_BLEND_SRC_ALPHA_SAT:
-        case D3D12_BLEND_BLEND_FACTOR:
-        case D3D12_BLEND_INV_BLEND_FACTOR:
-            return b;
-        case D3D12_BLEND_SRC1_ALPHA:
-            return allow_dual_src ? b : D3D12_BLEND_SRC_ALPHA;
-        case D3D12_BLEND_INV_SRC1_ALPHA:
-            return allow_dual_src ? b : D3D12_BLEND_INV_SRC_ALPHA;
-        default:
-            return fallback;
-    }
-}
-
-D3D12_BLEND_OP sanitize_blend_op(D3D12_BLEND_OP op) {
-    const uint32_t v = static_cast<uint32_t>(op);
-    return (v >= 1u && v <= 5u) ? op : D3D12_BLEND_OP_ADD;
-}
-
-D3D12_BLEND_DESC make_default_opaque_blend_desc() {
-    D3D12_BLEND_DESC blend{};
-    blend.AlphaToCoverageEnable = FALSE;
-    blend.IndependentBlendEnable = FALSE;
-    for (UINT i = 0; i < 8u; ++i) {
-        auto& rt = blend.RenderTarget[i];
-        rt.BlendEnable = FALSE;
-        rt.LogicOpEnable = FALSE;
-        rt.SrcBlend = D3D12_BLEND_ONE;
-        rt.DestBlend = D3D12_BLEND_ZERO;
-        rt.BlendOp = D3D12_BLEND_OP_ADD;
-        rt.SrcBlendAlpha = D3D12_BLEND_ONE;
-        rt.DestBlendAlpha = D3D12_BLEND_ZERO;
-        rt.BlendOpAlpha = D3D12_BLEND_OP_ADD;
-        rt.LogicOp = D3D12_LOGIC_OP_NOOP;
-        rt.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
-    }
-    return blend;
-}
-
-D3D12_BLEND_DESC sanitize_blend_desc(const D3D12_BLEND_DESC* src_opt,
-                                     const DXGI_FORMAT rtv_formats[8],
-                                     UINT num_rtvs) {
-    if (!src_opt || num_rtvs == 0u) {
-        return make_default_opaque_blend_desc();
-    }
-
-    const D3D12_BLEND_DESC& src = *src_opt;
-    D3D12_BLEND_DESC dst = make_default_opaque_blend_desc();
-    dst.AlphaToCoverageEnable = src.AlphaToCoverageEnable ? TRUE : FALSE;
-    dst.IndependentBlendEnable = src.IndependentBlendEnable ? TRUE : FALSE;
-
-    // Dual-source blend (SRC1_*) is only legal in D3D12 with 1 RT and PS exporting SV_Target1.
-    // Disable dual-source here since lifted shaders do not emit dual-source outputs.
-    constexpr bool kAllowDualSrc = false;
-
-    bool any_non_zero_mask = false;
-    bool any_blend_enabled = false;
-    const UINT active_count = (std::min<UINT>)(num_rtvs, 8u);
-    const UINT copy_limit = dst.IndependentBlendEnable ? 8u : 1u;
-
-    for (UINT i = 0; i < 8u; ++i) {
-        const auto& s = (i < copy_limit) ? src.RenderTarget[i] : src.RenderTarget[0];
-        auto& d = dst.RenderTarget[i];
-        d.LogicOpEnable = FALSE;
-        d.LogicOp = D3D12_LOGIC_OP_NOOP;
-        d.RenderTargetWriteMask = static_cast<UINT8>(s.RenderTargetWriteMask & 0xFu);
-        if (i < active_count && d.RenderTargetWriteMask != 0u) {
-            any_non_zero_mask = true;
-        }
-        if (s.BlendEnable) {
-            d.BlendEnable    = TRUE;
-            d.SrcBlend       = sanitize_color_blend_factor(s.SrcBlend, D3D12_BLEND_SRC_ALPHA, kAllowDualSrc);
-            d.DestBlend      = sanitize_color_blend_factor(s.DestBlend, D3D12_BLEND_INV_SRC_ALPHA, kAllowDualSrc);
-            d.BlendOp        = sanitize_blend_op(s.BlendOp);
-            d.SrcBlendAlpha  = sanitize_alpha_blend_factor(s.SrcBlendAlpha, D3D12_BLEND_ONE, kAllowDualSrc);
-            d.DestBlendAlpha = sanitize_alpha_blend_factor(s.DestBlendAlpha, D3D12_BLEND_INV_SRC_ALPHA, kAllowDualSrc);
-            d.BlendOpAlpha   = sanitize_blend_op(s.BlendOpAlpha);
-            if (i < active_count) any_blend_enabled = true;
-        } else {
-            d.BlendEnable    = FALSE;
-            d.SrcBlend       = D3D12_BLEND_ONE;
-            d.DestBlend      = D3D12_BLEND_ZERO;
-            d.BlendOp        = D3D12_BLEND_OP_ADD;
-            d.SrcBlendAlpha  = D3D12_BLEND_ONE;
-            d.DestBlendAlpha = D3D12_BLEND_ZERO;
-            d.BlendOpAlpha   = D3D12_BLEND_OP_ADD;
-        }
-    }
-
-    // If all active RTs have write mask 0 and no blend is enabled on a color pass, force ALL.
-    if (!any_non_zero_mask && !any_blend_enabled) {
-        for (UINT i = 0; i < 8u; ++i) {
-            dst.RenderTarget[i].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
-        }
-    }
-
-    // D3D12 forbids BlendEnable=TRUE on integer RTV formats (*_UINT / *_SINT).
-    bool has_int_rt = false;
-    for (UINT i = 0; i < active_count; ++i) {
-        if (is_integer_rtv_format(rtv_formats[i])) {
-            has_int_rt = true;
-            break;
-        }
-    }
-    if (has_int_rt) {
-        if (!dst.IndependentBlendEnable && dst.RenderTarget[0].BlendEnable) {
-            // Promote to IndependentBlendEnable so non-integer RTs keep blending while integer RTs disable it.
-            dst.IndependentBlendEnable = TRUE;
-            for (UINT i = 1; i < 8u; ++i) {
-                dst.RenderTarget[i] = dst.RenderTarget[0];
-            }
-        }
-        for (UINT i = 0; i < active_count; ++i) {
-            if (is_integer_rtv_format(rtv_formats[i])) {
-                dst.RenderTarget[i].BlendEnable = FALSE;
-                dst.RenderTarget[i].SrcBlend = D3D12_BLEND_ONE;
-                dst.RenderTarget[i].DestBlend = D3D12_BLEND_ZERO;
-                dst.RenderTarget[i].BlendOp = D3D12_BLEND_OP_ADD;
-                dst.RenderTarget[i].SrcBlendAlpha = D3D12_BLEND_ONE;
-                dst.RenderTarget[i].DestBlendAlpha = D3D12_BLEND_ZERO;
-                dst.RenderTarget[i].BlendOpAlpha = D3D12_BLEND_OP_ADD;
-            }
-        }
-    }
-
-    return dst;
-}
 
 void maybe_log_blend_enabled(uint64_t pso_key, const D3D12_BLEND_DESC& blend, UINT num_rtvs) {
     bool any_en = false;
@@ -266,71 +68,7 @@ void maybe_log_blend_enabled(uint64_t pso_key, const D3D12_BLEND_DESC& blend, UI
     }
 }
 
-bool dsv_format_has_stencil(DXGI_FORMAT fmt) {
-    return fmt == DXGI_FORMAT_D24_UNORM_S8_UINT ||
-           fmt == DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
-}
 
-D3D12_COMPARISON_FUNC sanitize_comparison_func(D3D12_COMPARISON_FUNC f, D3D12_COMPARISON_FUNC fallback) {
-    const uint32_t v = static_cast<uint32_t>(f);
-    return (v >= 1u && v <= 8u) ? f : fallback;
-}
-
-D3D12_STENCIL_OP sanitize_stencil_op(D3D12_STENCIL_OP op) {
-    const uint32_t v = static_cast<uint32_t>(op);
-    return (v >= 1u && v <= 8u) ? op : D3D12_STENCIL_OP_KEEP;
-}
-
-D3D12_DEPTH_STENCIL_DESC make_disabled_depth_stencil_desc() {
-    D3D12_DEPTH_STENCIL_DESC ds{};
-    ds.DepthEnable = FALSE;
-    ds.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
-    ds.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
-    ds.StencilEnable = FALSE;
-    ds.StencilReadMask = D3D12_DEFAULT_STENCIL_READ_MASK;
-    ds.StencilWriteMask = D3D12_DEFAULT_STENCIL_WRITE_MASK;
-    ds.FrontFace = {
-        D3D12_STENCIL_OP_KEEP,
-        D3D12_STENCIL_OP_KEEP,
-        D3D12_STENCIL_OP_KEEP,
-        D3D12_COMPARISON_FUNC_ALWAYS
-    };
-    ds.BackFace = ds.FrontFace;
-    return ds;
-}
-
-D3D12_DEPTH_STENCIL_DESC sanitize_depth_stencil_desc(const D3D12_DEPTH_STENCIL_DESC* src_opt,
-                                                     DXGI_FORMAT dsv_fmt) {
-    D3D12_DEPTH_STENCIL_DESC dst = make_disabled_depth_stencil_desc();
-    if (!src_opt || dsv_fmt == DXGI_FORMAT_UNKNOWN) {
-        return dst;
-    }
-
-    const D3D12_DEPTH_STENCIL_DESC& src = *src_opt;
-    dst.DepthEnable = src.DepthEnable ? TRUE : FALSE;
-    if (dst.DepthEnable) {
-        const uint32_t wm = static_cast<uint32_t>(src.DepthWriteMask);
-        dst.DepthWriteMask = (wm == static_cast<uint32_t>(D3D12_DEPTH_WRITE_MASK_ALL))
-            ? D3D12_DEPTH_WRITE_MASK_ALL
-            : D3D12_DEPTH_WRITE_MASK_ZERO;
-        dst.DepthFunc = sanitize_comparison_func(src.DepthFunc, D3D12_COMPARISON_FUNC_LESS_EQUAL);
-    }
-
-    if (src.StencilEnable && dsv_format_has_stencil(dsv_fmt)) {
-        dst.StencilEnable    = TRUE;
-        dst.StencilReadMask  = src.StencilReadMask;
-        dst.StencilWriteMask = src.StencilWriteMask;
-        dst.FrontFace.StencilFailOp      = sanitize_stencil_op(src.FrontFace.StencilFailOp);
-        dst.FrontFace.StencilDepthFailOp = sanitize_stencil_op(src.FrontFace.StencilDepthFailOp);
-        dst.FrontFace.StencilPassOp      = sanitize_stencil_op(src.FrontFace.StencilPassOp);
-        dst.FrontFace.StencilFunc        = sanitize_comparison_func(src.FrontFace.StencilFunc, D3D12_COMPARISON_FUNC_ALWAYS);
-        dst.BackFace.StencilFailOp       = sanitize_stencil_op(src.BackFace.StencilFailOp);
-        dst.BackFace.StencilDepthFailOp  = sanitize_stencil_op(src.BackFace.StencilDepthFailOp);
-        dst.BackFace.StencilPassOp       = sanitize_stencil_op(src.BackFace.StencilPassOp);
-        dst.BackFace.StencilFunc         = sanitize_comparison_func(src.BackFace.StencilFunc, D3D12_COMPARISON_FUNC_ALWAYS);
-    }
-    return dst;
-}
 
 void maybe_log_depth_stencil_enabled(uint64_t pso_key, const D3D12_DEPTH_STENCIL_DESC& ds, DXGI_FORMAT dsv_fmt) {
     if (!ds.DepthEnable && !ds.StencilEnable) return;
@@ -346,28 +84,7 @@ void maybe_log_depth_stencil_enabled(uint64_t pso_key, const D3D12_DEPTH_STENCIL
     }
 }
 
-UINT sanitize_sample_count(uint8_t raw) {
-    return (raw == 1u || raw == 2u || raw == 4u || raw == 8u) ? static_cast<UINT>(raw) : 1u;
-}
-
-template <D3D12_PIPELINE_STATE_SUBOBJECT_TYPE Type, typename Inner>
-struct alignas(void*) PsoStreamSubobject {
-    D3D12_PIPELINE_STATE_SUBOBJECT_TYPE type = Type;
-    Inner inner{};
-};
-
-struct MeshPsoStream {
-    PsoStreamSubobject<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, ID3D12RootSignature*> root_sig;
-    PsoStreamSubobject<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, D3D12_SHADER_BYTECODE> ms;
-    PsoStreamSubobject<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, D3D12_SHADER_BYTECODE> ps;
-    PsoStreamSubobject<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, D3D12_BLEND_DESC> blend;
-    PsoStreamSubobject<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, UINT> sample_mask;
-    PsoStreamSubobject<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, D3D12_RASTERIZER_DESC> rast;
-    PsoStreamSubobject<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, D3D12_DEPTH_STENCIL_DESC> depth_stencil;
-    PsoStreamSubobject<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, D3D12_RT_FORMAT_ARRAY> rtv_formats;
-    PsoStreamSubobject<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, DXGI_FORMAT> dsv_format;
-    PsoStreamSubobject<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC, DXGI_SAMPLE_DESC> sample_desc;
-};
+using pso_shared::MeshPsoStream;
 
 } // namespace
 
@@ -387,9 +104,14 @@ bool Dx12PipelineManager::load_pipeline_library() {
         }
     }
 
+    constexpr uint64_t kMaxPipelineLibraryBytes = pso_shared::kMaxPipelineLibraryBytes;
     if (abi_matches && std::filesystem::exists(library_path_, ec)) {
         const auto sz = std::filesystem::file_size(library_path_, ec);
-        if (!ec && sz > 0 && sz <= (128ULL * 1024ULL * 1024ULL)) {
+        if (!ec && sz > kMaxPipelineLibraryBytes) {
+            spdlog::warn("[Dx12Pipeline] Pipeline library file exceeds 2048 MB cap ({:.1f} MB); recreating fresh library",
+                         static_cast<double>(sz) / (1024.0 * 1024.0));
+        }
+        if (!ec && sz > 0 && sz <= kMaxPipelineLibraryBytes) {
             std::ifstream ifs(library_path_, std::ios::binary);
             if (ifs) {
                 library_blob_.resize(static_cast<size_t>(sz));
@@ -426,6 +148,7 @@ bool Dx12PipelineManager::load_pipeline_library() {
 }
 
 void Dx12PipelineManager::save_pipeline_library() {
+    if (Dx12ContextManager::instance().device_lost_count() > 0u) return;
     std::vector<uint8_t> out;
     std::filesystem::path lib_path;
     std::filesystem::path abi_path;
@@ -434,8 +157,14 @@ void Dx12PipelineManager::save_pipeline_library() {
         std::lock_guard lk(lib_mtx_);
         if (!pipeline_lib_ || !library_dirty_) return;
 
+        constexpr SIZE_T kMaxPipelineLibraryBytes = static_cast<SIZE_T>(pso_shared::kMaxPipelineLibraryBytes);
         const SIZE_T needed = pipeline_lib_->GetSerializedSize();
-        if (needed == 0 || needed > (128ULL * 1024ULL * 1024ULL)) return;
+        if (needed == 0) return;
+        if (needed > kMaxPipelineLibraryBytes) {
+            spdlog::warn("[Dx12Pipeline] Skipping ID3D12PipelineLibrary1 save: serialized size {:.1f} MB exceeds 2048 MB cap",
+                         static_cast<double>(needed) / (1024.0 * 1024.0));
+            return;
+        }
 
         out.resize(needed);
         const HRESULT hr = pipeline_lib_->Serialize(out.data(), out.size());
@@ -455,12 +184,15 @@ void Dx12PipelineManager::save_pipeline_library() {
     std::error_code ec;
     std::filesystem::create_directories(lib_path.parent_path(), ec);
     const auto tmp = lib_path.wstring() + L".tmp";
+    const size_t saved_bytes = out.size();
     {
         std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
         if (!ofs) return;
         ofs.write(reinterpret_cast<const char*>(out.data()),
-                  static_cast<std::streamsize>(out.size()));
+                  static_cast<std::streamsize>(saved_bytes));
     }
+    out.clear();
+    out.shrink_to_fit();
     std::filesystem::rename(tmp, lib_path, ec);
     if (!ec) {
         if (!abi_path.empty()) {
@@ -472,7 +204,7 @@ void Dx12PipelineManager::save_pipeline_library() {
             }
         }
         spdlog::info("[Dx12Pipeline] Saved ID3D12PipelineLibrary1 ({:.1f} KB, stores={}) to {}",
-                     static_cast<double>(out.size()) / 1024.0,
+                     static_cast<double>(saved_bytes) / 1024.0,
                      stores_snapshot,
                      lib_path.string());
     }
@@ -508,14 +240,19 @@ ID3D12PipelineState* Dx12PipelineManager::create_native_graphics_pso(
     }
 
     desc.NumRenderTargets = (std::min<uint8_t>)(rt_sig.num_rtvs, 8u);
+    bool has_a8_rtv = false;
     for (uint8_t i = 0; i < desc.NumRenderTargets; ++i) {
         desc.RTVFormats[i] = sanitize_rtv_format(rt_sig.rtv_formats[i]);
         if (desc.RTVFormats[i] == DXGI_FORMAT_UNKNOWN) {
             desc.RTVFormats[i] = DXGI_FORMAT_R8G8B8A8_UNORM;
         }
+        if (desc.RTVFormats[i] == DXGI_FORMAT_A8_UNORM) {
+            has_a8_rtv = true;
+        }
     }
+    const std::wstring effective_lib_name = pso_shared::apply_a8_key_suffix(lib_name, has_a8_rtv);
 
-    desc.BlendState = sanitize_blend_desc(guest_blend, desc.RTVFormats, desc.NumRenderTargets);
+    desc.BlendState = pso_shared::sanitize_blend_desc(guest_blend, desc.RTVFormats, desc.NumRenderTargets);
     maybe_log_blend_enabled(pso_key, desc.BlendState, desc.NumRenderTargets);
     desc.SampleMask = UINT_MAX;
 
@@ -526,27 +263,35 @@ ID3D12PipelineState* Dx12PipelineManager::create_native_graphics_pso(
     desc.RasterizerState = rast;
 
     desc.InputLayout = { nullptr, 0 };
-    desc.PrimitiveTopologyType = sanitize_cache_topo_type(rt_sig.topo_type);
+    desc.PrimitiveTopologyType = pso_shared::sanitize_cache_topo_type(rt_sig.topo_type);
     desc.DSVFormat = sanitize_dsv_format(rt_sig.dsv_format);
-    desc.DepthStencilState = sanitize_depth_stencil_desc(guest_ds, desc.DSVFormat);
+    desc.DepthStencilState = pso_shared::sanitize_depth_stencil_desc(guest_ds, desc.DSVFormat);
     maybe_log_depth_stencil_enabled(pso_key, desc.DepthStencilState, desc.DSVFormat);
-    desc.SampleDesc.Count = sanitize_sample_count(rt_sig.sample_count);
+    desc.SampleDesc.Count = pso_shared::sanitize_sample_count(rt_sig.sample_count);
     desc.SampleDesc.Quality = 0;
+
+    if (Dx12ContextManager::instance().device_lost_count() > 0u) {
+        return nullptr;
+    }
 
     ID3D12PipelineState* pso = nullptr;
     {
         std::unique_lock lk(lib_mtx_, std::defer_lock);
         const bool locked = allow_cold_compile ? (lk.lock(), true) : lk.try_lock();
-        if (locked && pipeline_lib_ && !lib_name.empty()) {
-            if (SUCCEEDED(pipeline_lib_->LoadGraphicsPipeline(lib_name.c_str(), &desc,
+        if (locked && pipeline_lib_ && !effective_lib_name.empty()) {
+            if (SUCCEEDED(pipeline_lib_->LoadGraphicsPipeline(effective_lib_name.c_str(), &desc,
                                                               IID_PPV_ARGS(&pso))) && pso) {
                 library_hits_.fetch_add(1, std::memory_order_relaxed);
                 return pso;
             }
+            library_misses_.fetch_add(1, std::memory_order_relaxed);
         }
     }
 
     if (!allow_cold_compile) {
+        return nullptr;
+    }
+    if (Dx12ContextManager::instance().device_lost_count() > 0u) {
         return nullptr;
     }
     if (out_compiled_cold) *out_compiled_cold = true;
@@ -576,8 +321,8 @@ ID3D12PipelineState* Dx12PipelineManager::create_native_graphics_pso(
 
     {
         std::lock_guard lk(lib_mtx_);
-        if (pipeline_lib_ && !lib_name.empty()) {
-            if (SUCCEEDED(pipeline_lib_->StorePipeline(lib_name.c_str(), pso))) {
+        if (pipeline_lib_ && !effective_lib_name.empty()) {
+            if (SUCCEEDED(pipeline_lib_->StorePipeline(effective_lib_name.c_str(), pso))) {
                 library_dirty_ = true;
                 library_stores_.fetch_add(1, std::memory_order_relaxed);
                 dirty_stores_pending_.fetch_add(1, std::memory_order_relaxed);
@@ -613,14 +358,19 @@ ID3D12PipelineState* Dx12PipelineManager::create_native_mesh_pso(
 
     D3D12_RT_FORMAT_ARRAY rta{};
     rta.NumRenderTargets = (std::min<uint8_t>)(rt_sig.num_rtvs, 8u);
+    bool has_a8_rtv = false;
     for (uint8_t i = 0; i < rta.NumRenderTargets; ++i) {
         rta.RTFormats[i] = sanitize_rtv_format(rt_sig.rtv_formats[i]);
         if (rta.RTFormats[i] == DXGI_FORMAT_UNKNOWN) {
             rta.RTFormats[i] = DXGI_FORMAT_R8G8B8A8_UNORM;
         }
+        if (rta.RTFormats[i] == DXGI_FORMAT_A8_UNORM) {
+            has_a8_rtv = true;
+        }
     }
+    const std::wstring effective_lib_name = pso_shared::apply_a8_key_suffix(lib_name, has_a8_rtv);
 
-    stream.blend.inner = sanitize_blend_desc(guest_blend, rta.RTFormats, rta.NumRenderTargets);
+    stream.blend.inner = pso_shared::sanitize_blend_desc(guest_blend, rta.RTFormats, rta.NumRenderTargets);
     maybe_log_blend_enabled(pso_key, stream.blend.inner, rta.NumRenderTargets);
     stream.sample_mask.inner = UINT_MAX;
 
@@ -632,10 +382,14 @@ ID3D12PipelineState* Dx12PipelineManager::create_native_mesh_pso(
 
     stream.rtv_formats.inner = rta;
     stream.dsv_format.inner = sanitize_dsv_format(rt_sig.dsv_format);
-    stream.depth_stencil.inner = sanitize_depth_stencil_desc(guest_ds, stream.dsv_format.inner);
+    stream.depth_stencil.inner = pso_shared::sanitize_depth_stencil_desc(guest_ds, stream.dsv_format.inner);
     maybe_log_depth_stencil_enabled(pso_key, stream.depth_stencil.inner, stream.dsv_format.inner);
-    stream.sample_desc.inner.Count = sanitize_sample_count(rt_sig.sample_count);
+    stream.sample_desc.inner.Count = pso_shared::sanitize_sample_count(rt_sig.sample_count);
     stream.sample_desc.inner.Quality = 0;
+
+    if (Dx12ContextManager::instance().device_lost_count() > 0u) {
+        return nullptr;
+    }
 
     D3D12_PIPELINE_STATE_STREAM_DESC sdesc{};
     sdesc.SizeInBytes = sizeof(stream);
@@ -645,16 +399,20 @@ ID3D12PipelineState* Dx12PipelineManager::create_native_mesh_pso(
     {
         std::unique_lock lk(lib_mtx_, std::defer_lock);
         const bool locked = allow_cold_compile ? (lk.lock(), true) : lk.try_lock();
-        if (locked && pipeline_lib_ && !lib_name.empty()) {
-            if (SUCCEEDED(pipeline_lib_->LoadPipeline(lib_name.c_str(), &sdesc,
+        if (locked && pipeline_lib_ && !effective_lib_name.empty()) {
+            if (SUCCEEDED(pipeline_lib_->LoadPipeline(effective_lib_name.c_str(), &sdesc,
                                                       IID_PPV_ARGS(&pso))) && pso) {
                 library_hits_.fetch_add(1, std::memory_order_relaxed);
                 return pso;
             }
+            library_misses_.fetch_add(1, std::memory_order_relaxed);
         }
     }
 
     if (!allow_cold_compile) {
+        return nullptr;
+    }
+    if (Dx12ContextManager::instance().device_lost_count() > 0u) {
         return nullptr;
     }
     if (out_compiled_cold) *out_compiled_cold = true;
@@ -680,8 +438,8 @@ ID3D12PipelineState* Dx12PipelineManager::create_native_mesh_pso(
 
     {
         std::lock_guard lk(lib_mtx_);
-        if (pipeline_lib_ && !lib_name.empty()) {
-            if (SUCCEEDED(pipeline_lib_->StorePipeline(lib_name.c_str(), pso))) {
+        if (pipeline_lib_ && !effective_lib_name.empty()) {
+            if (SUCCEEDED(pipeline_lib_->StorePipeline(effective_lib_name.c_str(), pso))) {
                 library_dirty_ = true;
                 library_stores_.fetch_add(1, std::memory_order_relaxed);
                 dirty_stores_pending_.fetch_add(1, std::memory_order_relaxed);
@@ -705,6 +463,10 @@ ID3D12PipelineState* Dx12PipelineManager::create_native_compute_pso(
     desc.pRootSignature = rs;
     desc.CS = { cs_dxil.data(), cs_dxil.size() };
 
+    if (Dx12ContextManager::instance().device_lost_count() > 0u) {
+        return nullptr;
+    }
+
     ID3D12PipelineState* pso = nullptr;
     {
         std::unique_lock lk(lib_mtx_, std::defer_lock);
@@ -715,10 +477,14 @@ ID3D12PipelineState* Dx12PipelineManager::create_native_compute_pso(
                 library_hits_.fetch_add(1, std::memory_order_relaxed);
                 return pso;
             }
+            library_misses_.fetch_add(1, std::memory_order_relaxed);
         }
     }
 
     if (!allow_cold_compile) {
+        return nullptr;
+    }
+    if (Dx12ContextManager::instance().device_lost_count() > 0u) {
         return nullptr;
     }
     if (out_compiled_cold) *out_compiled_cold = true;

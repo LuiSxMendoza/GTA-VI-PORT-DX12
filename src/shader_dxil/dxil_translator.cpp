@@ -151,7 +151,8 @@ bool DxilTranslator::translate_stage(const XboxShaderStageInfo& stage,
 bool DxilTranslator::translate_stage_detailed(const XboxShaderStageInfo& stage,
                                               TranslatedShader& out,
                                               bool offline_o3,
-                                              bool bypass_cache) {
+                                              bool bypass_cache,
+                                              bool allow_giant_wait) {
     out = TranslatedShader{};
     out.stage = stage.stage;
 
@@ -241,7 +242,6 @@ bool DxilTranslator::translate_stage_detailed(const XboxShaderStageInfo& stage,
 
     out.rtv_count  = hlsl.rtv_count;
     out.uses_depth = hlsl.uses_depth;
-    out.hlsl_debug = hlsl.hlsl_source;
 
     // 4. Compile & sign with DXC + dxil.dll
     char src_name[64]{};
@@ -249,21 +249,25 @@ bool DxilTranslator::translate_stage_detailed(const XboxShaderStageInfo& stage,
                   profile, static_cast<unsigned long long>(hash));
 
     DxilCompileRequest creq{};
-    creq.source_name    = src_name;
-    creq.hlsl_source    = std::move(hlsl.hlsl_source);
-    creq.target_profile = hlsl.target_profile;
-    creq.entry_point    = hlsl.entry_point;
-    creq.shader_hash    = hash;
-    creq.is_mega_shader = ir.is_mega_shader;
-    creq.offline_o3     = offline_o3;
-    creq.bypass_cache   = bypass_cache;
+    creq.source_name      = src_name;
+    creq.hlsl_source      = std::move(hlsl.hlsl_source);
+    creq.target_profile   = hlsl.target_profile;
+    creq.entry_point      = hlsl.entry_point;
+    creq.shader_hash      = hash;
+    creq.is_mega_shader   = ir.is_mega_shader;
+    creq.offline_o3       = offline_o3;
+    creq.bypass_cache     = bypass_cache;
+    creq.allow_giant_wait = allow_giant_wait;
 
     DxilCompileResult cres{};
     if (!DxilCompiler::instance().compile(creq, cres) || !cres.ok) {
-        out.error_msg = cres.error_msg;
-        failed_.fetch_add(1, std::memory_order_relaxed);
-        spdlog::warn("[DxilTranslator] DXC failed for {} hash=0x{:016X} (insts={}): {}",
-                     profile, hash, decoded.instructions.size(), out.error_msg);
+        out.error_msg  = cres.error_msg;
+        out.giant_busy = cres.giant_busy;
+        if (!cres.giant_busy) {
+            failed_.fetch_add(1, std::memory_order_relaxed);
+            spdlog::warn("[DxilTranslator] DXC failed for {} hash=0x{:016X} (insts={}): {}",
+                         profile, hash, decoded.instructions.size(), out.error_msg);
+        }
         return false;
     }
 

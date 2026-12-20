@@ -7,9 +7,17 @@ vcpkg_installed/
 # Runtime logs, caches, dumps
 logs/
 cache/
+isa_cache/
+shader_cache/
+cold_progress/
 *.log
 *.dmp
 *.mdmp
+*.stamp
+*.fattr
+tmp_*
+verify_frame_*.png
+stage_*.png
 
 # Compiled binaries, SDK redistributables, and shaders
 D3D12/

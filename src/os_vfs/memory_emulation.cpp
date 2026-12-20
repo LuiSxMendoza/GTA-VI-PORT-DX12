@@ -1086,8 +1086,10 @@ MENDOZA_API void* __stdcall Mendoza_XMemMapPhysicalPages(
                         while (i + run < number_of_pages && page_numbers[i + run] == 0) {
                             ++run;
                         }
-                        arena_unmap_range_locked(*arena, va_base + i * kPhysPageSize,
-                                                 va_base + (i + run) * kPhysPageSize);
+                        const uintptr_t u_va = va_base + i * kPhysPageSize;
+                        const size_t u_bytes = run * kPhysPageSize;
+                        arena_unmap_range_locked(*arena, u_va, u_va + u_bytes);
+                        mendoza::mem_cache::notify_mem_freed(reinterpret_cast<void*>(u_va), u_bytes);
                         i += run;
                         continue;
                     }
@@ -1107,8 +1109,10 @@ MENDOZA_API void* __stdcall Mendoza_XMemMapPhysicalPages(
                     arena_map_run_locked(*arena, va_base + i * kPhysPageSize, idx0, run);
                     i += run;
                 }
+                mendoza::mem_cache::notify_mem_mapped();
             } else {
                 arena_unmap_range_locked(*arena, va_base, va_base + bytes);
+                mendoza::mem_cache::notify_mem_freed(virt_addr, bytes);
             }
         } else if (page_numbers != nullptr) {
             static std::atomic<uint32_t> non_ph_warn{0};
@@ -1128,6 +1132,7 @@ MENDOZA_API void* __stdcall Mendoza_XMemMapPhysicalPages(
                     }
                 }
             }
+            mendoza::mem_cache::notify_mem_mapped();
         }
     }
     if (dstorage_trace_is_armed()) {
@@ -1187,9 +1192,11 @@ MENDOZA_API BOOL __stdcall Mendoza_XMemMapPhysicalPagesScatter(
                        reinterpret_cast<uintptr_t>(virtual_addresses[u + va_run]) == base + va_run * kPhysPageSize) {
                     ++va_run;
                 }
-                if (PlaceholderArena* arena = find_arena_locked(base, va_run * kPhysPageSize)) {
-                    arena_unmap_range_locked(*arena, base, base + va_run * kPhysPageSize);
+                const SIZE_T u_bytes = va_run * kPhysPageSize;
+                if (PlaceholderArena* arena = find_arena_locked(base, u_bytes)) {
+                    arena_unmap_range_locked(*arena, base, base + u_bytes);
                 }
+                mendoza::mem_cache::notify_mem_freed(reinterpret_cast<void*>(base), u_bytes);
                 u += va_run;
             }
             if (dstorage_trace_is_armed()) {
@@ -1227,6 +1234,7 @@ MENDOZA_API BOOL __stdcall Mendoza_XMemMapPhysicalPagesScatter(
                 if (arena && g_phys_section) {
                     arena_unmap_range_locked(*arena, va0, va0 + run_bytes);
                 }
+                mendoza::mem_cache::notify_mem_freed(reinterpret_cast<void*>(va0), run_bytes);
                 mapped_pages += run;
                 ++runs;
                 p += run;
@@ -1269,6 +1277,9 @@ MENDOZA_API BOOL __stdcall Mendoza_XMemMapPhysicalPagesScatter(
             ++runs;
             p += run;
         }
+    }
+    if (mapped_pages > 0) {
+        mendoza::mem_cache::notify_mem_mapped();
     }
 
     if (dstorage_trace_is_armed()) {

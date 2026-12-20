@@ -1372,18 +1372,17 @@ void Dx12StageInspector::classify_stages_locked(uint64_t present_va,
             best_va ? best_va : prev_frame_vas_[static_cast<size_t>(StageSlot::Depth)];
     }
 
-    // 2. GBUF0: MRT RTV[0] with highest DispatchMesh/ExecuteIndirect volume.
+    // 2. GBUF0: strictly MRT RTV[0] (num_rtvs >= 2) with highest DispatchMesh/ExecuteIndirect volume.
     {
         uint64_t best_va = 0;
         uint64_t best_score = 0;
         for (const auto& [va, c] : candidates_) {
-            if (c.is_dsv || va == present_va || va == out_vas[0]) continue;
+            if (c.is_dsv || !c.is_mrt_rt0 || va == present_va || va == out_vas[0]) continue;
             const DXGI_FORMAT fmt = effective_fmt(c);
             if (is_depth_format(fmt)) continue;
             uint32_t w = 0, h = 0;
             effective_wh(c, w, h);
             uint64_t score = 1u;
-            if (c.is_mrt_rt0) score += 50000000ULL;
             if (w == 2560u && h == 1440u) score += 10000000ULL;
             else if (w >= 1280u) score += 1000000ULL;
             score += static_cast<uint64_t>(c.heavy_writes) * 1000ULL;
@@ -1397,18 +1396,17 @@ void Dx12StageInspector::classify_stages_locked(uint64_t present_va,
             best_va ? best_va : prev_frame_vas_[static_cast<size_t>(StageSlot::GBuf0)];
     }
 
-    // 3. GBUF1: MRT RTV[1] with highest DispatchMesh/ExecuteIndirect volume.
+    // 3. GBUF1: strictly MRT RTV[1] (num_rtvs >= 2) with highest DispatchMesh/ExecuteIndirect volume.
     {
         uint64_t best_va = 0;
         uint64_t best_score = 0;
         for (const auto& [va, c] : candidates_) {
-            if (c.is_dsv || va == present_va || va == out_vas[0] || va == out_vas[1]) continue;
+            if (c.is_dsv || !c.is_mrt_rt1 || va == present_va || va == out_vas[0] || va == out_vas[1]) continue;
             const DXGI_FORMAT fmt = effective_fmt(c);
             if (is_depth_format(fmt)) continue;
             uint32_t w = 0, h = 0;
             effective_wh(c, w, h);
             uint64_t score = 1u;
-            if (c.is_mrt_rt1) score += 50000000ULL;
             if (w == 2560u && h == 1440u) score += 10000000ULL;
             else if (w >= 1280u) score += 1000000ULL;
             score += static_cast<uint64_t>(c.heavy_writes) * 1000ULL;
@@ -1422,7 +1420,7 @@ void Dx12StageInspector::classify_stages_locked(uint64_t present_va,
             best_va ? best_va : prev_frame_vas_[static_cast<size_t>(StageSlot::GBuf1)];
     }
 
-    // 4. SCENECOLOR: HDR RT/UAV (R16G16B16A16_FLOAT / R11G11B10_FLOAT, 2560x1440 preferred).
+    // 4. SCENECOLOR: single-RT HDR FP16 (fmt=9/10, 2560x1440 preferred; never pick MRT G-Buffer).
     {
         uint64_t best_va = 0;
         uint64_t best_score = 0;
@@ -1433,10 +1431,11 @@ void Dx12StageInspector::classify_stages_locked(uint64_t present_va,
             uint32_t w = 0, h = 0;
             effective_wh(c, w, h);
             uint64_t score = 1u;
+            if (!c.is_mrt_rt0 && !c.is_mrt_rt1) score += 50000000ULL;
             if (w == 2560u && h == 1440u) score += 20000000ULL;
             else if (w >= 1280u) score += 2000000ULL;
             if (fmt == DXGI_FORMAT_R16G16B16A16_FLOAT || fmt == DXGI_FORMAT_R16G16B16A16_TYPELESS) {
-                score += 500000ULL;
+                score += 5000000ULL;
             }
             if (c.total_writes > 0) score += 100000ULL + static_cast<uint64_t>(c.total_writes) * 100ULL;
             if (c.has_clear) score += 10000ULL;

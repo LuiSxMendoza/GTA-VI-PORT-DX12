@@ -88,6 +88,14 @@ struct RpgOpRecord {
     uint32_t blend_src = 0, blend_dst = 0, blend_op = 0;
     bool     depth_enable = false;
     bool     depth_write  = false;
+    bool     stencil_enable = false;
+    uint32_t stencil_read_mask = 0;
+    uint32_t stencil_write_mask = 0;
+    uint32_t stencil_func = 0;
+    uint32_t stencil_front_fail = 0;
+    uint32_t stencil_front_depth_fail = 0;
+    uint32_t stencil_front_pass = 0;
+    uint32_t stencil_ref = 0;
     float    vp_x = 0.f, vp_y = 0.f, vp_w = 0.f, vp_h = 0.f, vp_min = 0.f, vp_max = 1.f;
     bool     has_vp = false;
     int32_t  sc_left = 0, sc_top = 0, sc_right = 0, sc_bottom = 0;

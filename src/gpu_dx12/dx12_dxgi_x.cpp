@@ -422,6 +422,7 @@ struct MemProbeThreadCache {
 
     uint64_t  epoch      = 0;
     uint64_t  neg_epoch  = 0;
+    uint64_t  map_epoch  = 0;
     uint64_t  free_seq   = 0;
     size_t    pos_count  = 0;
     size_t    neg_count  = 0;
@@ -447,6 +448,7 @@ struct MemProbeThreadCache {
         if (epoch != cur) {
             epoch = cur;
             neg_epoch = g_mem_probe_neg_epoch.load(std::memory_order_acquire);
+            map_epoch = mendoza::mem_cache::g_map_epoch.load(std::memory_order_acquire);
             free_seq = mendoza::mem_cache::g_free_seq.load(std::memory_order_acquire);
             pos_count = 0;
             neg_count = 0;
@@ -454,8 +456,10 @@ struct MemProbeThreadCache {
             return;
         }
         const uint64_t cur_neg = g_mem_probe_neg_epoch.load(std::memory_order_acquire);
-        if (neg_epoch != cur_neg) {
+        const uint64_t cur_map = mendoza::mem_cache::g_map_epoch.load(std::memory_order_acquire);
+        if (neg_epoch != cur_neg || map_epoch != cur_map) {
             neg_epoch = cur_neg;
+            map_epoch = cur_map;
             neg_count = 0;
         }
         const uint64_t cur_free = mendoza::mem_cache::g_free_seq.load(std::memory_order_acquire);
@@ -630,6 +634,27 @@ static int seh_mem_probe_filter(unsigned long code) noexcept {
         : EXCEPTION_CONTINUE_SEARCH;
 }
 
+static bool seh_probe_read_exact(uintptr_t start, size_t bytes) noexcept {
+    __try {
+        const uintptr_t last = start + bytes - 1ULL;
+        volatile uint8_t r = *reinterpret_cast<const volatile uint8_t*>(start);
+        (void)r;
+        uintptr_t cur = (start & ~uintptr_t(0xFFFULL)) + 0x1000ULL;
+        while (cur <= last) {
+            r = *reinterpret_cast<const volatile uint8_t*>(cur);
+            (void)r;
+            cur += 0x1000ULL;
+        }
+        if ((last & ~uintptr_t(0xFFFULL)) != (start & ~uintptr_t(0xFFFULL))) {
+            r = *reinterpret_cast<const volatile uint8_t*>(last);
+            (void)r;
+        }
+        return true;
+    } __except (seh_mem_probe_filter(GetExceptionCode())) {
+        return false;
+    }
+}
+
 static bool seh_probe_write_exact(uintptr_t start, size_t bytes) noexcept {
     __try {
         const uintptr_t last = start + bytes - 1ULL;
@@ -712,6 +737,15 @@ bool com_is_mem_readable(const void* ptr, size_t bytes) {
             return false;
         }
         const size_t step = (std::min)(rem, static_cast<size_t>(reg_end - cur));
+        if (from_cache) {
+            mendoza::diagnostics::VehHandler::enter_seh_guard();
+            const bool ok = seh_probe_read_exact(cur, step);
+            mendoza::diagnostics::VehHandler::leave_seh_guard();
+            if (!ok) {
+                g_tls_mem_cache.invalidate_pos_addr(cur);
+                return false;
+            }
+        }
         cur += step;
         rem -= step;
     }
@@ -732,6 +766,15 @@ size_t com_probe_readable_bytes(const void* ptr, size_t max_bytes) {
             break;
         }
         const size_t step = (std::min)(clamped - total, static_cast<size_t>(reg_end - cur));
+        if (from_cache) {
+            mendoza::diagnostics::VehHandler::enter_seh_guard();
+            const bool ok = seh_probe_read_exact(cur, step);
+            mendoza::diagnostics::VehHandler::leave_seh_guard();
+            if (!ok) {
+                g_tls_mem_cache.invalidate_pos_addr(cur);
+                break;
+            }
+        }
         total += step;
         cur += step;
     }

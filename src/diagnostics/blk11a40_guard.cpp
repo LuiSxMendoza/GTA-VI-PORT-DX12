@@ -85,7 +85,8 @@ inline void record_matched_size(size_t sz) noexcept {
     }
 }
 
-std::atomic<uint32_t> g_in_hook_tids[32]{};
+constexpr uint32_t kMaxInHookTids = 128u;
+std::atomic<uint32_t> g_in_hook_tids[kMaxInHookTids]{};
 
 inline bool is_tid_in_hook(uint32_t tid) noexcept {
     for (const auto& slot : g_in_hook_tids) {
@@ -100,7 +101,8 @@ struct HookReentrancyGuard {
     int32_t slot_idx = -1;
     DWORD   saved_gle = 0;
     explicit HookReentrancyGuard(uint32_t tid) noexcept : saved_gle(GetLastError()) {
-        for (int32_t i = 0; i < 32; ++i) {
+        if (tid == 0u) return;
+        for (int32_t i = 0; i < static_cast<int32_t>(kMaxInHookTids); ++i) {
             uint32_t expected = 0u;
             if (g_in_hook_tids[i].compare_exchange_strong(expected, tid, std::memory_order_acq_rel)) {
                 slot_idx = i;
@@ -234,7 +236,8 @@ BOOLEAN NTAPI detour_RtlFreeHeap(PVOID HeapHandle, ULONG Flags, PVOID BaseAddres
 
     const uint32_t tid = GetCurrentThreadId();
     if (is_tid_in_hook(tid)) {
-        return orig_RtlFreeHeap(HeapHandle, Flags, BaseAddress);
+        // Never pass a VirtualAlloc-tracked block to orig_RtlFreeHeap (no HEAP_ENTRY -> 0xC0000374).
+        return TRUE;
     }
 
     HookReentrancyGuard guard(tid);
@@ -279,21 +282,32 @@ SIZE_T NTAPI detour_RtlSizeHeap(PVOID HeapHandle, ULONG Flags, PVOID BaseAddress
 
 PVOID NTAPI detour_RtlReAllocateHeap(PVOID HeapHandle, ULONG Flags, PVOID BaseAddress, SIZE_T Size) {
     const uintptr_t addr = reinterpret_cast<uintptr_t>(BaseAddress);
-    if ((addr & 0xFFFFu) != 0u || !quick_in_tracked_range(addr)) {
-        return orig_RtlReAllocateHeap(HeapHandle, Flags, BaseAddress, Size);
-    }
+    const int32_t idx = ((addr & 0xFFFFu) == 0u && quick_in_tracked_range(addr))
+        ? find_slot_by_base(addr)
+        : -1;
 
-    const int32_t idx = find_slot_by_base(addr);
     if (idx < 0) {
+        // Block is owned by ntdll ProcessHeap (not VirtualAlloc). When ntdll grows/moves a
+        // ProcessHeap block inside orig_RtlReAllocateHeap it may call RtlAllocateHeap internally
+        // while holding the ProcessHeap lock; if Size is near [kMinSize, kMaxSize], guard this
+        // thread so detour_RtlAllocateHeap NEVER returns a headerless VirtualAlloc pointer to ntdll
+        // (which corrupts ProcessHeap and raises 0xC0000374 STATUS_HEAP_CORRUPTION).
+        if (HeapHandle == g_process_heap &&
+            Size >= (kMinSize - 0x1000u) && Size <= (kMaxSize + 0x1000u) &&
+            g_guard_active.load(std::memory_order_acquire)) {
+            const uint32_t tid = GetCurrentThreadId();
+            if (!is_tid_in_hook(tid)) {
+                HookReentrancyGuard guard(tid);
+                return orig_RtlReAllocateHeap(HeapHandle, Flags, BaseAddress, Size);
+            }
+        }
         return orig_RtlReAllocateHeap(HeapHandle, Flags, BaseAddress, Size);
     }
 
+    // BaseAddress IS a VirtualAlloc-backed guarded block: NEVER forward it to orig_RtlReAllocateHeap.
     const uint32_t tid = GetCurrentThreadId();
-    if (is_tid_in_hook(tid)) {
-        return orig_RtlReAllocateHeap(HeapHandle, Flags, BaseAddress, Size);
-    }
-
-    HookReentrancyGuard guard(tid);
+    const bool already_in_hook = is_tid_in_hook(tid);
+    HookReentrancyGuard guard(already_in_hook ? 0u : tid);
     g_realloc_hits.fetch_add(1, std::memory_order_relaxed);
 
     const size_t old_size = g_blk11a40_table[idx].size;

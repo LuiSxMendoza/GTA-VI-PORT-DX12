@@ -144,9 +144,11 @@ void Dx12ContextManager::on_debug_message(D3D12_MESSAGE_CATEGORY category,
     if (severity == D3D12_MESSAGE_SEVERITY_CORRUPTION ||
         severity == D3D12_MESSAGE_SEVERITY_ERROR) {
         const uint64_t n = debug_errors_.fetch_add(1, std::memory_order_relaxed) + 1;
-        spdlog::error("[D3D12-DEBUG][{}] (#{} cat={} id={}) {}",
-                      severity_str(severity), n, static_cast<int>(category), static_cast<int>(id),
-                      description);
+        if (n <= 64 || (n % 100) == 0) {
+            spdlog::error("[D3D12-DEBUG][{}] (#{} cat={} id={}) {}",
+                          severity_str(severity), n, static_cast<int>(category), static_cast<int>(id),
+                          description);
+        }
     } else if (severity == D3D12_MESSAGE_SEVERITY_WARNING) {
         const uint64_t n = debug_warnings_.fetch_add(1, std::memory_order_relaxed) + 1;
         if (n <= 64 || (n % 50) == 0) {
@@ -552,6 +554,10 @@ uint64_t Dx12ContextManager::query_vram_usage_mb() const {
 
 void Dx12ContextManager::dump_dred_report(HRESULT removed_reason) {
     device_lost_count_.fetch_add(1, std::memory_order_relaxed);
+    // R3c.1 Bloque 1: Strictly ONE-SHOT DRED report per session to eliminate console red spam.
+    if (dred_reported_.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
     spdlog::error("[Dx12Context] DXGI_ERROR_DEVICE_REMOVED / DEVICE_LOST detected! reason=0x{:08X}",
                   static_cast<uint32_t>(removed_reason));
     if (!ctx_.device) return;
@@ -619,6 +625,7 @@ void Dx12ContextManager::dump_dred_report(HRESULT removed_reason) {
 }
 
 void Dx12ContextManager::shutdown_locked() {
+    dred_reported_.store(false, std::memory_order_release);
     if (ctx_.valid) {
         wait_for_gpu_idle();
     }

@@ -81,26 +81,20 @@ void emit_common_preamble(std::ostringstream& os, const IrProgram& ir, uint64_t 
        << "static const uint kKindMaskImgUav     = (1u << 10u);\n\n"
        << "uint mendoza_validate_desc(uint magic_kind, uint heap_idx, uint max_slots, uint kind_mask) {\n"
        << "    uint kind = magic_kind & 0xFu;\n"
-       << "    if (((magic_kind & kGuestDescMagicMask) == kGuestDescMagicBase) &&\n"
-       << "        (((kind_mask >> kind) & 1u) != 0u) &&\n"
-       << "        (heap_idx > 0u) && (heap_idx < max_slots)) {\n"
-       << "        return heap_idx;\n"
-       << "    }\n"
-       << "    if (((magic_kind & kPackedSgprMask) == kPackedSgprBufSrv) &&\n"
-       << "        ((kind_mask & kKindMaskBufSrv) != 0u)) {\n"
-       << "        uint pslot = magic_kind & kPackedSgprSlotMask;\n"
-       << "        if ((pslot > 0u) && (pslot < max_slots)) return pslot;\n"
-       << "    }\n"
-       << "    if (((magic_kind & kPackedSgprMask) == kPackedSgprBufUav) &&\n"
-       << "        ((kind_mask & kKindMaskBufUav) != 0u)) {\n"
-       << "        uint pslot = magic_kind & kPackedSgprSlotMask;\n"
-       << "        if ((pslot > 0u) && (pslot < max_slots)) return pslot;\n"
-       << "    }\n";
+       << "    uint ok0 = uint((magic_kind & kGuestDescMagicMask) == kGuestDescMagicBase) &\n"
+       << "               ((kind_mask >> kind) & 1u) &\n"
+       << "               uint(heap_idx > 0u) & uint(heap_idx < max_slots);\n"
+       << "    uint pslot = magic_kind & kPackedSgprSlotMask;\n"
+       << "    uint pvalid = uint(pslot > 0u) & uint(pslot < max_slots);\n"
+       << "    uint ok1 = uint((magic_kind & kPackedSgprMask) == kPackedSgprBufSrv) &\n"
+       << "               uint((kind_mask & kKindMaskBufSrv) != 0u) & pvalid;\n"
+       << "    uint ok2 = uint((magic_kind & kPackedSgprMask) == kPackedSgprBufUav) &\n"
+       << "               uint((kind_mask & kKindMaskBufUav) != 0u) & pvalid;\n"
+       << "    uint res = select(ok0 != 0u, heap_idx, select((ok1 | ok2) != 0u, pslot, 0u));\n";
     if (is_desc_diag_enabled()) {
-        os << "    uint _prev = 0u;\n"
-           << "    g_diag_uav.InterlockedAdd(0u, 1u, _prev);\n";
+        os << "    if (res == 0u) { uint _prev = 0u; g_diag_uav.InterlockedAdd(0u, 1u, _prev); }\n";
     }
-    os << "    return 0u;\n"
+    os << "    return res;\n"
        << "}\n\n";
 
     os << "uint mendoza_mulhi_u32(uint a, uint b) {\n"
@@ -115,15 +109,15 @@ void emit_common_preamble(std::ostringstream& os, const IrProgram& ir, uint64_t 
        << "}\n\n"
        << "uint mendoza_bfe_u32(uint src, uint off, uint width) {\n"
        << "    uint o = off & 31u; uint w = width & 0x7Fu;\n"
-       << "    if (w == 0u) return 0u;\n"
-       << "    if (w >= 32u) return (src >> o);\n"
-       << "    return (src >> o) & ((1u << w) - 1u);\n"
+       << "    uint mask = select(w >= 32u, 0xFFFFFFFFu, (1u << (w & 31u)) - 1u);\n"
+       << "    return (src >> o) & mask;\n"
        << "}\n\n"
        << "uint mendoza_bfe_i32(uint src, uint off, uint width) {\n"
        << "    uint o = off & 31u; uint w = width & 0x7Fu;\n"
-       << "    if (w == 0u) return 0u;\n"
-       << "    if (o + w >= 32u) return asuint(asint(src) >> o);\n"
-       << "    return asuint(asint(src << (32u - o - w)) >> (32u - w));\n"
+       << "    uint shl = (32u - o - w) & 31u; uint shr = (32u - w) & 31u;\n"
+       << "    uint norm = asuint(asint(src << shl) >> shr);\n"
+       << "    uint clmp = asuint(asint(src) >> o);\n"
+       << "    return select(w == 0u, 0u, select((o + w) >= 32u, clmp, norm));\n"
        << "}\n\n"
        << "uint mendoza_pack_f16x2(float a, float b) {\n"
        << "    return (f32tof16(a) & 0xFFFFu) | ((f32tof16(b) & 0xFFFFu) << 16u);\n"
@@ -163,7 +157,7 @@ void emit_common_preamble(std::ostringstream& os, const IrProgram& ir, uint64_t 
         os << "float4 mendoza_img_sample(uint4 tdesc, uint4 sdesc, float2 uv, float lod) {\n"
            << "    uint tslot = mendoza_validate_desc(tdesc.x, tdesc.y, kMaxSrvUavCbvSlots, kKindMaskImgSrv);\n"
            << "    if (tslot == 0u) return float4(0.0f, 0.0f, 0.0f, 1.0f);\n"
-           << "    uint sslot = ((sdesc.x == 0x4D445344u) && (sdesc.y < kMaxSamplerSlots)) ? sdesc.y : 0u;\n"
+           << "    uint sslot = select((uint(sdesc.x == 0x4D445344u) & uint(sdesc.y < kMaxSamplerSlots)) != 0u, sdesc.y, 0u);\n"
            << "    Texture2D<float4> tex = ResourceDescriptorHeap[NonUniformResourceIndex(tslot)];\n"
            << "    SamplerState samp = SamplerDescriptorHeap[NonUniformResourceIndex(sslot)];\n"
            << "    return tex.SampleLevel(samp, uv, lod);\n"
@@ -271,7 +265,7 @@ void emit_ir_inst(std::ostringstream& os, const IrInst& inst, const IrProgram& i
         case IrOp::MaxI32:   os << ind << "uint " << dst << " = asuint(max(asint(" << s(0) << "), asint(" << s(1) << ")));\n"; break;
         case IrOp::MinU32:   os << ind << "uint " << dst << " = min(" << s(0) << ", " << s(1) << ");\n"; break;
         case IrOp::MaxU32:   os << ind << "uint " << dst << " = max(" << s(0) << ", " << s(1) << ");\n"; break;
-        case IrOp::SelectU32: os << ind << "uint " << dst << " = ((" << s(0) << " != 0) ? " << s(1) << " : " << s(2) << ");\n"; break;
+        case IrOp::SelectU32: os << ind << "uint " << dst << " = select(" << s(0) << " != 0u, " << s(1) << ", " << s(2) << ");\n"; break;
         case IrOp::CountBitsU32:  os << ind << "uint " << dst << " = countbits(" << s(0) << ");\n"; break;
         case IrOp::FirstBitLoU32: os << ind << "uint " << dst << " = firstbitlow(" << s(0) << ");\n"; break;
         case IrOp::FirstBitHiU32: os << ind << "uint " << dst << " = firstbithigh(" << s(0) << ");\n"; break;
@@ -347,15 +341,41 @@ void emit_ir_inst(std::ostringstream& os, const IrInst& inst, const IrProgram& i
             const uint32_t boff   = inst.imm1;
             const uint32_t dwords = std::min(inst.imm2, 16u);
             const uint32_t sdst   = inst.imm3;
+            const uint32_t count  = (sdst < ir.num_sgprs) ? std::min(dwords, ir.num_sgprs - sdst) : 0u;
+            if (count == 0u) break;
             const std::string desc = sgpr_desc4(sbase);
             // Snapshot descriptor & base offset before writing s[sdst..] to avoid
             // aliasing corruption when sdst overlaps sbase..sbase+3 (common in RDNA2).
             os << ind << "{\n"
                << ind << "    uint4 _sdesc = " << desc << ";\n"
-               << ind << "    uint _sbase_off = " << s(0) << ";\n";
-            for (uint32_t k = 0; k < dwords && (sdst + k) < ir.num_sgprs; ++k) {
-                os << ind << "    s[" << (sdst + k) << "] = mendoza_buf_load(_sdesc, _sbase_off + "
-                   << (boff + k * 4u) << "u);\n";
+               << ind << "    uint _sbase_off = (" << s(0) << " + " << boff << "u) & ~3u;\n";
+            if (count == 1u) {
+                os << ind << "    s[" << sdst << "] = mendoza_buf_load(_sdesc, _sbase_off);\n";
+            } else {
+                os << ind << "    uint _sslot = mendoza_validate_desc(_sdesc.x, _sdesc.y, kMaxSrvUavCbvSlots, kKindMaskBufSrv);\n"
+                   << ind << "    if (_sslot != 0u) {\n"
+                   << ind << "        ByteAddressBuffer _sbuf = ResourceDescriptorHeap[NonUniformResourceIndex(_sslot)];\n";
+                uint32_t k = 0u;
+                while (k + 4u <= count) {
+                    os << ind << "        uint4 _sv" << k << " = _sbuf.Load4(_sbase_off + " << (k * 4u) << "u);\n"
+                       << ind << "        s[" << (sdst + k + 0u) << "] = _sv" << k << ".x; s[" << (sdst + k + 1u) << "] = _sv" << k << ".y; "
+                       << "s[" << (sdst + k + 2u) << "] = _sv" << k << ".z; s[" << (sdst + k + 3u) << "] = _sv" << k << ".w;\n";
+                    k += 4u;
+                }
+                while (k + 2u <= count) {
+                    os << ind << "        uint2 _sv" << k << " = _sbuf.Load2(_sbase_off + " << (k * 4u) << "u);\n"
+                       << ind << "        s[" << (sdst + k + 0u) << "] = _sv" << k << ".x; s[" << (sdst + k + 1u) << "] = _sv" << k << ".y;\n";
+                    k += 2u;
+                }
+                while (k < count) {
+                    os << ind << "        s[" << (sdst + k) << "] = _sbuf.Load(_sbase_off + " << (k * 4u) << "u);\n";
+                    ++k;
+                }
+                os << ind << "    } else {\n";
+                for (uint32_t j = 0; j < count; ++j) {
+                    os << ind << "        s[" << (sdst + j) << "] = 0u;\n";
+                }
+                os << ind << "    }\n";
             }
             os << ind << "}\n";
             break;
@@ -366,12 +386,14 @@ void emit_ir_inst(std::ostringstream& os, const IrInst& inst, const IrProgram& i
             const bool     idxen = (inst.imm2 & 0x100u) != 0u;
             const uint32_t comps = std::min(inst.imm2 & 0xFFu, 4u);
             const uint32_t vdst  = inst.imm3;
+            const uint32_t count = (vdst < ir.num_vgprs) ? std::min(comps, ir.num_vgprs - vdst) : 0u;
+            if (count == 0u) break;
             const std::string desc = sgpr_desc4(srsrc);
             os << ind << "{\n"
                << ind << "    uint4 _bdesc = " << desc << ";\n";
             if (idxen) {
-                os << ind << "    uint _bstride = ((_bdesc.w & 0x80000000u) != 0u) ? (_bdesc.w & 0x3FFFu) : 0u;\n"
-                   << ind << "    uint _baddr = ((_bstride > 0u) ? ((" << s(0) << ") * _bstride) : (" << s(0) << "))";
+                os << ind << "    uint _bstride = select((_bdesc.w & 0x80000000u) != 0u, _bdesc.w & 0x3FFFu, 0u);\n"
+                   << ind << "    uint _baddr = select(_bstride > 0u, (" << s(0) << ") * _bstride, " << s(0) << ")";
                 if (inst.src[1] != kInvalidIrValue) {
                     os << " + (" << s(1) << ")";
                 }
@@ -379,9 +401,29 @@ void emit_ir_inst(std::ostringstream& os, const IrInst& inst, const IrProgram& i
             } else {
                 os << ind << "    uint _baddr = " << s(0) << ";\n";
             }
-            for (uint32_t k = 0; k < comps && (vdst + k) < ir.num_vgprs; ++k) {
-                os << ind << "    v[" << (vdst + k) << "] = mendoza_buf_load(_bdesc, _baddr + "
-                   << (boff + k * 4u) << "u);\n";
+            if (count == 1u) {
+                os << ind << "    v[" << vdst << "] = mendoza_buf_load(_bdesc, _baddr + " << boff << "u);\n";
+            } else {
+                os << ind << "    uint _bbase = (_baddr + " << boff << "u) & ~3u;\n"
+                   << ind << "    uint _bslot = mendoza_validate_desc(_bdesc.x, _bdesc.y, kMaxSrvUavCbvSlots, kKindMaskBufSrv);\n"
+                   << ind << "    if (_bslot != 0u) {\n"
+                   << ind << "        ByteAddressBuffer _bbuf = ResourceDescriptorHeap[NonUniformResourceIndex(_bslot)];\n";
+                if (count == 4u) {
+                    os << ind << "        uint4 _bv = _bbuf.Load4(_bbase);\n"
+                       << ind << "        v[" << (vdst + 0u) << "] = _bv.x; v[" << (vdst + 1u) << "] = _bv.y; "
+                       << "v[" << (vdst + 2u) << "] = _bv.z; v[" << (vdst + 3u) << "] = _bv.w;\n";
+                } else if (count == 3u) {
+                    os << ind << "        uint3 _bv = _bbuf.Load3(_bbase);\n"
+                       << ind << "        v[" << (vdst + 0u) << "] = _bv.x; v[" << (vdst + 1u) << "] = _bv.y; v[" << (vdst + 2u) << "] = _bv.z;\n";
+                } else {
+                    os << ind << "        uint2 _bv = _bbuf.Load2(_bbase);\n"
+                       << ind << "        v[" << (vdst + 0u) << "] = _bv.x; v[" << (vdst + 1u) << "] = _bv.y;\n";
+                }
+                os << ind << "    } else {\n";
+                for (uint32_t j = 0; j < count; ++j) {
+                    os << ind << "        v[" << (vdst + j) << "] = 0u;\n";
+                }
+                os << ind << "    }\n";
             }
             os << ind << "}\n";
             break;
@@ -398,8 +440,8 @@ void emit_ir_inst(std::ostringstream& os, const IrInst& inst, const IrProgram& i
             os << ind << "{\n"
                << ind << "    uint4 _bdesc = " << desc << ";\n";
             if (idxen) {
-                os << ind << "    uint _bstride = ((_bdesc.w & 0x80000000u) != 0u) ? (_bdesc.w & 0x3FFFu) : 0u;\n"
-                   << ind << "    uint _baddr = ((_bstride > 0u) ? ((" << s(0) << ") * _bstride) : (" << s(0) << "))";
+                os << ind << "    uint _bstride = select((_bdesc.w & 0x80000000u) != 0u, _bdesc.w & 0x3FFFu, 0u);\n"
+                   << ind << "    uint _baddr = select(_bstride > 0u, (" << s(0) << ") * _bstride, " << s(0) << ")";
                 if (inst.src[1] != kInvalidIrValue) {
                     os << " + (" << s(1) << ")";
                 }
@@ -701,9 +743,30 @@ void emit_ir_inst(std::ostringstream& os, const IrInst& inst, const IrProgram& i
                 }
             } else {
                 // 32-bit float/int formats (0x14..0x16, 0x3E..0x40, 0x48..0x4D) and fallback: contiguous DWORD loads
-                for (uint32_t k = 0; k < comps && (vdst + k) < ir.num_vgprs; ++k) {
-                    os << ind << "    v[" << (vdst + k) << "] = mendoza_buf_load(_bdesc, _baddr + "
-                       << (boff + k * 4u) << "u);\n";
+                const uint32_t count = (vdst < ir.num_vgprs) ? std::min(comps, ir.num_vgprs - vdst) : 0u;
+                if (count == 1u) {
+                    os << ind << "    v[" << vdst << "] = mendoza_buf_load(_bdesc, _baddr + " << boff << "u);\n";
+                } else if (count > 1u) {
+                    os << ind << "    uint _bbase = (_baddr + " << boff << "u) & ~3u;\n"
+                       << ind << "    uint _bslot = mendoza_validate_desc(_bdesc.x, _bdesc.y, kMaxSrvUavCbvSlots, kKindMaskBufSrv);\n"
+                       << ind << "    if (_bslot != 0u) {\n"
+                       << ind << "        ByteAddressBuffer _bbuf = ResourceDescriptorHeap[NonUniformResourceIndex(_bslot)];\n";
+                    if (count == 4u) {
+                        os << ind << "        uint4 _bv = _bbuf.Load4(_bbase);\n"
+                           << ind << "        v[" << (vdst + 0u) << "] = _bv.x; v[" << (vdst + 1u) << "] = _bv.y; "
+                           << "v[" << (vdst + 2u) << "] = _bv.z; v[" << (vdst + 3u) << "] = _bv.w;\n";
+                    } else if (count == 3u) {
+                        os << ind << "        uint3 _bv = _bbuf.Load3(_bbase);\n"
+                           << ind << "        v[" << (vdst + 0u) << "] = _bv.x; v[" << (vdst + 1u) << "] = _bv.y; v[" << (vdst + 2u) << "] = _bv.z;\n";
+                    } else {
+                        os << ind << "        uint2 _bv = _bbuf.Load2(_bbase);\n"
+                           << ind << "        v[" << (vdst + 0u) << "] = _bv.x; v[" << (vdst + 1u) << "] = _bv.y;\n";
+                    }
+                    os << ind << "    } else {\n";
+                    for (uint32_t j = 0; j < count; ++j) {
+                        os << ind << "        v[" << (vdst + j) << "] = 0u;\n";
+                    }
+                    os << ind << "    }\n";
                 }
             }
             os << ind << "}\n";
@@ -715,18 +778,34 @@ void emit_ir_inst(std::ostringstream& os, const IrInst& inst, const IrProgram& i
             const bool     idxen = (inst.imm2 & 0x100u) != 0u;
             const uint32_t comps = std::min(inst.imm2 & 0xFFu, 4u);
             const uint32_t vreg  = inst.imm3;
+            const uint32_t count = (vreg < ir.num_vgprs) ? std::min(comps, ir.num_vgprs - vreg) : 0u;
+            if (count == 0u) break;
             const std::string desc = sgpr_desc4(srsrc);
             os << ind << "{\n"
                << ind << "    uint4 _bdesc = " << desc << ";\n";
             if (idxen) {
-                os << ind << "    uint _bstride = ((_bdesc.w & 0x80000000u) != 0u) ? (_bdesc.w & 0x3FFFu) : 0u;\n"
-                   << ind << "    uint _baddr = ((_bstride > 0u) ? ((" << s(0) << ") * _bstride) : (" << s(0) << "));\n";
+                os << ind << "    uint _bstride = select((_bdesc.w & 0x80000000u) != 0u, _bdesc.w & 0x3FFFu, 0u);\n"
+                   << ind << "    uint _baddr = select(_bstride > 0u, (" << s(0) << ") * _bstride, " << s(0) << ");\n";
             } else {
                 os << ind << "    uint _baddr = " << s(0) << ";\n";
             }
-            for (uint32_t k = 0; k < comps && (vreg + k) < ir.num_vgprs; ++k) {
-                os << ind << "    mendoza_buf_store(_bdesc, _baddr + "
-                   << (boff + k * 4u) << "u, v[" << (vreg + k) << "]);\n";
+            if (count == 1u) {
+                os << ind << "    mendoza_buf_store(_bdesc, _baddr + " << boff << "u, v[" << vreg << "]);\n";
+            } else {
+                os << ind << "    uint _bbase = (_baddr + " << boff << "u) & ~3u;\n"
+                   << ind << "    uint _bslot = mendoza_validate_desc(_bdesc.x, _bdesc.y, kMaxSrvUavCbvSlots, kKindMaskBufUav);\n"
+                   << ind << "    if (_bslot != 0u) {\n"
+                   << ind << "        RWByteAddressBuffer _bbuf = ResourceDescriptorHeap[NonUniformResourceIndex(_bslot)];\n";
+                if (count == 4u) {
+                    os << ind << "        _bbuf.Store4(_bbase, uint4(v[" << (vreg + 0u) << "], v[" << (vreg + 1u)
+                       << "], v[" << (vreg + 2u) << "], v[" << (vreg + 3u) << "]));\n";
+                } else if (count == 3u) {
+                    os << ind << "        _bbuf.Store3(_bbase, uint3(v[" << (vreg + 0u) << "], v[" << (vreg + 1u)
+                       << "], v[" << (vreg + 2u) << "]));\n";
+                } else {
+                    os << ind << "        _bbuf.Store2(_bbase, uint2(v[" << (vreg + 0u) << "], v[" << (vreg + 1u) << "]));\n";
+                }
+                os << ind << "    }\n";
             }
             os << ind << "}\n";
             break;
@@ -865,7 +944,16 @@ void emit_ir_inst(std::ostringstream& os, const IrInst& inst, const IrProgram& i
             break;
         case IrOp::GroupBarrier:
             if (ir.stage == ShaderStage::Compute || ir.stage == ShaderStage::Mesh) {
-                os << ind << "GroupMemoryBarrierWithGroupSync();\n";
+                // GroupMemoryBarrierWithGroupSync() inside a divergent switch(_pc) CFG loop
+                // causes an immediate GPU threadgroup deadlock (DXGI_ERROR_DEVICE_HUNG) when
+                // lanes take different branches or exit early. Keep full GroupSync for
+                // single-block uniform shaders and use non-deadlocking GroupMemoryBarrier()
+                // inside multi-block CFG dispatch loops.
+                if (ir.blocks.size() <= 1u) {
+                    os << ind << "GroupMemoryBarrierWithGroupSync();\n";
+                } else {
+                    os << ind << "GroupMemoryBarrier();\n";
+                }
             }
             break;
 
@@ -958,22 +1046,22 @@ void emit_block_branch(std::ostringstream& os, const IrBlock& blk, const char* i
             os << ind << "_pc = " << br << "; break;\n";
             break;
         case CfgBranchCond::Scc0:
-            os << ind << "_pc = (_scc == 0u) ? " << br << " : " << ft << "; break;\n";
+            os << ind << "_pc = select(_scc == 0u, " << br << ", " << ft << "); break;\n";
             break;
         case CfgBranchCond::Scc1:
-            os << ind << "_pc = (_scc != 0u) ? " << br << " : " << ft << "; break;\n";
+            os << ind << "_pc = select(_scc != 0u, " << br << ", " << ft << "); break;\n";
             break;
         case CfgBranchCond::VccZ:
-            os << ind << "_pc = (_vcc == 0u) ? " << br << " : " << ft << "; break;\n";
+            os << ind << "_pc = select(_vcc == 0u, " << br << ", " << ft << "); break;\n";
             break;
         case CfgBranchCond::VccNZ:
-            os << ind << "_pc = (_vcc != 0u) ? " << br << " : " << ft << "; break;\n";
+            os << ind << "_pc = select(_vcc != 0u, " << br << ", " << ft << "); break;\n";
             break;
         case CfgBranchCond::ExecZ:
-            os << ind << "_pc = (_exec == 0u) ? " << br << " : " << ft << "; break;\n";
+            os << ind << "_pc = select(_exec == 0u, " << br << ", " << ft << "); break;\n";
             break;
         case CfgBranchCond::ExecNZ:
-            os << ind << "_pc = (_exec != 0u) ? " << br << " : " << ft << "; break;\n";
+            os << ind << "_pc = select(_exec != 0u, " << br << ", " << ft << "); break;\n";
             break;
     }
 }
@@ -1071,6 +1159,41 @@ bool emit_hlsl_sm66(const IrProgram& ir, uint64_t shader_hash, HlslEmitResult& o
            << "    v[4] = asuint(_in.pos.z);\n"
            << "    v[5] = asuint(_in.pos.w);\n";
     } else {
+        uint32_t cs_sgpr_read_mask = 0u;
+        auto mark_sgpr = [&](uint32_t idx) {
+            if (idx < 32u) cs_sgpr_read_mask |= (1u << idx);
+        };
+        auto mark_sgpr4 = [&](uint32_t base) {
+            for (uint32_t k = 0u; k < 4u; ++k) {
+                mark_sgpr(std::min(base + k, ir.num_sgprs - 1u));
+            }
+        };
+        for (const auto& blk : ir.blocks) {
+            for (const auto& inst : blk.insts) {
+                switch (inst.op) {
+                    case IrOp::ReadReg:
+                        if (static_cast<IrRegFile>(inst.imm0) == IrRegFile::SGPR) {
+                            mark_sgpr(inst.imm1);
+                        }
+                        break;
+                    case IrOp::SmemLoad:
+                    case IrOp::BufferLoad:
+                    case IrOp::TBufferLoadFmt:
+                    case IrOp::BufferStore:
+                    case IrOp::BufferAtomic:
+                    case IrOp::ImageLoad:
+                    case IrOp::ImageStore:
+                        mark_sgpr4(inst.imm0);
+                        break;
+                    case IrOp::ImageSample:
+                        mark_sgpr4(inst.imm0);
+                        mark_sgpr4(inst.imm1);
+                        break;
+                    default:
+                        break;
+                }
+            }
+        }
         os << "    v[0] = sv_gtid.x;\n"
            << "    v[1] = sv_gtid.y;\n"
            << "    v[2] = sv_gtid.z;\n"
@@ -1078,9 +1201,29 @@ bool emit_hlsl_sm66(const IrProgram& ir, uint64_t shader_hash, HlslEmitResult& o
            << "    v[4] = sv_dtid.y;\n"
            << "    v[5] = sv_dtid.z;\n"
            << "    v[6] = sv_gidx;\n"
-           << "    s[12] = sv_gid.x;\n"
-           << "    s[13] = sv_gid.y;\n"
-           << "    s[14] = sv_gid.z;\n";
+           << "    uint _tgi_tag = s[31];\n"
+           << "    bool _tgi_has = ((_tgi_tag & 0xFFFFFF00u) == 0x54474900u);\n"
+           << "    uint _tgi_raw = _tgi_tag & 0x1Fu;\n"
+           << "    uint _tgi_ok = uint(_tgi_has) & uint(_tgi_raw >= 1u) & uint(_tgi_raw <= 28u);\n"
+           << "    uint _tgi_b = select(_tgi_ok != 0u, _tgi_raw, 12u);\n"
+           << "    s[31] = select(_tgi_has, 0u, _tgi_tag);\n";
+        const uint32_t max_r = (ir.num_sgprs > 1u) ? std::min<uint32_t>(30u, ir.num_sgprs - 1u) : 0u;
+        for (uint32_t r = 1u; r <= max_r; ++r) {
+            if ((cs_sgpr_read_mask & (1u << r)) == 0u) continue;
+            os << "    s[" << r << "] = select(_tgi_b == " << r << "u, sv_gid.x, ";
+            if (r >= 2u) {
+                os << "select(_tgi_b == " << (r - 1u) << "u, sv_gid.y, ";
+            }
+            if (r >= 3u) {
+                os << "select(_tgi_b == " << (r - 2u) << "u, sv_gid.z, s[" << r << "])";
+            } else {
+                os << "s[" << r << "]";
+            }
+            if (r >= 2u) {
+                os << ")";
+            }
+            os << ");\n";
+        }
     }
 
     const uint32_t max_params = (ir.stage == ShaderStage::Vertex) ? max_vs_params : max_ps_params;

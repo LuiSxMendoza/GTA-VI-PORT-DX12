@@ -757,6 +757,7 @@ static FnWaveOutOpen             g_orig_waveout_open = nullptr;
 static FnWaveOutWrite            g_orig_waveout_write = nullptr;
 static std::atomic<bool>         g_wasapi_audible_now{false};
 static std::atomic<double>       g_wasapi_last_aud_t{0.0};
+static std::atomic<bool>         g_loading_audio_mute{false};
 
 static bool is_ieee_float_format(const WAVEFORMATEX* fmt) {
     if (!fmt) return false;
@@ -793,6 +794,17 @@ static HRESULT STDMETHODCALLTYPE Hooked_RC_ReleaseBuffer(IAudioRenderClient* sel
         }
         auto rit = g_wasapi_renders.find(self);
         if (rit != g_wasapi_renders.end()) info = rit->second;
+    }
+
+    if (g_loading_audio_mute.load(std::memory_order_acquire)) {
+        if (buf && numFrames > 0 && info && info->channels > 0 && info->bits_per_sample > 0) {
+            const uint32_t frames = (std::min)(numFrames, req_frames ? req_frames : numFrames);
+            const size_t bytes = static_cast<size_t>(frames) * info->channels * (info->bits_per_sample / 8u);
+            if (bytes > 0) {
+                std::memset(buf, 0, bytes);
+            }
+        }
+        dwFlags |= AUDCLNT_BUFFERFLAGS_SILENT;
     }
 
     if (dwFlags & AUDCLNT_BUFFERFLAGS_SILENT) {
@@ -1168,6 +1180,14 @@ static HRESULT STDMETHODCALLTYPE Hooked_SAStream_End(ISpatialAudioObjectRenderSt
     {
         std::lock_guard lk(g_sa_mtx);
         bufs.swap(g_sa_pending_bufs);
+    }
+
+    if (g_loading_audio_mute.load(std::memory_order_acquire)) {
+        for (const auto& b : bufs) {
+            if (b.ptr && b.bytes > 0) {
+                std::memset(b.ptr, 0, b.bytes);
+            }
+        }
     }
 
     float peak = 0.0f;
@@ -2502,6 +2522,17 @@ void install_audio_hooks() {
 
 uint64_t audio_command_count() { return g_audio_cmd_count.load(std::memory_order_relaxed); }
 void     note_audio_command()  { g_audio_cmd_count.fetch_add(1, std::memory_order_relaxed); }
+
+void set_loading_audio_mute(bool muted) {
+    const bool prev = g_loading_audio_mute.exchange(muted, std::memory_order_acq_rel);
+    if (prev != muted) {
+        spdlog::info("[Audio] Loading mute {} (Spatial Audio + WASAPI)", muted ? "ON" : "OFF");
+    }
+}
+
+bool is_loading_audio_muted() {
+    return g_loading_audio_mute.load(std::memory_order_acquire);
+}
 
 namespace {
 

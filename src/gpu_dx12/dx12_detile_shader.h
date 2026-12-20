@@ -86,7 +86,7 @@ inline constexpr IID   kIidDxcValidator   = {0xa6e82bd2, 0x1fd7, 0x4826, {0x98, 
 inline constexpr UINT  kDxcCpUtf8         = 65001u;
 inline constexpr UINT  kDxcValInPlaceEdit = 1u;
 
-inline constexpr uint32_t kDetileShaderAbiVersion = 1u;
+inline constexpr uint32_t kDetileShaderAbiVersion = 8u;
 
 struct DetileRootConstants {
     uint32_t width_elems;
@@ -101,8 +101,9 @@ struct DetileRootConstants {
     uint32_t is_linear;
     uint32_t src_size;
     uint32_t dst_size;
+    uint32_t src_row_pitch;
 };
-static_assert(sizeof(DetileRootConstants) == 48, "12 root constants");
+static_assert(sizeof(DetileRootConstants) == 52, "13 root constants");
 
 inline constexpr char kDetileSw4kbSHlsl[] = R"HLSL(
 cbuffer DetileParams : register(b0)
@@ -119,6 +120,7 @@ cbuffer DetileParams : register(b0)
     uint g_is_linear;
     uint g_src_size;
     uint g_dst_size;
+    uint g_src_row_pitch;
 };
 
 ByteAddressBuffer   g_src : register(t0);
@@ -136,32 +138,55 @@ uint part1by1(uint n)
 
 uint sw4kbs_intra_tile_byte(uint lx, uint ly, uint bpe)
 {
-    // AMD GFX10/RDNA2 SW_4KB_S (Standard 2D 4 KiB tile) intra-tile Morton offset:
-    //   16B -> 16x16, 8B -> 32x16, 4B -> 32x32, 2B -> 64x32, 1B -> 64x64
+    // AMD GFX10/RDNA2 SW_4KB_S (Standard 2D 4 KiB tile, D3D12 4KB Standard Swizzle — ABI v8).
+    // Each 4 KiB tile is composed of 16 x 256 B micro-tiles, each with 16 B linear X sectors:
+    //   16B -> 16x16 (micro 4x4):   [4..7]=y0,y1,x0,x1        [8..11]=y2,x2,y3,x3 (X=0xAC0, Y=0x530)
+    //    8B -> 32x16 (micro 8x4):   [3..7]=x0,y0,y1,x1,x2     [8..11]=y2,x3,y3,x4 (X=0xACF, Y=0x530)
+    //    4B -> 32x32 (micro 8x8):   [2..7]=x0,x1,y0,y1,y2,x2  [8..11]=y3,x3,y4,x4 (X=0xA8F, Y=0x570)
+    //    2B -> 64x32 (micro 16x8):  [1..7]=x0..x2,y0..y2,x3   [8..11]=y3,x4,y4,x5 (X=0xA8F, Y=0x570)
+    //    1B -> 64x64 (micro 16x16): [0..7]=x0..x3,y0..y3      [8..11]=x4,y4,x5,y5 (X=0x50F, Y=0xAF0)
     if (bpe == 16u) {
-        uint idx = part1by1(lx & 15u) | (part1by1(ly & 15u) << 1u);
-        return idx * 16u;
+        uint micro = (ly & 3u) | ((lx & 3u) << 2u);
+        uint macro = part1by1((ly >> 2u) & 3u) | (part1by1((lx >> 2u) & 3u) << 1u);
+        return ((macro << 4u) | micro) * 16u;
     } else if (bpe == 8u) {
-        uint lo = lx & 1u;
-        uint hi = part1by1((lx >> 1u) & 15u) | (part1by1(ly & 15u) << 1u);
-        return ((hi << 1u) | lo) * 8u;
+        uint micro = (lx & 1u)
+                   | ((ly & 3u) << 1u)
+                   | (((lx >> 1u) & 3u) << 3u);
+        uint macro = ((ly >> 2u) & 1u)
+                   | (((lx >> 3u) & 1u) << 1u)
+                   | (((ly >> 3u) & 1u) << 2u)
+                   | (((lx >> 4u) & 1u) << 3u);
+        return ((macro << 5u) | micro) * 8u;
     } else if (bpe == 4u) {
-        uint idx = part1by1(lx & 31u) | (part1by1(ly & 31u) << 1u);
-        return idx * 4u;
+        uint micro = (lx & 3u)
+                   | ((ly & 7u) << 2u)
+                   | (((lx >> 2u) & 1u) << 5u);
+        uint macro = ((ly >> 3u) & 1u)
+                   | (((lx >> 3u) & 1u) << 1u)
+                   | (((ly >> 4u) & 1u) << 2u)
+                   | (((lx >> 4u) & 1u) << 3u);
+        return ((macro << 6u) | micro) * 4u;
     } else if (bpe == 2u) {
-        uint lo = lx & 1u;
-        uint hi = part1by1((lx >> 1u) & 31u) | (part1by1(ly & 31u) << 1u);
-        return ((hi << 1u) | lo) * 2u;
+        uint micro = (lx & 7u)
+                   | ((ly & 7u) << 3u)
+                   | (((lx >> 3u) & 1u) << 6u);
+        uint macro = ((ly >> 3u) & 1u)
+                   | (((lx >> 4u) & 1u) << 1u)
+                   | (((ly >> 4u) & 1u) << 2u)
+                   | (((lx >> 5u) & 1u) << 3u);
+        return ((macro << 7u) | micro) * 2u;
     } else {
-        uint idx = part1by1(lx & 63u) | (part1by1(ly & 63u) << 1u);
-        return idx;
+        uint micro = (lx & 15u) | ((ly & 15u) << 4u);
+        uint macro = part1by1((lx >> 4u) & 3u) | (part1by1((ly >> 4u) & 3u) << 1u);
+        return (macro << 8u) | micro;
     }
 }
 
 uint compute_src_byte_offset(uint ex, uint ey)
 {
     if (g_is_linear != 0u) {
-        uint linear_pitch = g_width_elems * g_bpe;
+        uint linear_pitch = (g_src_row_pitch > 0u) ? g_src_row_pitch : (g_width_elems * g_bpe);
         return g_src_offset + ey * linear_pitch + ex * g_bpe;
     }
     uint tx = ex / g_tile_w;

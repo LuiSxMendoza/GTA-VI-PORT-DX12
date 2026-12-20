@@ -331,6 +331,55 @@ UINT64 __stdcall xg_get_mip_level_offset_bytes(MendozaXGTextureComputer* self, U
     return static_cast<UINT64>(mipLevel) * 65536ULL;
 }
 
+static uint32_t xg_part1by1(uint32_t n) noexcept {
+    n &= 0x0000FFFFu;
+    n = (n | (n << 8u)) & 0x00FF00FFu;
+    n = (n | (n << 4u)) & 0x0F0F0F0Fu;
+    n = (n | (n << 2u)) & 0x33333333u;
+    n = (n | (n << 1u)) & 0x55555555u;
+    return n;
+}
+
+static uint32_t xg_sw4kbs_intra_tile_byte(uint32_t lx, uint32_t ly, uint32_t bpe) noexcept {
+    // Exact inverse match of kDetileSw4kbSHlsl::sw4kbs_intra_tile_byte (ABI v6).
+    if (bpe == 16u) {
+        const uint32_t micro = (ly & 3u) | ((lx & 3u) << 2u);
+        const uint32_t macro = xg_part1by1((ly >> 2u) & 3u) | (xg_part1by1((lx >> 2u) & 3u) << 1u);
+        return ((macro << 4u) | micro) * 16u;
+    } else if (bpe == 8u) {
+        const uint32_t micro = (lx & 1u)
+                             | ((ly & 3u) << 1u)
+                             | (((lx >> 1u) & 3u) << 3u);
+        const uint32_t macro = ((ly >> 2u) & 1u)
+                             | (((lx >> 3u) & 1u) << 1u)
+                             | (((ly >> 3u) & 1u) << 2u)
+                             | (((lx >> 4u) & 1u) << 3u);
+        return ((macro << 5u) | micro) * 8u;
+    } else if (bpe == 4u) {
+        const uint32_t micro = (lx & 3u)
+                             | ((ly & 7u) << 2u)
+                             | (((lx >> 2u) & 1u) << 5u);
+        const uint32_t macro = ((ly >> 3u) & 1u)
+                             | (((lx >> 3u) & 1u) << 1u)
+                             | (((ly >> 4u) & 1u) << 2u)
+                             | (((lx >> 4u) & 1u) << 3u);
+        return ((macro << 6u) | micro) * 4u;
+    } else if (bpe == 2u) {
+        const uint32_t micro = (lx & 7u)
+                             | ((ly & 7u) << 3u)
+                             | (((lx >> 3u) & 1u) << 6u);
+        const uint32_t macro = ((ly >> 3u) & 1u)
+                             | (((lx >> 4u) & 1u) << 1u)
+                             | (((ly >> 4u) & 1u) << 2u)
+                             | (((lx >> 5u) & 1u) << 3u);
+        return ((macro << 7u) | micro) * 2u;
+    } else {
+        const uint32_t micro = (lx & 15u) | ((ly & 15u) << 4u);
+        const uint32_t macro = xg_part1by1((lx >> 4u) & 3u) | (xg_part1by1((ly >> 4u) & 3u) << 1u);
+        return (macro << 8u) | micro;
+    }
+}
+
 int64_t __stdcall xg_get_texel_element_offset_bytes(
     MendozaXGTextureComputer* self, UINT plane, UINT mipLevel, UINT64 x, UINT y, UINT zOrSlice, UINT sample) {
     mendoza::diagnostics::record_breadcrumb("XG::GetTexelOffset");
@@ -342,20 +391,56 @@ int64_t __stdcall xg_get_texel_element_offset_bytes(
     const uint32_t m = (std::min<uint32_t>)(mipLevel, max_mip);
     const auto& mi = lay.mips[m];
     const uint32_t bpe = (std::max<uint32_t>)(lay.bytes_per_element, 1u);
-    const uint32_t pitch_b = (mi.pitch_bytes > 0u) ? mi.pitch_bytes : (mi.width_elems * bpe);
-    const uint64_t slice_b = (mi.slice_2d_size_bytes > 0ULL)
-        ? mi.slice_2d_size_bytes
-        : (static_cast<uint64_t>(pitch_b) * (std::max<uint32_t>)(mi.height_elems, 1u));
-    const int64_t off = static_cast<int64_t>(
-        mi.offset_bytes +
-        static_cast<uint64_t>(zOrSlice) * slice_b +
-        static_cast<uint64_t>(y) * static_cast<uint64_t>(pitch_b) +
-        x * static_cast<uint64_t>(bpe));
+    const uint32_t raw_layout = static_cast<uint32_t>(self->desc.Layout);
+    const bool is_tiled = (raw_layout > 0x100u ||
+                           self->desc.Layout == D3D12_TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE);
+
+    int64_t off = 0;
+    if (is_tiled && m == 0u && zOrSlice == 0u &&
+        self->desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
+        (bpe == 1u || bpe == 2u || bpe == 4u || bpe == 8u || bpe == 16u)) {
+        uint32_t tw = 32u, th = 32u;
+        switch (bpe) {
+            case 16u: tw = 16u; th = 16u; break;
+            case 8u:  tw = 32u; th = 16u; break;
+            case 4u:  tw = 32u; th = 32u; break;
+            case 2u:  tw = 64u; th = 32u; break;
+            case 1u:  tw = 64u; th = 64u; break;
+            default: break;
+        }
+        const uint32_t w_elems = (std::max<uint32_t>)(mi.width_elems, 1u);
+        const uint32_t tiles_x = (w_elems + tw - 1u) / tw;
+        const uint32_t ex = static_cast<uint32_t>(x);
+        const uint32_t ey = y;
+        const uint32_t tx = ex / tw;
+        const uint32_t ty = ey / th;
+        const uint32_t lx = ex - tx * tw;
+        const uint32_t ly = ey - ty * th;
+        const uint64_t tiled_off = mi.offset_bytes +
+            static_cast<uint64_t>(ty * tiles_x + tx) * 4096ULL +
+            static_cast<uint64_t>(xg_sw4kbs_intra_tile_byte(lx, ly, bpe));
+        if (tiled_off + bpe <= self->resource_bytes) {
+            off = static_cast<int64_t>(tiled_off);
+        } else {
+            const uint32_t pitch_b = (mi.pitch_bytes > 0u) ? mi.pitch_bytes : (mi.width_elems * bpe);
+            off = static_cast<int64_t>(mi.offset_bytes + static_cast<uint64_t>(y) * pitch_b + x * bpe);
+        }
+    } else {
+        const uint32_t pitch_b = (mi.pitch_bytes > 0u) ? mi.pitch_bytes : (mi.width_elems * bpe);
+        const uint64_t slice_b = (mi.slice_2d_size_bytes > 0ULL)
+            ? mi.slice_2d_size_bytes
+            : (static_cast<uint64_t>(pitch_b) * (std::max<uint32_t>)(mi.height_elems, 1u));
+        off = static_cast<int64_t>(
+            mi.offset_bytes +
+            static_cast<uint64_t>(zOrSlice) * slice_b +
+            static_cast<uint64_t>(y) * static_cast<uint64_t>(pitch_b) +
+            x * static_cast<uint64_t>(bpe));
+    }
     static std::atomic<uint32_t> texel_off_log{0};
     const uint32_t n = texel_off_log.fetch_add(1, std::memory_order_relaxed);
     if (n < 12 || (n % 5000u) == 0) {
-        spdlog::info("[xg_xs.dll] GetTexelElementOffsetBytes(#{} w={} h={} fmt={} mip={} xy=({},{}) z={}) -> 0x{:X}",
-                     n + 1, self->width, self->height, self->format, m, x, y, zOrSlice, off);
+        spdlog::info("[xg_xs.dll] GetTexelElementOffsetBytes(#{} w={} h={} fmt={} lay=0x{:X} mip={} xy=({},{}) z={}) -> 0x{:X}",
+                     n + 1, self->width, self->height, self->format, raw_layout, m, x, y, zOrSlice, off);
     }
     return off;
 }
@@ -416,18 +501,19 @@ HRESULT __stdcall xg_copy_into_subresource(
     }
     if (copied && pTextureAddress) {
         const uint64_t base_va = reinterpret_cast<uint64_t>(pTextureAddress);
-        if (subresource == 0 && planeOrArray == 0 && rowPitchBytes > 0) {
-            Dx12ResourceTracker::instance().notify_subresource_cpu_write(base_va, rowPitchBytes);
-        } else {
-            Dx12ResourceTracker::instance().notify_range_cpu_write(
-                base_va + sub_offset, total_copy, /*hint_sw4kbs=*/true);
-        }
+        // CopyIntoSubresource receives linear pSrcData (with rowPitchBytes) and we memcpy it
+        // linearly into pTextureAddress, so the bytes in guest memory are ALWAYS linear here.
+        // Clear kDx12ResFlagTiledSw4kbS on the tracked entry and upload linearly so the detiler
+        // never applies SW_4KB_S permutation onto linear data.
+        Dx12ResourceTracker::instance().notify_range_cpu_write(
+            base_va + sub_offset, total_copy, /*hint_sw4kbs=*/false, /*clear_sw4kbs=*/true,
+            rowPitchBytes);
         const uint32_t sub_w = (std::max<uint32_t>)(1u, w >> mip);
         const uint32_t sub_h_px = (std::max<uint32_t>)(1u, h >> mip);
         const DXGI_FORMAT sub_fmt = self ? static_cast<DXGI_FORMAT>(self->format) : DXGI_FORMAT_UNKNOWN;
-        const bool is_tiled = (self == nullptr) || (self->layout.base_alignment_bytes >= 4096ULL);
         Dx12DetilePipeline::instance().on_xg_subresource_upload(
-            base_va, sub_w, sub_h_px, sub_fmt, subresource, is_tiled, dst_addr, total_copy);
+            base_va, sub_w, sub_h_px, sub_fmt, subresource, /*is_tiled_4kb_s=*/false, dst_addr, total_copy,
+            rowPitchBytes);
     }
     static std::atomic<uint32_t> log_count{0};
     if (log_count.fetch_add(1, std::memory_order_relaxed) < 8) {

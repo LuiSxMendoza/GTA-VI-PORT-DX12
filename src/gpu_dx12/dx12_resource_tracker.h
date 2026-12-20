@@ -45,8 +45,9 @@ struct Dx12ResolvedResource {
     uint64_t              base_va       = 0;
     uint64_t              offset        = 0;
     uint64_t              size_bytes    = 0;
-    uint32_t              state_flags   = 0;
-    D3D12_RESOURCE_STATES current_state = D3D12_RESOURCE_STATE_COMMON;
+    uint32_t              state_flags        = 0;
+    uint32_t              last_cpu_row_pitch = 0;
+    D3D12_RESOURCE_STATES current_state      = D3D12_RESOURCE_STATE_COMMON;
     D3D12_RESOURCE_DESC   desc{};
 };
 
@@ -80,6 +81,14 @@ public:
     /// Register / unregister a guest MendozaResourceX wrapper in the VA index.
     void register_resource(MendozaResourceX* res);
     void unregister_resource(MendozaResourceX* res);
+
+    /// Register an untracked guest texture discovered via DeviceSlot70 (e.g. RAGE UI/streaming
+    /// textures placed directly in unified memory without CreatePlacedResource).
+    /// Replaces an existing untracked non-RT/DS entry at base_va if allow_replace is true.
+    bool register_untracked_texture(uint64_t base_va,
+                                    const D3D12_RESOURCE_DESC& desc,
+                                    uint64_t size_bytes,
+                                    bool allow_replace = false);
 
     /// Amortized O(1) resolution of any 48-bit guest GPU VA via 64 KiB sharded index
     /// with ordered interval-map fallback under shared_mutex.
@@ -122,7 +131,8 @@ public:
     void notify_subresource_cpu_write(uint64_t base_va, uint32_t row_pitch_bytes);
 
     /// Called by DStorage / BCPack / CopyMemoryToMemory when bytes are written to a VA range.
-    void notify_range_cpu_write(uint64_t va, uint64_t size_bytes, bool hint_sw4kbs = false);
+    void notify_range_cpu_write(uint64_t va, uint64_t size_bytes, bool hint_sw4kbs = false,
+                                bool clear_sw4kbs = false, uint32_t row_pitch_bytes = 0u);
 
     /// Called by Dx12MemoryManager when local VRAM > 85% budget: releases native
     /// DEFAULT copies of cold resources (> min_age_frames) while keeping guest memory.
