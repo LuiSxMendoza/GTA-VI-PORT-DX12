@@ -66,7 +66,7 @@ void emit_common_preamble(std::ostringstream& os, const IrProgram& ir, uint64_t 
     }
 
     // Hardened MendozaGuestDesc validation + strict GuestDescKind masks + safe bit/ALU helpers
-    // GuestDescKind bits: Srv=1, Uav=2, Cbv=3, Sampler=4, Slot70=7, RawBuf=8, RawImg=9, ImgUav=10
+    // GuestDescKind bits: Srv=1, Uav=2, Cbv=3, Sampler=4, Slot70=7, RawBuf=8, RawImg=9, ImgUav=10, Img3dSrv=11, Img2dArraySrv=12
     os << "static const uint kGuestDescMagicMask = 0xFFFFFFF0u;\n"
        << "static const uint kGuestDescMagicBase = 0x4D445340u;\n"
        << "static const uint kPackedSgprMask     = 0xFFF80000u;\n"
@@ -78,7 +78,9 @@ void emit_common_preamble(std::ostringstream& os, const IrProgram& ir, uint64_t 
        << "static const uint kKindMaskBufSrv     = (1u << 3u) | (1u << 8u);\n"
        << "static const uint kKindMaskBufUav     = (1u << 2u);\n"
        << "static const uint kKindMaskImgSrv     = (1u << 1u) | (1u << 7u) | (1u << 9u);\n"
-       << "static const uint kKindMaskImgUav     = (1u << 10u);\n\n"
+       << "static const uint kKindMaskImgUav     = (1u << 10u);\n"
+       << "static const uint kKindMaskImg3dSrv   = (1u << 11u);\n"
+       << "static const uint kKindMaskImg2dArrSrv = (1u << 12u);\n\n"
        << "uint mendoza_validate_desc(uint magic_kind, uint heap_idx, uint max_slots, uint kind_mask) {\n"
        << "    uint kind = magic_kind & 0xFu;\n"
        << "    uint ok0 = uint((magic_kind & kGuestDescMagicMask) == kGuestDescMagicBase) &\n"
@@ -162,11 +164,47 @@ void emit_common_preamble(std::ostringstream& os, const IrProgram& ir, uint64_t 
            << "    SamplerState samp = SamplerDescriptorHeap[NonUniformResourceIndex(sslot)];\n"
            << "    return tex.SampleLevel(samp, uv, lod);\n"
            << "}\n\n"
+           << "float4 mendoza_img_sample_3d(uint4 tdesc, uint4 sdesc, float3 uvw, float lod) {\n"
+           << "    uint sslot = select((uint(sdesc.x == 0x4D445344u) & uint(sdesc.y < kMaxSamplerSlots)) != 0u, sdesc.y, 0u);\n"
+           << "    uint tslot3 = mendoza_validate_desc(tdesc.x, tdesc.y, kMaxSrvUavCbvSlots, kKindMaskImg3dSrv);\n"
+           << "    if (tslot3 != 0u) {\n"
+           << "        Texture3D<float4> tex3 = ResourceDescriptorHeap[NonUniformResourceIndex(tslot3)];\n"
+           << "        SamplerState samp = SamplerDescriptorHeap[NonUniformResourceIndex(sslot)];\n"
+           << "        return tex3.SampleLevel(samp, uvw, lod);\n"
+           << "    }\n"
+           << "    return mendoza_img_sample(tdesc, sdesc, uvw.xy, lod);\n"
+           << "}\n\n"
+           << "float4 mendoza_img_sample_2d_array(uint4 tdesc, uint4 sdesc, float3 uvs, float lod) {\n"
+           << "    uint sslot = select((uint(sdesc.x == 0x4D445344u) & uint(sdesc.y < kMaxSamplerSlots)) != 0u, sdesc.y, 0u);\n"
+           << "    uint tslota = mendoza_validate_desc(tdesc.x, tdesc.y, kMaxSrvUavCbvSlots, kKindMaskImg2dArrSrv);\n"
+           << "    if (tslota != 0u) {\n"
+           << "        Texture2DArray<float4> texa = ResourceDescriptorHeap[NonUniformResourceIndex(tslota)];\n"
+           << "        SamplerState samp = SamplerDescriptorHeap[NonUniformResourceIndex(sslot)];\n"
+           << "        return texa.SampleLevel(samp, uvs, lod);\n"
+           << "    }\n"
+           << "    return mendoza_img_sample(tdesc, sdesc, uvs.xy, lod);\n"
+           << "}\n\n"
            << "float4 mendoza_img_load(uint4 tdesc, int3 coord) {\n"
            << "    uint tslot = mendoza_validate_desc(tdesc.x, tdesc.y, kMaxSrvUavCbvSlots, kKindMaskImgSrv);\n"
            << "    if (tslot == 0u) return float4(0.0f, 0.0f, 0.0f, 1.0f);\n"
            << "    Texture2D<float4> tex = ResourceDescriptorHeap[NonUniformResourceIndex(tslot)];\n"
            << "    return tex.Load(coord);\n"
+           << "}\n\n"
+           << "float4 mendoza_img_load_2d_array(uint4 tdesc, int4 coord) {\n"
+           << "    uint tslota = mendoza_validate_desc(tdesc.x, tdesc.y, kMaxSrvUavCbvSlots, kKindMaskImg2dArrSrv);\n"
+           << "    if (tslota != 0u) {\n"
+           << "        Texture2DArray<float4> texa = ResourceDescriptorHeap[NonUniformResourceIndex(tslota)];\n"
+           << "        return texa.Load(coord);\n"
+           << "    }\n"
+           << "    return mendoza_img_load(tdesc, int3(coord.x, coord.y, coord.w));\n"
+           << "}\n\n"
+           << "float4 mendoza_img_load_3d(uint4 tdesc, int4 coord) {\n"
+           << "    uint tslot3 = mendoza_validate_desc(tdesc.x, tdesc.y, kMaxSrvUavCbvSlots, kKindMaskImg3dSrv);\n"
+           << "    if (tslot3 != 0u) {\n"
+           << "        Texture3D<float4> tex3 = ResourceDescriptorHeap[NonUniformResourceIndex(tslot3)];\n"
+           << "        return tex3.Load(coord);\n"
+           << "    }\n"
+           << "    return mendoza_img_load(tdesc, int3(coord.x, coord.y, coord.w));\n"
            << "}\n\n"
            << "void mendoza_img_store(uint4 tdesc, uint2 coord, float4 val) {\n"
            << "    uint tslot = mendoza_validate_desc(tdesc.x, tdesc.y, kMaxSrvUavCbvSlots, kKindMaskImgUav);\n"
@@ -327,12 +365,38 @@ void emit_ir_inst(std::ostringstream& os, const IrInst& inst, const IrProgram& i
         case IrOp::UnpackHalfLo: os << ind << "float " << dst << " = f16tof32(" << s(0) << " & 0xFFFFu);\n"; break;
         case IrOp::UnpackHalfHi: os << ind << "float " << dst << " = f16tof32(" << s(0) << " >> 16u);\n"; break;
 
-        // Wave ops
+        // Wave ops & Wave64 lane bitmask ops (never use WaveGetLaneIndex on NVIDIA Wave32)
         case IrOp::WaveReadFirstLane:
             os << ind << "uint " << dst << " = WaveReadLaneFirst(" << s(0) << ");\n";
             break;
         case IrOp::WaveBallot:
             os << ind << "uint " << dst << " = WaveActiveBallot(" << s(0) << " != 0u).x;\n";
+            break;
+        case IrOp::MbcntLo:
+            if (ir.stage == ShaderStage::Compute || ir.stage == ShaderStage::Mesh) {
+                os << ind << "uint " << dst << " = countbits(" << s(0)
+                   << " & select((sv_gidx & 63u) >= 32u, 0xFFFFFFFFu, (1u << (sv_gidx & 31u)) - 1u)) + "
+                   << s(1) << ";\n";
+            } else {
+                os << ind << "uint " << dst << " = " << s(1) << ";\n";
+            }
+            break;
+        case IrOp::MbcntHi:
+            if (ir.stage == ShaderStage::Compute || ir.stage == ShaderStage::Mesh) {
+                os << ind << "uint " << dst << " = countbits(" << s(0)
+                   << " & select((sv_gidx & 63u) <= 32u, 0u, (1u << (((sv_gidx & 63u) - 32u) & 31u)) - 1u)) + "
+                   << s(1) << ";\n";
+            } else {
+                os << ind << "uint " << dst << " = " << s(1) << ";\n";
+            }
+            break;
+        case IrOp::ExecFromMask64:
+            if (ir.stage == ShaderStage::Compute || ir.stage == ShaderStage::Mesh) {
+                os << ind << "uint " << dst << " = select((sv_gidx & 63u) < 32u, (" << s(0)
+                   << " >> (sv_gidx & 31u)) & 1u, 0u);\n";
+            } else {
+                os << ind << "uint " << dst << " = " << s(0) << ";\n";
+            }
             break;
 
         // Bindless Memory & Images
@@ -820,15 +884,26 @@ void emit_ir_inst(std::ostringstream& os, const IrInst& inst, const IrProgram& i
             break;
         }
         case IrOp::ImageSample: {
-            const uint32_t srsrc  = inst.imm0;
-            const uint32_t ssamp  = inst.imm1;
-            const bool     is_d16 = (inst.imm2 & 0x100u) != 0u;
-            const uint32_t dmask  = (inst.imm2 & 0xFu) ? (inst.imm2 & 0xFu) : 0xFu;
-            const uint32_t vdst   = inst.imm3;
-            os << ind << "{\n"
-               << ind << "    float4 _tex = mendoza_img_sample(" << sgpr_desc4(srsrc) << ", "
-               << sgpr_desc4(ssamp) << ", float2(asfloat(" << s(0) << "), asfloat(" << s(1)
-               << ")), asfloat(" << s(2) << "));\n";
+            const uint32_t srsrc    = inst.imm0;
+            const uint32_t ssamp    = inst.imm1;
+            const bool     is_d16   = (inst.imm2 & 0x100u) != 0u;
+            const uint32_t mimg_dim = (inst.imm2 >> 12u) & 0x7u;
+            const uint32_t dmask    = (inst.imm2 & 0xFu) ? (inst.imm2 & 0xFu) : 0xFu;
+            const uint32_t vdst     = inst.imm3;
+            os << ind << "{\n";
+            if (mimg_dim == 2u) {
+                os << ind << "    float4 _tex = mendoza_img_sample_3d(" << sgpr_desc4(srsrc) << ", "
+                   << sgpr_desc4(ssamp) << ", float3(asfloat(" << s(0) << "), asfloat(" << s(1)
+                   << "), asfloat(" << s(2) << ")), 0.0f);\n";
+            } else if (mimg_dim == 5u) {
+                os << ind << "    float4 _tex = mendoza_img_sample_2d_array(" << sgpr_desc4(srsrc) << ", "
+                   << sgpr_desc4(ssamp) << ", float3(asfloat(" << s(0) << "), asfloat(" << s(1)
+                   << "), asfloat(" << s(2) << ")), 0.0f);\n";
+            } else {
+                os << ind << "    float4 _tex = mendoza_img_sample(" << sgpr_desc4(srsrc) << ", "
+                   << sgpr_desc4(ssamp) << ", float2(asfloat(" << s(0) << "), asfloat(" << s(1)
+                   << ")), asfloat(" << s(2) << "));\n";
+            }
             static constexpr char kSwiz[4] = {'x', 'y', 'z', 'w'};
             if (is_d16) {
                 char chans[4]{};
@@ -859,13 +934,22 @@ void emit_ir_inst(std::ostringstream& os, const IrInst& inst, const IrProgram& i
             break;
         }
         case IrOp::ImageLoad: {
-            const uint32_t srsrc  = inst.imm0;
-            const bool     is_d16 = (inst.imm1 & 0x100u) != 0u;
-            const uint32_t dmask  = (inst.imm1 & 0xFu) ? (inst.imm1 & 0xFu) : 0xFu;
-            const uint32_t vdst   = inst.imm2;
-            os << ind << "{\n"
-               << ind << "    float4 _tex = mendoza_img_load(" << sgpr_desc4(srsrc)
-               << ", int3(asint(" << s(0) << "), asint(" << s(1) << "), asint(" << s(2) << ")));\n";
+            const uint32_t srsrc    = inst.imm0;
+            const bool     is_d16   = (inst.imm1 & 0x100u) != 0u;
+            const uint32_t mimg_dim = (inst.imm1 >> 12u) & 0x7u;
+            const uint32_t dmask    = (inst.imm1 & 0xFu) ? (inst.imm1 & 0xFu) : 0xFu;
+            const uint32_t vdst     = inst.imm2;
+            os << ind << "{\n";
+            if (mimg_dim == 5u) {
+                os << ind << "    float4 _tex = mendoza_img_load_2d_array(" << sgpr_desc4(srsrc)
+                   << ", int4(asint(" << s(0) << "), asint(" << s(1) << "), asint(" << s(2) << "), 0));\n";
+            } else if (mimg_dim == 2u) {
+                os << ind << "    float4 _tex = mendoza_img_load_3d(" << sgpr_desc4(srsrc)
+                   << ", int4(asint(" << s(0) << "), asint(" << s(1) << "), asint(" << s(2) << "), 0));\n";
+            } else {
+                os << ind << "    float4 _tex = mendoza_img_load(" << sgpr_desc4(srsrc)
+                   << ", int3(asint(" << s(0) << "), asint(" << s(1) << "), asint(" << s(2) << ")));\n";
+            }
             static constexpr char kSwiz[4] = {'x', 'y', 'z', 'w'};
             if (is_d16) {
                 char chans[4]{};
@@ -962,8 +1046,7 @@ void emit_ir_inst(std::ostringstream& os, const IrInst& inst, const IrProgram& i
             if (ir.stage == ShaderStage::Vertex) {
                 os << ind << "_out.pos = float4(" << s(0) << ", " << s(1) << ", " << s(2) << ", " << s(3) << ");\n";
             } else if (ir.stage == ShaderStage::Mesh) {
-                os << ind << "_ms_vout.pos = float4(" << s(0) << ", " << s(1) << ", " << s(2) << ", " << s(3) << ");\n"
-                   << ind << "_ms_wrote_v = true;\n";
+                os << ind << "if (_exec != 0u) { _ms_vout.pos = float4(" << s(0) << ", " << s(1) << ", " << s(2) << ", " << s(3) << "); _ms_wrote_v = true; }\n";
             }
             break;
         case IrOp::ExportParam:
@@ -971,14 +1054,13 @@ void emit_ir_inst(std::ostringstream& os, const IrInst& inst, const IrProgram& i
                 os << ind << "_out.p" << inst.imm0 << " = float4("
                    << s(0) << ", " << s(1) << ", " << s(2) << ", " << s(3) << ");\n";
             } else if (ir.stage == ShaderStage::Mesh && inst.imm0 < max_params) {
-                os << ind << "_ms_vout.p" << inst.imm0 << " = float4("
-                   << s(0) << ", " << s(1) << ", " << s(2) << ", " << s(3) << ");\n"
-                   << ind << "_ms_wrote_v = true;\n";
+                os << ind << "if (_exec != 0u) { _ms_vout.p" << inst.imm0 << " = float4("
+                   << s(0) << ", " << s(1) << ", " << s(2) << ", " << s(3) << "); _ms_wrote_v = true; }\n";
             }
             break;
         case IrOp::ExportPrim:
             if (ir.stage == ShaderStage::Mesh) {
-                os << ind << "{ uint _pr = " << s(0) << ";\n"
+                os << ind << "if (_exec != 0u) { uint _pr = " << s(0) << ";\n"
                    << ind << "  if ((_pr & 0x80000000u) == 0u) {\n"
                    << ind << "    _ms_prim = uint3(_pr & 0x3FFu, (_pr >> 10u) & 0x3FFu, (_pr >> 20u) & 0x3FFu);\n"
                    << ind << "    _ms_wrote_p = true;\n"
@@ -990,8 +1072,8 @@ void emit_ir_inst(std::ostringstream& os, const IrInst& inst, const IrProgram& i
             if (ir.stage == ShaderStage::Mesh) {
                 os << ind << "if (sv_gidx == 0u) {\n"
                    << ind << "    uint _alloc_m0 = " << s(0) << ";\n"
-                   << ind << "    uint _av = _alloc_m0 & 0xFFFu;\n"
-                   << ind << "    uint _ap = (_alloc_m0 >> 12u) & 0x3FFu;\n"
+                   << ind << "    uint _av = _alloc_m0 & 0x7FFu;\n"
+                   << ind << "    uint _ap = (_alloc_m0 >> 12u) & 0x7FFu;\n"
                    << ind << "    if (_av > 0u) InterlockedMax(_g_ms_vcnt, _av);\n"
                    << ind << "    if (_ap > 0u) InterlockedMax(_g_ms_pcnt, _ap);\n"
                    << ind << "}\n";
@@ -1153,9 +1235,13 @@ bool emit_hlsl_sm66(const IrProgram& ir, uint64_t shader_hash, HlslEmitResult& o
         os << "    v[0] = sv_vid;\n"
            << "    v[3] = sv_iid;\n";
     } else if (ir.stage == ShaderStage::Pixel) {
-        os << "    v[1] = (((uint)_in.pos.y & 0xFFFFu) << 16u) | ((uint)_in.pos.x & 0xFFFFu);\n"
-           << "    v[2] = asuint(_in.pos.x);\n"
-           << "    v[3] = asuint(_in.pos.y);\n"
+        os << "    v[1] = (((uint)_in.pos.y & 0xFFFFu) << 16u) | ((uint)_in.pos.x & 0xFFFFu);\n";
+        if (ir.ps_v2_pos_fixed_pt) {
+            os << "    v[2] = (((uint)_in.pos.y & 0xFFFFu) << 16u) | ((uint)_in.pos.x & 0xFFFFu);\n";
+        } else {
+            os << "    v[2] = asuint(_in.pos.x);\n";
+        }
+        os << "    v[3] = asuint(_in.pos.y);\n"
            << "    v[4] = asuint(_in.pos.z);\n"
            << "    v[5] = asuint(_in.pos.w);\n";
     } else {

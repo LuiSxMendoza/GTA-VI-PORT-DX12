@@ -552,24 +552,32 @@ uint64_t Dx12ContextManager::query_vram_usage_mb() const {
     return 0;
 }
 
+static const char* removed_reason_name(HRESULT hr) noexcept {
+    switch (static_cast<uint32_t>(hr)) {
+    case 0x00000000u: return "S_OK";
+    case 0x887A0001u: return "DXGI_ERROR_INVALID_CALL";
+    case 0x887A0005u: return "DXGI_ERROR_DEVICE_REMOVED";
+    case 0x887A0006u: return "DXGI_ERROR_DEVICE_HUNG";
+    case 0x887A0007u: return "DXGI_ERROR_DEVICE_RESET";
+    case 0x887A0020u: return "DXGI_ERROR_DRIVER_INTERNAL_ERROR";
+    case 0x887A002Bu: return "DXGI_ERROR_ACCESS_DENIED";
+    case 0x8007000Eu: return "E_OUTOFMEMORY";
+    case 0x80070057u: return "E_INVALIDARG";
+    default:          return "UNKNOWN";
+    }
+}
+
 void Dx12ContextManager::dump_dred_report(HRESULT removed_reason) {
     device_lost_count_.fetch_add(1, std::memory_order_relaxed);
     // R3c.1 Bloque 1: Strictly ONE-SHOT DRED report per session to eliminate console red spam.
     if (dred_reported_.exchange(true, std::memory_order_acq_rel)) {
         return;
     }
-    spdlog::error("[Dx12Context] DXGI_ERROR_DEVICE_REMOVED / DEVICE_LOST detected! reason=0x{:08X}",
-                  static_cast<uint32_t>(removed_reason));
+    spdlog::error("[Dx12Context] DXGI_ERROR_DEVICE_REMOVED / DEVICE_LOST detected! reason=0x{:08X} ({})",
+                  static_cast<uint32_t>(removed_reason), removed_reason_name(removed_reason));
     if (!ctx_.device) return;
 
-    ID3D12DeviceRemovedExtendedData1* dred = nullptr;
-    if (FAILED(ctx_.device->QueryInterface(IID_PPV_ARGS(&dred))) || !dred) {
-        spdlog::warn("[Dx12Context] DRED interface unavailable on removed device");
-        return;
-    }
-
-    D3D12_DRED_AUTO_BREADCRUMBS_OUTPUT1 bc{};
-    if (SUCCEEDED(dred->GetAutoBreadcrumbsOutput1(&bc))) {
+    auto dump_bc_v1 = [](const D3D12_DRED_AUTO_BREADCRUMBS_OUTPUT1& bc) -> uint32_t {
         uint32_t node_idx = 0;
         for (const D3D12_AUTO_BREADCRUMB_NODE1* n = bc.pHeadAutoBreadcrumbNode; n; n = n->pNext) {
             const uint32_t last_val = n->pLastBreadcrumbValue ? *n->pLastBreadcrumbValue : 0;
@@ -601,27 +609,106 @@ void Dx12ContextManager::dump_dred_report(HRESULT removed_reason) {
                 }
             }
         }
-    }
+        return node_idx;
+    };
 
-    D3D12_DRED_PAGE_FAULT_OUTPUT1 pf{};
-    if (SUCCEEDED(dred->GetPageFaultAllocationOutput1(&pf))) {
-        spdlog::error("[DRED] PageFault VA=0x{:016X}", pf.PageFaultVA);
-        auto dump_alloc_list = [](const char* label, const D3D12_DRED_ALLOCATION_NODE1* head) {
-            uint32_t count = 0;
-            for (const auto* a = head; a && count < 16u; a = a->pNext, ++count) {
-                const std::string name = a->ObjectNameA
-                    ? std::string(a->ObjectNameA)
-                    : (a->ObjectNameW ? wide_to_utf8(a->ObjectNameW) : std::string("<unnamed>"));
-                spdlog::error("[DRED]   {}[{}] type={} obj=0x{:016X} name='{}'",
-                              label, count, static_cast<uint32_t>(a->AllocationType),
-                              reinterpret_cast<uintptr_t>(a->pObject), name);
+    auto dump_bc_v0 = [](const D3D12_DRED_AUTO_BREADCRUMBS_OUTPUT& bc) -> uint32_t {
+        uint32_t node_idx = 0;
+        for (const D3D12_AUTO_BREADCRUMB_NODE* n = bc.pHeadAutoBreadcrumbNode; n; n = n->pNext) {
+            const uint32_t last_val = n->pLastBreadcrumbValue ? *n->pLastBreadcrumbValue : 0;
+            const std::string cmd_name = n->pCommandListDebugNameA
+                ? std::string(n->pCommandListDebugNameA)
+                : (n->pCommandListDebugNameW ? wide_to_utf8(n->pCommandListDebugNameW) : std::string("<unnamed>"));
+            const std::string queue_name = n->pCommandQueueDebugNameA
+                ? std::string(n->pCommandQueueDebugNameA)
+                : (n->pCommandQueueDebugNameW ? wide_to_utf8(n->pCommandQueueDebugNameW) : std::string("<unnamed>"));
+            spdlog::error("[DRED-v0] BreadcrumbNode[{}] cmdlist='{}' queue='{}' count={} completed={}",
+                          node_idx++, cmd_name, queue_name, n->BreadcrumbCount, last_val);
+
+            if (n->pCommandHistory && n->BreadcrumbCount > 0) {
+                const uint32_t begin = (last_val > 4u) ? (last_val - 4u) : 0u;
+                const uint32_t end   = (std::min<uint32_t>)(n->BreadcrumbCount, last_val + 4u);
+                for (uint32_t idx = begin; idx < end; ++idx) {
+                    spdlog::error("[DRED-v0]   op[{}] = {} ({})",
+                                  idx, static_cast<uint32_t>(n->pCommandHistory[idx]),
+                                  (idx < last_val) ? "done" : (idx == last_val ? "FAULT/NEXT" : "pending"));
+                }
             }
-        };
-        dump_alloc_list("ExistingAlloc", pf.pHeadExistingAllocationNode);
-        dump_alloc_list("RecentFreedAlloc", pf.pHeadRecentFreedAllocationNode);
-    }
+        }
+        return node_idx;
+    };
 
-    dred->Release();
+    bool bc_dumped = false;
+    ID3D12DeviceRemovedExtendedData1* dred1 = nullptr;
+    const HRESULT qi1_hr = ctx_.device->QueryInterface(IID_PPV_ARGS(&dred1));
+    if (SUCCEEDED(qi1_hr) && dred1) {
+        D3D12_DRED_AUTO_BREADCRUMBS_OUTPUT1 bc1{};
+        const HRESULT bc1_hr = dred1->GetAutoBreadcrumbsOutput1(&bc1);
+        spdlog::error("[DRED] GetAutoBreadcrumbsOutput1 hr=0x{:08X} head={}",
+                      static_cast<uint32_t>(bc1_hr),
+                      bc1.pHeadAutoBreadcrumbNode ? "non-null" : "null");
+        if (SUCCEEDED(bc1_hr) && bc1.pHeadAutoBreadcrumbNode) {
+            dump_bc_v1(bc1);
+            bc_dumped = true;
+        }
+
+        if (!bc_dumped) {
+            ID3D12DeviceRemovedExtendedData* dred0 = nullptr;
+            const HRESULT qi0_hr = ctx_.device->QueryInterface(IID_PPV_ARGS(&dred0));
+            if (SUCCEEDED(qi0_hr) && dred0) {
+                D3D12_DRED_AUTO_BREADCRUMBS_OUTPUT bc0{};
+                const HRESULT bc0_hr = dred0->GetAutoBreadcrumbsOutput(&bc0);
+                spdlog::error("[DRED-v0] GetAutoBreadcrumbsOutput hr=0x{:08X} head={}",
+                              static_cast<uint32_t>(bc0_hr),
+                              bc0.pHeadAutoBreadcrumbNode ? "non-null" : "null");
+                if (SUCCEEDED(bc0_hr) && bc0.pHeadAutoBreadcrumbNode) {
+                    dump_bc_v0(bc0);
+                    bc_dumped = true;
+                }
+                dred0->Release();
+            } else {
+                spdlog::warn("[DRED-v0] ID3D12DeviceRemovedExtendedData unavailable hr=0x{:08X}",
+                             static_cast<uint32_t>(qi0_hr));
+            }
+        }
+
+        D3D12_DRED_PAGE_FAULT_OUTPUT1 pf{};
+        const HRESULT pf_hr = dred1->GetPageFaultAllocationOutput1(&pf);
+        spdlog::error("[DRED] GetPageFaultAllocationOutput1 hr=0x{:08X} PageFaultVA=0x{:016X}",
+                      static_cast<uint32_t>(pf_hr), pf.PageFaultVA);
+        if (SUCCEEDED(pf_hr)) {
+            auto dump_alloc_list = [](const char* label, const D3D12_DRED_ALLOCATION_NODE1* head) {
+                uint32_t count = 0;
+                for (const auto* a = head; a && count < 16u; a = a->pNext, ++count) {
+                    const std::string name = a->ObjectNameA
+                        ? std::string(a->ObjectNameA)
+                        : (a->ObjectNameW ? wide_to_utf8(a->ObjectNameW) : std::string("<unnamed>"));
+                    spdlog::error("[DRED]   {}[{}] type={} obj=0x{:016X} name='{}'",
+                                  label, count, static_cast<uint32_t>(a->AllocationType),
+                                  reinterpret_cast<uintptr_t>(a->pObject), name);
+                }
+            };
+            dump_alloc_list("ExistingAlloc", pf.pHeadExistingAllocationNode);
+            dump_alloc_list("RecentFreedAlloc", pf.pHeadRecentFreedAllocationNode);
+        }
+        dred1->Release();
+    } else {
+        spdlog::warn("[Dx12Context] DRED1 interface unavailable on removed device hr=0x{:08X}",
+                     static_cast<uint32_t>(qi1_hr));
+        ID3D12DeviceRemovedExtendedData* dred0 = nullptr;
+        const HRESULT qi0_hr = ctx_.device->QueryInterface(IID_PPV_ARGS(&dred0));
+        if (SUCCEEDED(qi0_hr) && dred0) {
+            D3D12_DRED_AUTO_BREADCRUMBS_OUTPUT bc0{};
+            const HRESULT bc0_hr = dred0->GetAutoBreadcrumbsOutput(&bc0);
+            spdlog::error("[DRED-v0] GetAutoBreadcrumbsOutput hr=0x{:08X} head={}",
+                          static_cast<uint32_t>(bc0_hr),
+                          bc0.pHeadAutoBreadcrumbNode ? "non-null" : "null");
+            if (SUCCEEDED(bc0_hr) && bc0.pHeadAutoBreadcrumbNode) {
+                dump_bc_v0(bc0);
+            }
+            dred0->Release();
+        }
+    }
 }
 
 void Dx12ContextManager::shutdown_locked() {

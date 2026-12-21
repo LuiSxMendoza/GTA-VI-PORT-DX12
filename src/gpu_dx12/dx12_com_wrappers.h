@@ -301,5 +301,7 @@ void get_present_x_stats(uint64_t& out_frame, double& out_fps, uint32_t& out_dra
 
 /// Shutdown presentation / Bink / ImGui / swapchain state cleanly.
 void shutdown_dx12_present_pipeline();
+/// Same as shutdown_dx12_present_pipeline() when caller already holds g_present_mtx.
+void shutdown_dx12_present_pipeline_unlocked();
 
 } // namespace mendoza::gpu

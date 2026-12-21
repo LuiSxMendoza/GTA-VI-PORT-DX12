@@ -20,9 +20,11 @@
 #include "shader_dxil/rdna2/rdna2_pso_parser.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -31,6 +33,70 @@ namespace mendoza::gpu::pso_shared {
 
 // R3c Bloque 1: 2048 MB cap for ID3D12PipelineLibrary1 (supports 4084+ full PSOs).
 inline constexpr uint64_t kMaxPipelineLibraryBytes = 2048ULL * 1024ULL * 1024ULL;
+
+// Fase 1 Bloque 1.1: Atomic write helper (CreateFileW -> WriteFile -> FlushFileBuffers -> MoveFileExW).
+inline bool atomic_write_file_w(const std::filesystem::path& dst,
+                                const void* data,
+                                size_t size,
+                                DWORD* out_last_err = nullptr) noexcept {
+    if (out_last_err) *out_last_err = ERROR_SUCCESS;
+    if (dst.empty() || (size > 0u && !data)) {
+        if (out_last_err) *out_last_err = ERROR_INVALID_PARAMETER;
+        return false;
+    }
+    std::error_code ec;
+    if (dst.has_parent_path()) {
+        std::filesystem::create_directories(dst.parent_path(), ec);
+    }
+    static std::atomic<uint64_t> s_atomic_tmp_seq{0};
+    const uint64_t seq = s_atomic_tmp_seq.fetch_add(1u, std::memory_order_relaxed);
+    wchar_t suffix[96]{};
+    swprintf_s(suffix, L".tmp.%lu.%lu.%llu",
+               GetCurrentProcessId(), GetCurrentThreadId(),
+               static_cast<unsigned long long>(seq));
+    std::filesystem::path tmp = dst;
+    tmp += suffix;
+
+    HANDLE hFile = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr,
+                               CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hFile == INVALID_HANDLE_VALUE) {
+        if (out_last_err) *out_last_err = GetLastError();
+        return false;
+    }
+
+    const auto* ptr = static_cast<const uint8_t*>(data);
+    size_t remaining = size;
+    bool write_ok = true;
+    while (remaining > 0u) {
+        const DWORD chunk = static_cast<DWORD>((std::min<size_t>)(remaining, 64u * 1024u * 1024u));
+        DWORD written = 0u;
+        if (!WriteFile(hFile, ptr, chunk, &written, nullptr) || written == 0u) {
+            if (out_last_err) *out_last_err = GetLastError();
+            write_ok = false;
+            break;
+        }
+        ptr += written;
+        remaining -= written;
+    }
+    if (write_ok && !FlushFileBuffers(hFile)) {
+        if (out_last_err) *out_last_err = GetLastError();
+        write_ok = false;
+    }
+    CloseHandle(hFile);
+
+    if (!write_ok) {
+        DeleteFileW(tmp.c_str());
+        return false;
+    }
+
+    if (!MoveFileExW(tmp.c_str(), dst.c_str(),
+                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        if (out_last_err) *out_last_err = GetLastError();
+        DeleteFileW(tmp.c_str());
+        return false;
+    }
+    return true;
+}
 
 // Canonical RT signature layout shared between runtime GraphicsRtSignature and
 // offline OfflineRtSignature so sig_h is bit-for-bit identical.
@@ -54,6 +120,38 @@ inline uint64_t fnv1a_bytes(const void* data, size_t len, uint64_t seed = 146959
         h *= 1099511628211ULL;
     }
     return h;
+}
+
+inline uint64_t hash_blend_desc(const D3D12_BLEND_DESC& b) noexcept {
+    struct CompactRtBlend {
+        uint8_t blend_en;
+        uint8_t src_c;
+        uint8_t dst_c;
+        uint8_t op_c;
+        uint8_t src_a;
+        uint8_t dst_a;
+        uint8_t op_a;
+        uint8_t write_mask;
+    };
+    struct CompactBlend {
+        uint8_t alpha_to_cov;
+        uint8_t indep;
+        CompactRtBlend rt[8];
+    } cb{};
+    cb.alpha_to_cov = b.AlphaToCoverageEnable ? 1u : 0u;
+    cb.indep        = b.IndependentBlendEnable ? 1u : 0u;
+    for (UINT i = 0; i < 8u; ++i) {
+        const auto& s = b.RenderTarget[i];
+        cb.rt[i].blend_en   = s.BlendEnable ? 1u : 0u;
+        cb.rt[i].src_c      = static_cast<uint8_t>(s.SrcBlend);
+        cb.rt[i].dst_c      = static_cast<uint8_t>(s.DestBlend);
+        cb.rt[i].op_c       = static_cast<uint8_t>(s.BlendOp);
+        cb.rt[i].src_a      = static_cast<uint8_t>(s.SrcBlendAlpha);
+        cb.rt[i].dst_a      = static_cast<uint8_t>(s.DestBlendAlpha);
+        cb.rt[i].op_a       = static_cast<uint8_t>(s.BlendOpAlpha);
+        cb.rt[i].write_mask = static_cast<uint8_t>(s.RenderTargetWriteMask & 0xFu);
+    }
+    return fnv1a_bytes(&cb, sizeof(cb));
 }
 
 inline uint64_t hash_ds_desc(const D3D12_DEPTH_STENCIL_DESC& d) noexcept {
@@ -115,6 +213,25 @@ inline std::wstring make_lib_key_w(const char* prefix, uint64_t a, uint64_t b, u
 
 inline std::wstring apply_a8_key_suffix(const std::wstring& lib_name, bool has_a8_rtv) {
     return (has_a8_rtv && !lib_name.empty()) ? (lib_name + L"_A8B1") : lib_name;
+}
+
+inline uint64_t compute_pso_state_key_h(const D3D12_BLEND_DESC& sanitized_blend,
+                                        const D3D12_DEPTH_STENCIL_DESC& sanitized_ds) noexcept {
+    const uint64_t bh = hash_blend_desc(sanitized_blend);
+    const uint64_t dh = hash_ds_desc(sanitized_ds);
+    uint64_t h = dh;
+    h ^= bh + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+    return h ? h : 1ULL;
+}
+
+inline std::wstring apply_state_key_suffix(const std::wstring& lib_name,
+                                           const D3D12_BLEND_DESC& sanitized_blend,
+                                           const D3D12_DEPTH_STENCIL_DESC& sanitized_ds) {
+    if (lib_name.empty()) return lib_name;
+    wchar_t buf[32]{};
+    swprintf_s(buf, L"_S%016llX",
+               static_cast<unsigned long long>(compute_pso_state_key_h(sanitized_blend, sanitized_ds)));
+    return lib_name + buf;
 }
 
 inline HRESULT create_global_bindless_root_signature(ID3D12Device* dev,
@@ -230,6 +347,8 @@ inline DXGI_FORMAT sanitize_rtv_format(DXGI_FORMAT fmt) noexcept {
         case DXGI_FORMAT_R8_UNORM:              return DXGI_FORMAT_R8_UNORM;
         case DXGI_FORMAT_R8_UINT:               return DXGI_FORMAT_R8_UINT;
         case DXGI_FORMAT_A8_UNORM:              return DXGI_FORMAT_A8_UNORM;
+        case DXGI_FORMAT_B5G6R5_UNORM:          return DXGI_FORMAT_B5G6R5_UNORM;
+        case DXGI_FORMAT_B5G5R5A1_UNORM:        return DXGI_FORMAT_B5G5R5A1_UNORM;
         default:                                return DXGI_FORMAT_UNKNOWN;
     }
 }
@@ -668,6 +787,191 @@ inline std::string build_rectlist_gs_hlsl(uint8_t clamped_param_count) {
 
 inline uint64_t rectlist_gs_shader_hash(uint8_t clamped_param_count) noexcept {
     return 0x524543544C535500ULL | static_cast<uint64_t>(clamped_param_count);
+}
+
+// ============================================================================
+//  v0.12 Fase 3 Bloque 2: Shared RT signature validation, runtime PSO variants
+//  persistence (cache/runtime_pso_variants.bin) and shared .stamp computation.
+// ============================================================================
+
+inline bool is_valid_rt_sig_hint(uint8_t num_rtvs,
+                                 uint8_t topo_type,
+                                 const DXGI_FORMAT rtv_formats[8],
+                                 DXGI_FORMAT dsv_format) noexcept {
+    if (topo_type > 4u || num_rtvs > 8u) return false;
+    bool has_valid_rtv = false;
+    if (rtv_formats) {
+        for (uint8_t i = 0; i < num_rtvs; ++i) {
+            if (sanitize_rtv_format(rtv_formats[i]) != DXGI_FORMAT_UNKNOWN) {
+                has_valid_rtv = true;
+                break;
+            }
+        }
+    }
+    const bool has_valid_dsv = (sanitize_dsv_format(dsv_format) != DXGI_FORMAT_UNKNOWN);
+    return has_valid_rtv || has_valid_dsv;
+}
+
+inline bool is_manifest_entry_rt_corrupt(uint8_t num_rtvs,
+                                          uint8_t topo_type,
+                                          const uint32_t rtv_formats[8],
+                                          uint32_t dsv_format,
+                                          uint64_t ps_hash) noexcept {
+    if (topo_type > 4u) return true;
+    if (num_rtvs > 8u) return true;
+    if (num_rtvs > 0u && ps_hash == 0u && rtv_formats && rtv_formats[0] == 0u) return true;
+    DXGI_FORMAT fmts[8]{};
+    for (uint8_t i = 0; i < 8u; ++i) {
+        fmts[i] = rtv_formats ? static_cast<DXGI_FORMAT>(rtv_formats[i]) : DXGI_FORMAT_UNKNOWN;
+    }
+    return !is_valid_rt_sig_hint(num_rtvs, topo_type, fmts, static_cast<DXGI_FORMAT>(dsv_format));
+}
+
+inline constexpr uint32_t kRuntimeVariantsMagic      = 0x564F5350u; // "PSOV"
+inline constexpr uint32_t kRuntimeVariantsVersion    = 1u;
+inline constexpr uint32_t kRuntimeVariantFlagMesh    = 1u << 0;
+inline constexpr uint32_t kRuntimeVariantFlagRect    = 1u << 1;
+inline constexpr uint32_t kRuntimeVariantFlagBlend   = 1u << 2;
+inline constexpr uint32_t kRuntimeVariantFlagDs      = 1u << 3;
+
+#pragma pack(push, 1)
+struct RuntimePsoVariantHeader {
+    uint32_t magic   = kRuntimeVariantsMagic;
+    uint32_t version = kRuntimeVariantsVersion;
+    uint32_t count   = 0;
+    uint32_t reserved = 0;
+};
+
+struct RuntimePsoVariantRecord {
+    uint64_t                 pso_key      = 0;
+    uint64_t                 sig_hash     = 0;
+    uint64_t                 blend_hash   = 0;
+    uint64_t                 ds_hash      = 0;
+    uint32_t                 flags        = 0;
+    uint8_t                  num_rtvs     = 0;
+    uint8_t                  topo_type    = static_cast<uint8_t>(D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE);
+    uint8_t                  sample_count = 1;
+    uint8_t                  is_rectlist  = 0;
+    uint32_t                 rtv_formats[8]{};
+    uint32_t                 dsv_format   = 0;
+    D3D12_BLEND_DESC         blend_desc{};
+    D3D12_DEPTH_STENCIL_DESC ds_desc{};
+};
+#pragma pack(pop)
+
+inline uint64_t runtime_variant_dedup_key(const RuntimePsoVariantRecord& r) noexcept {
+    uint64_t h = 14695981039346656037ULL;
+    auto mix = [&](uint64_t v) {
+        h ^= v;
+        h *= 1099511628211ULL;
+    };
+    mix(r.pso_key);
+    mix(r.sig_hash);
+    mix(r.flags & (kRuntimeVariantFlagMesh | kRuntimeVariantFlagRect | kRuntimeVariantFlagBlend | kRuntimeVariantFlagDs));
+    if ((r.flags & kRuntimeVariantFlagBlend) != 0u) mix(r.blend_hash);
+    if ((r.flags & kRuntimeVariantFlagDs) != 0u) mix(r.ds_hash);
+    return h;
+}
+
+inline std::vector<RuntimePsoVariantRecord> load_runtime_pso_variants(const std::filesystem::path& path) {
+    std::vector<RuntimePsoVariantRecord> out;
+    if (path.empty()) return out;
+    std::error_code ec;
+    const auto sz = std::filesystem::file_size(path, ec);
+    if (ec || sz < sizeof(RuntimePsoVariantHeader)) return out;
+    if (sz > 128ULL * 1024ULL * 1024ULL) return out;
+
+    HANDLE hFile = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                               nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hFile == INVALID_HANDLE_VALUE) return out;
+
+    std::vector<uint8_t> buf(static_cast<size_t>(sz));
+    size_t read_total = 0;
+    bool ok = true;
+    while (read_total < buf.size()) {
+        const DWORD chunk = static_cast<DWORD>((std::min<size_t>)(buf.size() - read_total, 32u * 1024u * 1024u));
+        DWORD got = 0;
+        if (!ReadFile(hFile, buf.data() + read_total, chunk, &got, nullptr) || got == 0) {
+            ok = false;
+            break;
+        }
+        read_total += got;
+    }
+    CloseHandle(hFile);
+    if (!ok || read_total < sizeof(RuntimePsoVariantHeader)) return out;
+
+    RuntimePsoVariantHeader hdr{};
+    std::memcpy(&hdr, buf.data(), sizeof(hdr));
+    if (hdr.magic != kRuntimeVariantsMagic || hdr.version != kRuntimeVariantsVersion) return out;
+    const size_t expected = sizeof(hdr) + static_cast<size_t>(hdr.count) * sizeof(RuntimePsoVariantRecord);
+    if (expected > buf.size()) return out;
+
+    out.resize(hdr.count);
+    if (hdr.count > 0u) {
+        std::memcpy(out.data(), buf.data() + sizeof(hdr),
+                    static_cast<size_t>(hdr.count) * sizeof(RuntimePsoVariantRecord));
+    }
+    return out;
+}
+
+inline bool save_runtime_pso_variants_atomic(const std::filesystem::path& path,
+                                             const std::vector<RuntimePsoVariantRecord>& records,
+                                             DWORD* out_last_err = nullptr) noexcept {
+    RuntimePsoVariantHeader hdr{};
+    hdr.count = static_cast<uint32_t>(records.size());
+    std::vector<uint8_t> buf(sizeof(hdr) + records.size() * sizeof(RuntimePsoVariantRecord));
+    std::memcpy(buf.data(), &hdr, sizeof(hdr));
+    if (!records.empty()) {
+        std::memcpy(buf.data() + sizeof(hdr), records.data(),
+                    records.size() * sizeof(RuntimePsoVariantRecord));
+    }
+    return atomic_write_file_w(path, buf.data(), buf.size(), out_last_err);
+}
+
+inline void append_file_stamp_stat(std::ostringstream& os,
+                                   const char* label,
+                                   const std::filesystem::path& p) {
+    std::error_code ec;
+    const bool exists = std::filesystem::exists(p, ec);
+    if (!exists || ec) {
+        os << label << "=missing\n";
+        return;
+    }
+    const auto sz = std::filesystem::file_size(p, ec);
+    const uint64_t sz_val = ec ? 0ULL : static_cast<uint64_t>(sz);
+    ec.clear();
+    const auto wt = std::filesystem::last_write_time(p, ec);
+    const long long wt_val = ec ? 0LL : static_cast<long long>(wt.time_since_epoch().count());
+    os << label << "=" << sz_val << ":" << wt_val << "\n";
+}
+
+inline std::string compute_pipeline_library_stamp(const std::filesystem::path& manifest_path,
+                                                  const std::filesystem::path& runtime_variants_path,
+                                                  const std::filesystem::path& lib_path,
+                                                  const char* abi_hex) {
+    std::ostringstream os;
+    os << "v=2\n";
+    os << "abi=" << (abi_hex ? abi_hex : "00000000") << "\n";
+    append_file_stamp_stat(os, "manifest", manifest_path);
+    append_file_stamp_stat(os, "variants", runtime_variants_path);
+    append_file_stamp_stat(os, "library", lib_path);
+    return os.str();
+}
+
+inline std::string normalize_stamp_key(const std::string& raw_stamp) {
+    std::ostringstream os;
+    std::istringstream is(raw_stamp);
+    std::string line;
+    while (std::getline(is, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.empty()) continue;
+        if (line.find('=') != std::string::npos) {
+            os << line << "\n";
+        } else {
+            break; // trailing metadata line (e.g. total_eligible)
+        }
+    }
+    return os.str();
 }
 
 } // namespace mendoza::gpu::pso_shared

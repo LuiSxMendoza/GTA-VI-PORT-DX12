@@ -297,7 +297,7 @@ void Dx12BinkOverlay::draw_imgui_hud(const PresentOverlayStats& st,
 
         if (ImGui::Begin("Mendoza DX12 HUD", nullptr, flags)) {
             ImGui::TextColored(ImVec4(0.35f, 0.85f, 1.0f, 1.0f),
-                               "Mendoza | GTA VI — DirectX 12 Native (M3)");
+                               "Mendoza | GTA VI - DirectX 12 Native (M3)");
             ImGui::Separator();
             ImGui::Text("GPU: %s", ctx.adapter_name.c_str());
             ImGui::Text("Agility SDK: %u (%s) | EnhancedBarriers: %s | DRED: %s",
@@ -386,12 +386,17 @@ void Dx12BinkOverlay::draw_imgui_hud(const PresentOverlayStats& st,
     } else {
         auto& pipe = Dx12PipelineManager::instance();
         const auto snap = pipe.precompile_progress();
-        // R3c.1 Bloque 2: Keep the Vice City loading backdrop + animated spinner visible continuously
-        // during post-Terms asset loading while the guest RT is flat gray (#20202C) — even when
-        // Mode A did not need to block yet due to warm cache — disappearing as soon as 3D starts.
-        if (!st.bink_active && !st.in_3d_world && loading_screen_frames_seen_ >= 3u && st.dx12_draws <= 20u) {
+        // R3c.1 Bloque 2 + v0.12 Fase 3 Bloque 4: Keep the Vice City loading backdrop + animated
+        // spinner visible continuously during post-Terms asset loading while the guest RT is flat
+        // gray (#20202C) — even when Mode A did not need to block yet due to warm cache —
+        // disappearing as soon as 3D starts. Once shown and no longer wanted (subtitles, fade,
+        // ROCKSTAR GAMES PRESENTS, 21..499 draws), retire it permanently so it can never reappear.
+        if (!st.bink_active && !st.in_3d_world && !loading_backdrop_retired_ && loading_screen_frames_seen_ >= 3u && st.dx12_draws <= 20u) {
+            loading_backdrop_shown_ = true;
             Dx12PrecompileUI::instance().draw_loading_backdrop_and_spinner(
                 1.0f, ImGui::GetTime(), "CARGANDO MUNDO 3D  -  PREPARANDO RECURSOS");
+        } else if (loading_backdrop_shown_) {
+            loading_backdrop_retired_ = true;
         }
         // R3c.1: NEVER show the precompile popup during Bink2 or Onboarding/Terms.
         // Mode B floating toast only appears silently after Mode A (post-onboarding / 3D world).

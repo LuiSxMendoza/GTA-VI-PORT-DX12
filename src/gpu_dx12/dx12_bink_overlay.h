@@ -131,6 +131,14 @@ private:
                         const struct PrecompileUiRenderState* forced_precompile_ui = nullptr);
     bool should_capture_verify(uint64_t frame, bool bink_active, bool bink_just_changed,
                                uint32_t dx12_draws) const;
+    void ensure_graceful_shutdown_event();
+    bool check_graceful_shutdown_requested();
+    void perform_graceful_shutdown_and_exit();
+    void maybe_write_watchdog_heartbeat(bool mode_a_active,
+                                        uint64_t present_frame,
+                                        uint32_t dx12_draws,
+                                        bool in_3d_world);
+    bool consume_watchdog_capture_request(uint64_t present_frame, std::string& out_png_path);
 
     ID3D12DescriptorHeap* srv_heap_        = nullptr;
     UINT                  srv_stride_      = 0;
@@ -216,6 +224,34 @@ private:
     DXGI_FORMAT           loading_snapshot_fmt_        = DXGI_FORMAT_UNKNOWN;
     uint32_t              loading_snapshot_draws_      = 0;
     bool                  loading_snapshot_valid_      = false;
+    bool                  loading_backdrop_retired_    = false;
+    // [v0.12 Fase 3 Bloque 4] Irreversible backdrop latch: once the backdrop stops being
+    // wanted after having been shown at least once, retire it permanently.
+    bool                  loading_backdrop_shown_      = false;
+    uint32_t              last_bink_w_                 = 0;
+    uint32_t              post_bink4k_black_hold_frames_ = 0;
+
+    // [v0.12 Fase 1 Bloque 1] Graceful shutdown outside DllMain + Watchdog heartbeat
+    HANDLE                graceful_shutdown_event_     = nullptr;
+    std::atomic<bool>     graceful_shutdown_started_{false};
+    uint64_t              last_heartbeat_mono_ms_      = 0;
+    uint32_t              watchdog_witness_seq_        = 0;
+    bool                  device_lost_title_updated_   = false;
+};
+
+/// Keep-alive pulse for the engine's 30s render watchdog during DebugLayer frames.
+void pulse_game_watchdog_reset() noexcept;
+
+/// Ref-counted RAII pause for the engine's 30s render watchdog (silent when quiet=true).
+class ScopedGameWatchdogHold {
+public:
+    explicit ScopedGameWatchdogHold(bool enable, bool quiet = true) noexcept;
+    ~ScopedGameWatchdogHold() noexcept;
+    ScopedGameWatchdogHold(const ScopedGameWatchdogHold&) = delete;
+    ScopedGameWatchdogHold& operator=(const ScopedGameWatchdogHold&) = delete;
+private:
+    bool active_ = false;
+    bool quiet_  = true;
 };
 
 } // namespace mendoza::gpu

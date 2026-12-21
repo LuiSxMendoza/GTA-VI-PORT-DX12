@@ -471,7 +471,7 @@ void Dx12Swapchain::pump_hwnd_messages_if_owner(HWND hwnd) {
     if (owner_tid != GetCurrentThreadId()) return;
     MSG msg{};
     while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
-        if (msg.message == WM_QUIT) {
+        if (msg.message == WM_QUIT || msg.message == WM_CLOSE) {
             Dx12Swapchain::instance().request_quit();
         }
         TranslateMessage(&msg);

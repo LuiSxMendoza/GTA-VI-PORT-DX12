@@ -764,13 +764,27 @@ bool Dx12StageInspector::initialize() {
     probe_env_enabled_.store(probe_env, std::memory_order_release);
     forced_probe_frame_ = env_u64_si("MENDOZA_STAGE_PROBE_FRAME", 0);
 
+    // MENDOZA_FORCE_3D_VIS: 1|quad -> Quad2x2, depth -> Depth, gbuf0 -> GBuf0 (activated on in_3d_world).
+    force_3d_vis_mode_ = StageViewMode::Normal;
+    force_3d_vis_applied_ = false;
+    if (const char* fv = std::getenv("MENDOZA_FORCE_3D_VIS"); fv && fv[0] != '\0') {
+        if (std::strcmp(fv, "1") == 0 || _stricmp(fv, "quad") == 0 || _stricmp(fv, "true") == 0) {
+            force_3d_vis_mode_ = StageViewMode::Quad2x2;
+        } else if (_stricmp(fv, "depth") == 0) {
+            force_3d_vis_mode_ = StageViewMode::Depth;
+        } else if (_stricmp(fv, "gbuf0") == 0) {
+            force_3d_vis_mode_ = StageViewMode::GBuf0;
+        }
+    }
+
     update_recording_flag();
     initialized_ = true;
 
-    spdlog::info("[StageInspector] Inicializado view={} probe_env={} forced_probe_frame={}",
+    spdlog::info("[StageInspector] Inicializado view={} probe_env={} forced_probe_frame={} force_3d_vis={}",
                  stage_view_mode_name(mode),
                  probe_env ? 1 : 0,
-                 static_cast<unsigned long long>(forced_probe_frame_));
+                 static_cast<unsigned long long>(forced_probe_frame_),
+                 stage_view_mode_name(force_3d_vis_mode_));
     return true;
 }
 
@@ -820,6 +834,18 @@ void Dx12StageInspector::cycle_view_mode() {
     const uint8_t cur = view_mode_.load(std::memory_order_relaxed);
     const uint8_t next = static_cast<uint8_t>((cur + 1u) % static_cast<uint8_t>(StageViewMode::Count));
     set_view_mode(static_cast<StageViewMode>(next));
+}
+
+void Dx12StageInspector::apply_force_3d_vis_if_needed(bool in_3d_world) {
+    if (!in_3d_world || force_3d_vis_applied_ || force_3d_vis_mode_ == StageViewMode::Normal) {
+        return;
+    }
+    force_3d_vis_applied_ = true;
+    if (view_mode() == StageViewMode::Normal) {
+        set_view_mode(force_3d_vis_mode_);
+        spdlog::info("[StageInspector] MENDOZA_FORCE_3D_VIS activado al entrar a 3D -> {}",
+                     stage_view_mode_name(force_3d_vis_mode_));
+    }
 }
 
 void Dx12StageInspector::request_manual_probe() {
@@ -1282,6 +1308,7 @@ void Dx12StageInspector::on_draw_or_mesh(uint32_t op_idx, bool is_mesh_or_indire
         if (rtv_fmts && rtv_fmts[i] != DXGI_FORMAT_UNKNOWN) c.fmt = rtv_fmts[i];
         if (num_rtvs >= 2u && i == 0u) c.is_mrt_rt0 = true;
         if (num_rtvs >= 2u && i == 1u) c.is_mrt_rt1 = true;
+        if (num_rtvs > c.max_mrt_count) c.max_mrt_count = num_rtvs;
         if (is_mesh_or_indirect) ++c.heavy_writes;
         ++c.total_writes;
         if (!is_fallback) ++c.real_writes;
@@ -1372,7 +1399,7 @@ void Dx12StageInspector::classify_stages_locked(uint64_t present_va,
             best_va ? best_va : prev_frame_vas_[static_cast<size_t>(StageSlot::Depth)];
     }
 
-    // 2. GBUF0: strictly MRT RTV[0] (num_rtvs >= 2) with highest DispatchMesh/ExecuteIndirect volume.
+    // 2. GBUF0: prioritize MRT-6 / MRT>=3 RTV[0] (2560x1440, fmt=29/28/27), fallback to MRT>=2 only if none.
     {
         uint64_t best_va = 0;
         uint64_t best_score = 0;
@@ -1383,8 +1410,14 @@ void Dx12StageInspector::classify_stages_locked(uint64_t present_va,
             uint32_t w = 0, h = 0;
             effective_wh(c, w, h);
             uint64_t score = 1u;
+            if (c.max_mrt_count >= 3u) score += 100000000ULL;
             if (w == 2560u && h == 1440u) score += 10000000ULL;
             else if (w >= 1280u) score += 1000000ULL;
+            if (fmt == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB ||
+                fmt == DXGI_FORMAT_R8G8B8A8_TYPELESS ||
+                fmt == DXGI_FORMAT_R8G8B8A8_UNORM) {
+                score += 5000000ULL;
+            }
             score += static_cast<uint64_t>(c.heavy_writes) * 1000ULL;
             score += static_cast<uint64_t>(c.total_writes) * 10ULL;
             if (score > best_score) {

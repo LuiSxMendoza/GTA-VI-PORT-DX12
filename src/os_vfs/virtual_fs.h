@@ -61,5 +61,7 @@ bool install_vfs_hooks();
 bool install_window_hooks();
 void verify_game_windows_hidden();
 std::unordered_map<std::string, void*> get_vfs_hook_map();
+/// Bypass VFS logging hook for internal sentinel file probes (returns DWORD / INVALID_FILE_ATTRIBUTES).
+uint32_t raw_get_file_attributes_w(const wchar_t* path) noexcept;
 
 } // namespace mendoza::os

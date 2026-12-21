@@ -21,10 +21,23 @@ bool emit_hlsl_mesh_sm66(const IrProgram& ir, uint64_t shader_hash, HlslEmitResu
     }
 
     const uint32_t threads_x = std::clamp(ir.ms_threads_x ? ir.ms_threads_x : 64u, 1u, 128u);
-    const uint32_t max_verts = std::clamp(ir.ms_max_verts ? ir.ms_max_verts : 64u, 3u, 64u);
-    const uint32_t max_prims = std::clamp(ir.ms_max_prims ? ir.ms_max_prims : 64u, 1u, 64u);
     // Keep at least p0 so fallback PS (which declares TEXCOORD0) matches cleanly.
     const uint32_t max_params = std::clamp(highest_bit_plus_one(ir.param_export_mask, 16u), 1u, 16u);
+    // SM 6.6 Mesh Shader payload/output budget is strictly <= 32,768 bytes
+    // (max_verts * sizeof(MSOut) + max_prims * 12 B). Keep headroom at 30,720 B.
+    const uint32_t vert_bytes = (1u + max_params) * 16u;
+    uint32_t max_verts = std::clamp(ir.ms_max_verts ? ir.ms_max_verts : threads_x, 3u, 128u);
+    uint32_t max_prims = std::clamp(ir.ms_max_prims ? ir.ms_max_prims : threads_x, 1u, 256u);
+    constexpr uint32_t kMaxMeshOutputBytes = 30720u;
+    if (max_verts * vert_bytes + max_prims * 12u > kMaxMeshOutputBytes) {
+        const uint32_t prim_cap = std::min(max_prims, 128u);
+        max_prims = prim_cap;
+        if (max_verts * vert_bytes + max_prims * 12u > kMaxMeshOutputBytes) {
+            const uint32_t avail = (kMaxMeshOutputBytes > max_prims * 12u)
+                ? (kMaxMeshOutputBytes - max_prims * 12u) : (3u * vert_bytes);
+            max_verts = std::clamp(avail / vert_bytes, 3u, 128u);
+        }
+    }
 
     out.target_profile = "ms_6_6";
     out.entry_point    = "main";

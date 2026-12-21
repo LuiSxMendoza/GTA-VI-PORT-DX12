@@ -52,9 +52,11 @@ enum class GuestDescKind : uint32_t {
     Rtv     = 0x5u,
     Dsv     = 0x6u,
     Slot70  = 0x7u,
-    RawBuf  = 0x8u,
-    RawImg  = 0x9u,
-    ImgUav  = 0xAu,
+    RawBuf        = 0x8u,
+    RawImg        = 0x9u,
+    ImgUav        = 0xAu,
+    Img3dSrv      = 0xBu,
+    Img2dArraySrv = 0xCu,
 };
 
 constexpr uint32_t make_guest_desc_magic(GuestDescKind kind) {

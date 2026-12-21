@@ -152,6 +152,7 @@ def parse_runtime_log(
     watchdog_expired: bool,
     early_stop_reason: str | None = None,
     resource_telemetry: dict[str, Any] | None = None,
+    watchdog_summary: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     metrics: dict[str, int | float] = {
         "frame": 0,
@@ -415,6 +416,7 @@ def parse_runtime_log(
         "stages_seen": stages_seen,
         "error_count": error_count,
         "duration_sec": round(duration_sec, 2),
+        "watchdog_summary": watchdog_summary or {},
         "resource_telemetry": resource_telemetry or {},
         "metrics": metrics,
         "startup_metrics": startup_metrics,
@@ -1016,6 +1018,88 @@ def _terminate_game_processes(exit_code: int = 0) -> list[str]:
     return stopped
 
 
+def _signal_graceful_shutdown_game(logs_dir: Path, hinted_pid: int | None = None) -> list[int]:
+    """Signal graceful shutdown via WM_CLOSE, Local\\MendozaGracefulShutdown_<pid>, and .graceful_shutdown."""
+    pids: set[int] = set(_find_pids_by_exe_name(GPU_EXE_NAME))
+    if hinted_pid and hinted_pid > 0:
+        pids.add(int(hinted_pid))
+    try:
+        (logs_dir / ".graceful_shutdown").write_text("1\n", encoding="utf-8")
+    except OSError:
+        pass
+    if sys.platform != "win32":
+        return sorted(pids)
+    u32 = ctypes.windll.user32
+    k32 = ctypes.windll.kernel32
+    WM_CLOSE = 0x0010
+    EVENT_MODIFY_STATE = 0x0002
+    WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+    def _post_close_cb(hwnd: int, _lp: int) -> int:
+        if not u32.IsWindowVisible(hwnd):
+            return 1
+        wpid = wintypes.DWORD(0)
+        u32.GetWindowThreadProcessId(hwnd, ctypes.byref(wpid))
+        if int(wpid.value) in pids:
+            u32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
+        return 1
+
+    if pids:
+        u32.EnumWindows(WNDENUMPROC(_post_close_cb), 0)
+    k32.OpenEventW.restype = wintypes.HANDLE
+    k32.OpenEventW.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR]
+    k32.CreateEventW.restype = wintypes.HANDLE
+    k32.CreateEventW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.BOOL, wintypes.LPCWSTR]
+    k32.SetEvent.restype = wintypes.BOOL
+    k32.SetEvent.argtypes = [wintypes.HANDLE]
+    k32.CloseHandle.restype = wintypes.BOOL
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    for pid in pids:
+        ev_name = f"Local\\MendozaGracefulShutdown_{pid}"
+        h = k32.OpenEventW(EVENT_MODIFY_STATE, False, ev_name)
+        if not h:
+            h = k32.CreateEventW(None, True, True, ev_name)
+        else:
+            k32.SetEvent(h)
+        if h:
+            k32.CloseHandle(h)
+    return sorted(pids)
+
+
+def _read_watchdog_heartbeat(logs_dir: Path) -> dict[str, Any] | None:
+    hb_path = logs_dir / "watchdog_heartbeat.json"
+    try:
+        if not hb_path.exists():
+            return None
+        raw = hb_path.read_text(encoding="utf-8", errors="replace").strip()
+        if not raw:
+            return None
+        data = json.loads(raw)
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def _read_runtime_log_fallback_progress(log_path: Path) -> tuple[int, int, int] | None:
+    """Fallback when watchdog_heartbeat.json is not yet created: scan tail of runtime log."""
+    try:
+        if not log_path.exists():
+            return None
+        size = log_path.stat().st_size
+        with log_path.open("rb") as f:
+            if size > 65536:
+                f.seek(size - 65536)
+            chunk = f.read().decode("utf-8", errors="replace")
+    except OSError:
+        return None
+    last_match = None
+    for m in RE_PRESENTX.finditer(chunk):
+        last_match = m
+    if last_match is None:
+        return None
+    return (int(last_match.group(1)), int(last_match.group(5)), int(last_match.group(6)))
+
+
 def _count_matches(prev_tail: bytes, chunk: bytes, needle: bytes) -> int:
     """Count `needle` occurrences in `chunk`, including matches split across the chunk boundary."""
     if not needle:
@@ -1142,6 +1226,12 @@ def main() -> int:
                         help="Stop early when PATTERN reaches N occurrences in the runtime log (poll ~0.5s; clean teardown, exit_code=0).")
     parser.add_argument("--invalidate-shader", type=str, default=None, metavar="HASH[,HASH...]",
                         help="Delete matching cache/shaders_rdna2 entries (substring match on the 16-hex hash) before launching.")
+    parser.add_argument("--max-timeout", type=float, default=900.0, help="Absolute adaptive watchdog ceiling in seconds (default: 900.0).")
+    parser.add_argument("--max-extensions", type=int, default=4, help="Maximum adaptive timeout extensions during active compilation (default: 4).")
+    parser.add_argument("--ext-step", type=float, default=120.0, help="Seconds added per adaptive watchdog extension (default: 120.0).")
+    parser.add_argument("--progress-window", type=float, default=45.0, help="Recent progress window in seconds required to grant an extension (default: 45.0).")
+    parser.add_argument("--stall-sec", type=float, default=60.0, help="Seconds without frame/compilation progress to classify a real stall (default: 60.0).")
+    parser.add_argument("--graceful-sec", type=float, default=15.0, help="Seconds to wait for graceful WM_CLOSE shutdown before forced kill (default: 15.0).")
     args = parser.parse_args()
 
     stop_on_count: tuple[str, int] | None = None
@@ -1200,8 +1290,10 @@ def main() -> int:
         env["MENDOZA_RD_CAPTURE_SPACING_MS"] = str(max(1, args.renderdoc_spacing))
         env["MENDOZA_RD_CAPTURE_PATH"] = str(rdc_dir / "capture")
 
-    timeout_ms = max(1000, int(args.timeout * 1000))
-    launcher_cmd = [str(LAUNCHER_EXE), "--timeout", str(timeout_ms)]
+    base_timeout_sec = float(args.timeout)
+    max_timeout_sec = max(base_timeout_sec, float(args.max_timeout))
+    launcher_timeout_ms = max(1000, int((max_timeout_sec + 30.0) * 1000))
+    launcher_cmd = [str(LAUNCHER_EXE), "--timeout", str(launcher_timeout_ms)]
     cmd = launcher_cmd
 
     t0 = time.monotonic()
@@ -1215,6 +1307,41 @@ def main() -> int:
     fg_thread.start()
     res_telemetry = ResourceTelemetry()
     res_telemetry.start()
+
+    effective_deadline_sec = base_timeout_sec
+    extensions_used = 0
+    stall_detected = False
+    shutdown_mode = "natural"
+    last_heartbeat: dict[str, Any] | None = None
+    seen_progress_source = False
+    last_progress_tuple: tuple[int, int, int, int] = (-1, -1, -1, -1)
+    last_progress_tp = t0
+    last_comp_tuple: tuple[int, int, int] | None = None
+    last_comp_tp = t0
+    device_lost_seen_tp: float | None = None
+    device_lost_abort = False
+
+    def _perform_graceful_then_forced_shutdown(launcher_proc: subprocess.Popen[Any], hinted_pid: int | None) -> str:
+        _signal_graceful_shutdown_game(LOGS_DIR, hinted_pid)
+        wait_deadline = time.monotonic() + max(1.0, float(args.graceful_sec))
+        while time.monotonic() < wait_deadline:
+            if launcher_proc.poll() is not None:
+                return "graceful"
+            time.sleep(0.25)
+        _terminate_game_processes(0)
+        kill_deadline = time.monotonic() + 5.0
+        while time.monotonic() < kill_deadline:
+            if launcher_proc.poll() is not None:
+                return "forced"
+            time.sleep(0.2)
+        if launcher_proc.poll() is None:
+            launcher_proc.kill()
+            try:
+                launcher_proc.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                pass
+        return "forced"
+
     try:
         popen_kwargs: dict[str, Any] = {
             "cwd": str(REPO_ROOT),
@@ -1235,11 +1362,103 @@ def main() -> int:
             )
             early_stop_thread.start()
         try:
-            proc_exit_code = proc.wait(timeout=args.timeout + 15.0)
-        except subprocess.TimeoutExpired:
-            watchdog_expired = True
-            proc.kill()
-            proc.wait(timeout=5.0)
+            while True:
+                rc = proc.poll()
+                if rc is not None:
+                    proc_exit_code = rc
+                    break
+                now = time.monotonic()
+                elapsed = now - t0
+
+                hb = _read_watchdog_heartbeat(LOGS_DIR)
+                if hb is not None:
+                    last_heartbeat = hb
+                    cur_tuple = (
+                        int(hb.get("frame", 0)),
+                        int(hb.get("completed_pso", 0)),
+                        int(hb.get("completed_jobs", 0)),
+                        int(hb.get("dxil_ok", 0)),
+                    )
+                    if not seen_progress_source or cur_tuple != last_progress_tuple:
+                        seen_progress_source = True
+                        last_progress_tuple = cur_tuple
+                        last_progress_tp = now
+                    cur_comp_tuple = (
+                        int(hb.get("completed_pso", 0)),
+                        int(hb.get("completed_jobs", 0)),
+                        int(hb.get("dxil_ok", 0)),
+                    )
+                    if last_comp_tuple is None or cur_comp_tuple != last_comp_tuple:
+                        last_comp_tuple = cur_comp_tuple
+                        last_comp_tp = now
+                    hb_dev_lost = int(hb.get("device_lost", 0))
+                    if hb_dev_lost > 0:
+                        if device_lost_seen_tp is None:
+                            device_lost_seen_tp = now
+                            print(f"[Watchdog] GPU device_lost={hb_dev_lost} detected — waiting 5s for DRED flush before clean abort", flush=True)
+                        elif (now - device_lost_seen_tp) >= 5.0:
+                            device_lost_abort = True
+                            print(f"[Watchdog] Aborting run after GPU device_lost={hb_dev_lost}", flush=True)
+                            hinted_pid = int(last_heartbeat["pid"]) if last_heartbeat and "pid" in last_heartbeat else None
+                            shutdown_mode = _perform_graceful_then_forced_shutdown(proc, hinted_pid)
+                            proc_exit_code = proc.poll()
+                            if proc_exit_code is None:
+                                proc_exit_code = 0
+                            break
+                else:
+                    fb = _read_runtime_log_fallback_progress(RUNTIME_LOG)
+                    if fb is not None:
+                        cur_tuple = (fb[0], fb[2], fb[2], fb[1])
+                        if not seen_progress_source or cur_tuple != last_progress_tuple:
+                            seen_progress_source = True
+                            last_progress_tuple = cur_tuple
+                            last_progress_tp = now
+
+                if seen_progress_source and elapsed >= float(args.stall_sec) and (now - last_progress_tp) >= float(args.stall_sec):
+                    stall_detected = True
+                    watchdog_expired = True
+                    print(f"[Watchdog] Real stall detected (>={args.stall_sec:.0f}s without progress)", flush=True)
+                    hinted_pid = int(last_heartbeat["pid"]) if last_heartbeat and "pid" in last_heartbeat else None
+                    shutdown_mode = _perform_graceful_then_forced_shutdown(proc, hinted_pid)
+                    proc_exit_code = proc.poll()
+                    break
+
+                remaining = effective_deadline_sec - elapsed
+                if remaining <= 5.0:
+                    hb_cur = last_heartbeat or {}
+                    hb_dev_lost = int(hb_cur.get("device_lost", 0))
+                    mode_a_active = bool(hb_cur.get("mode_a_active", False))
+                    pending_pso = int(hb_cur.get("pending_pso", 0))
+                    pending_dxil = int(hb_cur.get("pending_dxil", 0))
+                    pending_var = int(hb_cur.get("pending_var", 0))
+                    has_active_comp = mode_a_active or pending_pso > 0 or pending_dxil > 0 or pending_var > 0
+                    recent_comp_progress = (last_comp_tuple is not None) and ((now - last_comp_tp) <= float(args.progress_window))
+                    if (hb_dev_lost == 0 and has_active_comp and recent_comp_progress and
+                            extensions_used < int(args.max_extensions) and
+                            effective_deadline_sec < max_timeout_sec):
+                        try:
+                            (LOGS_DIR / ".watchdog_capture_req").write_text("1\n", encoding="utf-8")
+                        except OSError:
+                            pass
+                        effective_deadline_sec = min(max_timeout_sec, effective_deadline_sec + float(args.ext_step))
+                        extensions_used += 1
+                        print(
+                            f"[Watchdog] Active compilation detected — extended deadline +{args.ext_step:.0f}s "
+                            f"(ext {extensions_used}/{args.max_extensions}, new_limit={effective_deadline_sec:.0f}s, "
+                            f"pending={pending_pso}, mode_a={mode_a_active})",
+                            flush=True,
+                        )
+                    elif remaining <= 0.0:
+                        hinted_pid = int(last_heartbeat["pid"]) if last_heartbeat and "pid" in last_heartbeat else None
+                        shutdown_mode = _perform_graceful_then_forced_shutdown(proc, hinted_pid)
+                        if shutdown_mode == "forced":
+                            watchdog_expired = True
+                        proc_exit_code = proc.poll()
+                        if proc_exit_code is None:
+                            proc_exit_code = 0
+                        break
+
+                time.sleep(1.0)
         finally:
             early_stop_event.set()
             if early_stop_thread is not None:
@@ -1255,16 +1474,30 @@ def main() -> int:
         # Early stop is a deliberate, clean teardown: report exit_code=0.
         proc_exit_code = 0
         watchdog_expired = False
+        shutdown_mode = "early_stop"
+
+    witness_pngs = sorted(p.name for p in LOGS_DIR.glob("watchdog_witness_*.png"))
+    watchdog_summary = {
+        "base_timeout_sec": round(base_timeout_sec, 2),
+        "effective_timeout_sec": round(effective_deadline_sec, 2),
+        "extensions_used": extensions_used,
+        "stall_detected": stall_detected,
+        "device_lost_abort": device_lost_abort,
+        "shutdown_mode": shutdown_mode,
+        "witness_pngs": witness_pngs,
+        "last_heartbeat": last_heartbeat,
+    }
 
     duration_sec = time.monotonic() - t0
     summary = parse_runtime_log(
         log_path=RUNTIME_LOG,
-        timeout_sec=args.timeout,
+        timeout_sec=base_timeout_sec,
         duration_sec=duration_sec,
         proc_exit_code=proc_exit_code,
         watchdog_expired=watchdog_expired,
         early_stop_reason=early_stop_reason,
         resource_telemetry=res_telemetry.summary(),
+        watchdog_summary=watchdog_summary,
     )
 
     if args.subtitles:

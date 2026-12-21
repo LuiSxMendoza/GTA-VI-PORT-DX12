@@ -79,6 +79,7 @@ public:
     }
     void set_view_mode(StageViewMode m);
     void cycle_view_mode();
+    void apply_force_3d_vis_if_needed(bool in_3d_world);
 
     /// Probe control (F4 / MENDOZA_STAGE_PROBE=1).
     void request_manual_probe();
@@ -139,6 +140,7 @@ private:
         bool        is_dsv        = false;
         bool        is_mrt_rt0    = false;
         bool        is_mrt_rt1    = false;
+        uint8_t     max_mrt_count = 0;
         bool        has_clear     = false;
         float       clear_val[4]  = {0.f, 0.f, 0.f, 1.f};
         uint32_t    heavy_writes  = 0; // DispatchMesh / ExecuteIndirect
@@ -182,6 +184,8 @@ private:
     void retire_deferred_releases_locked(uint64_t frame);
 
     std::atomic<uint8_t>  view_mode_{static_cast<uint8_t>(StageViewMode::Normal)};
+    StageViewMode         force_3d_vis_mode_ = StageViewMode::Normal;
+    bool                  force_3d_vis_applied_ = false;
     std::atomic<bool>     probe_env_enabled_{false};
     std::atomic<bool>     probe_completed_{false};
     std::atomic<bool>     manual_probe_pending_{false};

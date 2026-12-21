@@ -264,6 +264,30 @@ private:
     uint8_t           last_op_kind_           = 0;
     uint64_t          last_pso_key_           = 0;
 
+    static constexpr size_t kRecentOpsCap = 16;
+    struct RecentExecOp {
+        uint32_t op_idx          = 0;
+        uint8_t  kind            = 0;
+        uint8_t  is_mesh         = 0;
+        uint8_t  num_rtvs        = 0;
+        uint8_t  has_dsv         = 0;
+        uint64_t pso_key         = 0;
+        uint64_t vbv_va          = 0;
+        uint64_t ibv_va          = 0;
+        uint64_t indirect_arg_va = 0;
+        uint64_t cbv_vas[4]{};
+        uint64_t root_srv_va     = 0;
+        uint64_t root_uav_va     = 0;
+    };
+    std::array<RecentExecOp, kRecentOpsCap> recent_ops_{};
+    size_t            recent_ops_head_        = 0;
+    size_t            recent_ops_count_       = 0;
+    void record_recent_op_locked(const RecentExecOp& entry) noexcept {
+        recent_ops_[recent_ops_head_] = entry;
+        recent_ops_head_ = (recent_ops_head_ + 1u) % kRecentOpsCap;
+        if (recent_ops_count_ < kRecentOpsCap) ++recent_ops_count_;
+    }
+
     std::array<ID3D12CommandAllocator*, kSlotsInFlight> allocators_{};
     std::array<uint64_t, kSlotsInFlight>                slot_fences_{};
     std::array<std::vector<ID3D12Resource*>, kSlotsInFlight> slot_refs_{};
@@ -293,6 +317,14 @@ private:
     ID3D12RootSignature*                                  ind_san_rs_     = nullptr;
     ID3D12PipelineState*                                  ind_san_pso_    = nullptr;
     std::array<ID3D12Resource*, kSlotsInFlight>           ind_san_bufs_{};
+
+    // GPU-side Depth plane-0 copy (R32G8X24_TYPELESS -> R32_TYPELESS/D32_FLOAT/R32_FLOAT)
+    ID3D12RootSignature*                                  depth_copy_rs_       = nullptr;
+    ID3D12PipelineState*                                  depth_copy_dsv_pso_  = nullptr;
+    ID3D12PipelineState*                                  depth_copy_rtv_pso_  = nullptr;
+    ID3D12DescriptorHeap*                                 depth_copy_srv_heap_ = nullptr;
+    UINT                                                  depth_copy_srv_stride_ = 0;
+    uint32_t                                              depth_copy_srv_cursor_ = 0;
 
     std::atomic<uint32_t> frame_dx12_draws_{0};
     std::atomic<uint32_t> frame_mesh_dispatches_{0};

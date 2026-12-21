@@ -565,14 +565,18 @@ void get_present_x_stats(uint64_t& out_frame, double& out_fps, uint32_t& out_dra
     out_draws = g_last_frame_draws.load(std::memory_order_relaxed);
 }
 
-void shutdown_dx12_present_pipeline() {
-    std::lock_guard lk(g_present_mtx);
+void shutdown_dx12_present_pipeline_unlocked() {
     Dx12BinkOverlay::instance().shutdown();
     Dx12Swapchain::instance().shutdown();
     if (g_present_pacer_timer) {
         CloseHandle(g_present_pacer_timer);
         g_present_pacer_timer = nullptr;
     }
+}
+
+void shutdown_dx12_present_pipeline() {
+    std::lock_guard lk(g_present_mtx);
+    shutdown_dx12_present_pipeline_unlocked();
 }
 
 MendozaCommandQueueX* create_mendoza_command_queue_x(MendozaDeviceX* dev,

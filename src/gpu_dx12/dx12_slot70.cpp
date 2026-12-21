@@ -641,6 +641,10 @@ void guest_device_slot70(uint64_t a1, uint64_t a2, uint64_t dest_ptr,
                 if (dim == 8u) {
                     srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
                     srv.Texture3D.MipLevels = ~0u;
+                } else if (dim == 5u) {
+                    srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+                    srv.Texture2DArray.MipLevels = ~0u;
+                    srv.Texture2DArray.ArraySize = ~0u;
                 } else {
                     // Promote 1D (W x 1) as TEXTURE2D (W x 1) to match HLSL SM 6.6 Texture2D<float4>.
                     srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
@@ -1000,12 +1004,6 @@ CachedRawDescEntry resolve_raw_desc32_cached(const uint32_t raw_dwords[8], bool 
     const uint64_t target_va = img.valid ? img.gpu_va : buf.gpu_va;
     ID3D12Resource* native_res = try_acquire_existing_native(target_va);
     if (img.valid) {
-        if (img.rsrc_type == 10u) {
-            if (native_res) native_res->Release();
-            cache_store_raw(CachedRawDescEntry{});
-            if (record_invalid_stat) dm.record_invalid_guest_desc();
-            return {};
-        }
         if (native_res && img.dxgi_format != DXGI_FORMAT_UNKNOWN) {
             const D3D12_RESOURCE_DESC rdesc = native_res->GetDesc();
             if (rdesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
@@ -1018,10 +1016,20 @@ CachedRawDescEntry resolve_raw_desc32_cached(const uint32_t raw_dwords[8], bool 
         D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
         srv.Shader4ComponentMapping = img.shader4_mapping;
         srv.Format = img.dxgi_format;
-        srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-        srv.Texture2D.MipLevels = ~0u;
+        if (img.rsrc_type == 10u) {
+            srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
+            srv.Texture3D.MipLevels = ~0u;
+        } else if (img.rsrc_type == 13u) {
+            srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+            srv.Texture2DArray.MipLevels = ~0u;
+            srv.Texture2DArray.ArraySize = ~0u;
+        } else {
+            srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+            srv.Texture2D.MipLevels = ~0u;
+        }
         const D3D12_SHADER_RESOURCE_VIEW_DESC* srv_ptr =
-            (img.dxgi_format != DXGI_FORMAT_UNKNOWN ||
+            (img.rsrc_type == 10u || img.rsrc_type == 13u ||
+             img.dxgi_format != DXGI_FORMAT_UNKNOWN ||
              img.shader4_mapping != D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING)
             ? &srv : nullptr;
         const GuestDescKind written = dm.write_srv(dyn_slot, native_res, srv_ptr);
@@ -1033,7 +1041,8 @@ CachedRawDescEntry resolve_raw_desc32_cached(const uint32_t raw_dwords[8], bool 
         }
         CachedRawDescEntry entry{};
         entry.slot = dyn_slot;
-        entry.kind = GuestDescKind::RawImg;
+        entry.kind = (written == GuestDescKind::Img3dSrv || written == GuestDescKind::Img2dArraySrv)
+            ? written : GuestDescKind::RawImg;
         cache_store_raw(entry);
         dm.record_raw_fallback_hit(/*cache_hit=*/false);
         return entry;
@@ -1208,6 +1217,8 @@ bool resolve_guest_desc32_inplace(uint32_t dwords[8], bool is_sampler) {
                 if (tls_hit.slot == 0u) return false;
                 dwords[0] = make_guest_desc_magic(tls_hit.kind);
                 dwords[1] = tls_hit.slot;
+                dwords[2] = tls_hit.w2;
+                dwords[3] = tls_hit.w3;
                 return true;
             }
             std::lock_guard lk(g_raw_cache_mtx);
@@ -1216,6 +1227,8 @@ bool resolve_guest_desc32_inplace(uint32_t dwords[8], bool is_sampler) {
                 if (it->second.slot == 0u) return false;
                 dwords[0] = make_guest_desc_magic(it->second.kind);
                 dwords[1] = it->second.slot;
+                dwords[2] = it->second.w2;
+                dwords[3] = it->second.w3;
                 return true;
             }
         }
@@ -1269,6 +1282,8 @@ bool resolve_guest_desc32_inplace(uint32_t dwords[8], bool is_sampler) {
         if (native_res) {
             const uint32_t dyn_slot = dm.alloc_dynamic_slot();
             GuestDescKind written = GuestDescKind::Null;
+            uint32_t lazy_w2 = 0u;
+            uint32_t lazy_w3 = 0u;
             if (dyn_slot != 0u) {
                 const D3D12_RESOURCE_DESC rdesc = native_res->GetDesc();
                 if (rdesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
@@ -1276,6 +1291,31 @@ bool resolve_guest_desc32_inplace(uint32_t dwords[8], bool is_sampler) {
                         ? dm.write_raw_buffer_uav(dyn_slot, native_res, off, 0u)
                         : dm.write_raw_buffer_srv(dyn_slot, native_res, off, 0u);
                     if (ok) written = want_uav ? GuestDescKind::Uav : GuestDescKind::RawBuf;
+                    if (written != GuestDescKind::Null) {
+                        // Fill w2/w3 exactly like the non-magic RawBuf path (resolve_raw_desc32_cached):
+                        // the frozen HLSL emitter derives _bstride from _bdesc.w (bit 31 = explicit stride)
+                        // and indexes _baddr = idx * _bstride. Leaving the original gpu_va in w2/w3 makes
+                        // bit 31 == 0 -> stride 0 -> byte indexing instead of element indexing.
+                        const uint32_t packed_hi = static_cast<uint32_t>(gd.aux_stride_fmt >> 32);
+                        const uint64_t total_bytes = (rdesc.Width > off) ? (rdesc.Width - off) : 0ULL;
+                        uint32_t stride = 0u;
+                        if (orig_kind == GuestDescKind::Slot70) {
+                            // guest_device_slot70(dim==1): high32 = elem_bytes = stride>0 ? stride : elem_bytes(fmt).
+                            if (packed_hi > 0u && packed_hi <= 0x3FFFu) stride = packed_hi;
+                        } else if (orig_kind == GuestDescKind::Srv || orig_kind == GuestDescKind::Uav) {
+                            // guest_create_srv/uav: high32 = StructureByteStride if >0, else r->desc.Width (bytes).
+                            if (packed_hi > 0u && packed_hi <= 0x3FFFu &&
+                                packed_hi != static_cast<uint32_t>(rdesc.Width & 0xFFFFFFFFULL)) {
+                                stride = packed_hi;
+                            }
+                        }
+                        uint64_t span = total_bytes;
+                        if (orig_kind == GuestDescKind::Cbv && packed_hi > 0u) {
+                            span = (std::min<uint64_t>)(total_bytes, static_cast<uint64_t>(packed_hi));
+                        }
+                        lazy_w2 = static_cast<uint32_t>((std::min<uint64_t>)(span, 0xFFFFFFFFULL));
+                        lazy_w3 = (stride > 0u) ? ((stride & 0x3FFFu) | 0x80000000u) : 0u;
+                    }
                 } else {
                     if (want_uav) {
                         written = dm.write_uav(dyn_slot, native_res, nullptr);
@@ -1320,9 +1360,13 @@ bool resolve_guest_desc32_inplace(uint32_t dwords[8], bool is_sampler) {
             }
             if (native_res) native_res->Release();
             if (written != GuestDescKind::Null) {
-                cache_store_lazy(CachedRawDescEntry{dyn_slot, written, 0u, 0u});
+                const uint32_t cache_w2 = (written == GuestDescKind::RawBuf) ? lazy_w2 : 0u;
+                const uint32_t cache_w3 = (written == GuestDescKind::RawBuf) ? lazy_w3 : 0u;
+                cache_store_lazy(CachedRawDescEntry{dyn_slot, written, cache_w2, cache_w3});
                 dwords[0] = make_guest_desc_magic(written);
                 dwords[1] = dyn_slot;
+                dwords[2] = cache_w2;
+                dwords[3] = cache_w3;
                 return true;
             }
             if (dyn_slot != 0u) {
@@ -1352,9 +1396,15 @@ bool resolve_guest_desc32_inplace(uint32_t dwords[8], bool is_sampler) {
                     if (copied > 0u &&
                         dm.write_raw_buffer_srv(dyn_slot, slice.resource, slice.offset,
                                                 static_cast<uint32_t>(aligned))) {
-                        cache_store_lazy(CachedRawDescEntry{dyn_slot, GuestDescKind::RawBuf, 0u, 0u});
+                        // Upload Ring fallback copies a flat byte prefix; stride 0 (no tag bit) and
+                        // w2 = copied bytes, mirroring resolve_raw_desc32_cached's RawBuf convention.
+                        const uint32_t fb_w2 = static_cast<uint32_t>(
+                            (std::min<size_t>)(aligned, 0xFFFFFFFFu));
+                        cache_store_lazy(CachedRawDescEntry{dyn_slot, GuestDescKind::RawBuf, fb_w2, 0u});
                         dwords[0] = make_guest_desc_magic(GuestDescKind::RawBuf);
                         dwords[1] = dyn_slot;
+                        dwords[2] = fb_w2;
+                        dwords[3] = 0u;
                         return true;
                     }
                 }

@@ -10,6 +10,7 @@
 
 #include <cstdint>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace mendoza::shader {
@@ -133,9 +134,12 @@ enum class IrOp : uint16_t {
     UnpackHalfLo,
     UnpackHalfHi,
 
-    // Wave intrinsics (SM 6.6)
+    // Wave intrinsics (SM 6.6) & Wave64 lane bitmask ops
     WaveReadFirstLane,
     WaveBallot,
+    MbcntLo,        // src[0]=mask_lo, src[1]=addend (uses sv_gidx & 63u, never WaveGetLaneIndex)
+    MbcntHi,        // src[0]=mask_hi, src[1]=addend (uses sv_gidx & 63u, never WaveGetLaneIndex)
+    ExecFromMask64, // src[0]=lo_mask (evaluates lane bit for sv_gidx & 63u)
 
     // Memory & Bindless Resources (SM 6.6 MendozaGuestDesc guarded)
     SmemLoad,       // imm0=sbase_sgpr, imm1=byte_offset, imm2=dword_count(1..8), dst_reg=imm3
@@ -197,9 +201,10 @@ struct IrProgram {
     bool     uses_lds          = false;
     bool     uses_wave64       = false;
     bool     uses_discard      = false;
-    bool     uses_bindless_mem = false;
-    bool     uses_images       = false;
-    bool     is_mega_shader    = false;
+    bool     uses_bindless_mem  = false;
+    bool     uses_images        = false;
+    bool     is_mega_shader     = false;
+    bool     ps_v2_pos_fixed_pt = false;
     uint32_t lifted_inst_count = 0;
     uint32_t unknown_inst_count = 0;
     uint32_t cs_threads_x      = 64;
@@ -212,8 +217,10 @@ struct IrProgram {
 };
 
 /// Lifts a decoded RDNA2 program + CFG into typed SSA IR.
+/// If `audit_fallbacks` is non-null, records static fallback/unknown/stub opcode frequencies.
 bool build_rdna2_ir(const mendoza::gpu::rdna2::Rdna2DecodedProgram& prog,
                     const Rdna2Cfg& cfg,
-                    IrProgram& out);
+                    IrProgram& out,
+                    std::unordered_map<std::string, uint64_t>* audit_fallbacks = nullptr);
 
 } // namespace mendoza::shader

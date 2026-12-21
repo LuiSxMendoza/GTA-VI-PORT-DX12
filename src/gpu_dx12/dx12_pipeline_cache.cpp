@@ -8,29 +8,20 @@
 #include "dx12_descriptors.h"
 #include "dx12_pso_shared.h"
 #include "shader_dxil/dxil_compiler.h"
+#include "shader_dxil/isa_cache.h"
 
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <fstream>
+#include <string>
 
 namespace mendoza::gpu {
 
 namespace {
-
-std::wstring make_cache_lib_key_w(const char* prefix, uint64_t a, uint64_t b) {
-    wchar_t buf[112]{};
-    swprintf_s(buf, L"%hs_%08X_%016llX_%016llX",
-               prefix,
-               mendoza::shader::current_lifter_abi_hash(),
-               static_cast<unsigned long long>(a),
-               static_cast<unsigned long long>(b));
-    return buf;
-}
-
-
 
 void maybe_dump_dred_on_device_removed(HRESULT hr, const Dx12Context& ctx) {
     if (hr != DXGI_ERROR_DEVICE_REMOVED && hr != DXGI_ERROR_DEVICE_RESET) return;
@@ -147,11 +138,139 @@ bool Dx12PipelineManager::load_pipeline_library() {
     return true;
 }
 
+void Dx12PipelineManager::save_runtime_variants_if_dirty() {
+    const auto& ctx = Dx12ContextManager::instance().ctx();
+    if (ctx.debug_layer_enabled || Dx12ContextManager::instance().device_lost_count() > 0u) return;
+    if (runtime_variants_path_.empty()) return;
+
+    std::vector<pso_shared::RuntimePsoVariantRecord> snap;
+    std::filesystem::path out_path;
+    {
+        std::lock_guard lk(runtime_variants_mtx_);
+        if (!runtime_variants_dirty_) return;
+        snap = runtime_variants_;
+        out_path = runtime_variants_path_;
+        runtime_variants_dirty_ = false;
+    }
+
+    DWORD err = ERROR_SUCCESS;
+    if (pso_shared::save_runtime_pso_variants_atomic(out_path, snap, &err)) {
+        spdlog::info("[Dx12Pipeline] Saved {} runtime PSO variants to {}",
+                     snap.size(), out_path.string());
+    } else {
+        std::lock_guard lk(runtime_variants_mtx_);
+        runtime_variants_dirty_ = true;
+        spdlog::warn("[Dx12Pipeline] Atomic save of {} failed (GetLastError={})",
+                     out_path.string(), err);
+    }
+}
+
+void Dx12PipelineManager::record_runtime_pso_variant(
+    uint64_t pso_key,
+    bool is_mesh,
+    const GraphicsRtSignature& rt_sig,
+    const D3D12_BLEND_DESC* guest_blend,
+    const D3D12_DEPTH_STENCIL_DESC* guest_ds,
+    uint64_t vs_hash,
+    uint64_t ms_hash,
+    uint64_t ps_hash,
+    uint64_t cs_hash) {
+    if (pso_key == 0u) return;
+    const auto& ctx = Dx12ContextManager::instance().ctx();
+    if (ctx.debug_layer_enabled) return;
+    if (!pso_shared::is_valid_rt_sig_hint(rt_sig.num_rtvs, rt_sig.topo_type,
+                                          rt_sig.rtv_formats, rt_sig.dsv_format)) {
+        return;
+    }
+
+    pso_shared::RuntimePsoVariantRecord rec{};
+    rec.pso_key      = pso_key;
+    rec.sig_hash     = rt_sig.hash();
+    rec.num_rtvs     = (std::min<uint8_t>)(rt_sig.num_rtvs, 8u);
+    rec.topo_type    = rt_sig.topo_type;
+    rec.sample_count = rt_sig.sample_count > 0u ? rt_sig.sample_count : 1u;
+    rec.is_rectlist  = rt_sig.is_rectlist;
+    if (is_mesh) rec.flags |= pso_shared::kRuntimeVariantFlagMesh;
+    if (rt_sig.is_rectlist != 0u) rec.flags |= pso_shared::kRuntimeVariantFlagRect;
+    for (uint8_t i = 0u; i < 8u; ++i) {
+        rec.rtv_formats[i] = static_cast<uint32_t>(rt_sig.rtv_formats[i]);
+    }
+    rec.dsv_format = static_cast<uint32_t>(rt_sig.dsv_format);
+    if (guest_blend) {
+        rec.flags |= pso_shared::kRuntimeVariantFlagBlend;
+        rec.blend_desc = *guest_blend;
+        rec.blend_hash = pso_shared::hash_blend_desc(*guest_blend);
+    }
+    if (guest_ds) {
+        rec.flags |= pso_shared::kRuntimeVariantFlagDs;
+        rec.ds_desc = *guest_ds;
+        rec.ds_hash = pso_shared::hash_ds_desc(*guest_ds);
+    }
+
+    const uint64_t dedup_key = pso_shared::runtime_variant_dedup_key(rec);
+    bool added = false;
+    {
+        std::lock_guard lk(runtime_variants_mtx_);
+        if (runtime_variant_keys_.insert(dedup_key).second) {
+            if (runtime_variants_.size() < 65536u) {
+                runtime_variants_.push_back(rec);
+                runtime_variants_dirty_ = true;
+                added = true;
+            }
+        }
+    }
+    if (!added) return;
+
+    // Also persist rt_sig into isa_cache/pso_manifest.bin when we know the stage hashes.
+    auto& isa_cache = mendoza::shader::IsaCache::instance();
+    if (isa_cache.is_initialized() && (vs_hash != 0u || ms_hash != 0u || cs_hash != 0u)) {
+        mendoza::shader::IsaPsoManifestEntry me{};
+        me.pso_key = pso_key;
+        me.vs_hash = vs_hash;
+        me.ms_hash = ms_hash;
+        me.ps_hash = ps_hash;
+        me.cs_hash = cs_hash;
+        if (is_mesh) me.flags |= mendoza::shader::kIsaPsoFlagMesh;
+        me.flags |= mendoza::shader::kIsaPsoFlagHasRtSig;
+        if (rt_sig.is_rectlist != 0u) me.flags |= mendoza::shader::kIsaPsoFlagRectlistVs;
+        me.num_rtvs     = rec.num_rtvs;
+        me.topo_type    = rec.topo_type;
+        me.sample_count = rec.sample_count;
+        me.is_rectlist  = rec.is_rectlist;
+        for (uint8_t i = 0u; i < 8u; ++i) {
+            me.rtv_formats[i] = rec.rtv_formats[i];
+        }
+        me.dsv_format = rec.dsv_format;
+        if (guest_blend && sizeof(D3D12_BLEND_DESC) <= sizeof(me.blend_bytes)) {
+            me.flags         |= mendoza::shader::kIsaPsoFlagHasBlend;
+            me.blend_hash     = rec.blend_hash;
+            me.blend_bytes_sz = static_cast<uint32_t>(sizeof(D3D12_BLEND_DESC));
+            std::memcpy(me.blend_bytes, guest_blend, sizeof(D3D12_BLEND_DESC));
+        }
+        if (guest_ds && sizeof(D3D12_DEPTH_STENCIL_DESC) <= sizeof(me.ds_bytes)) {
+            me.flags      |= mendoza::shader::kIsaPsoFlagHasDs;
+            me.ds_hash     = rec.ds_hash;
+            me.ds_bytes_sz = static_cast<uint32_t>(sizeof(D3D12_DEPTH_STENCIL_DESC));
+            std::memcpy(me.ds_bytes, guest_ds, sizeof(D3D12_DEPTH_STENCIL_DESC));
+        }
+        isa_cache.persist_pso_entry(me);
+    }
+}
+
 void Dx12PipelineManager::save_pipeline_library() {
-    if (Dx12ContextManager::instance().device_lost_count() > 0u) return;
+    const auto& ctx = Dx12ContextManager::instance().ctx();
+    if (ctx.debug_layer_enabled || Dx12ContextManager::instance().device_lost_count() > 0u) {
+        return;
+    }
+
+    save_runtime_variants_if_dirty();
+
     std::vector<uint8_t> out;
     std::filesystem::path lib_path;
     std::filesystem::path abi_path;
+    std::filesystem::path stamp_path;
+    std::filesystem::path manifest_path;
+    std::filesystem::path variants_path;
     uint64_t stores_snapshot = 0;
     {
         std::lock_guard lk(lib_mtx_);
@@ -176,37 +295,61 @@ void Dx12PipelineManager::save_pipeline_library() {
         library_dirty_ = false;
         dirty_stores_pending_.store(0, std::memory_order_relaxed);
         async_flush_requested_.store(false, std::memory_order_relaxed);
-        lib_path = library_path_;
-        abi_path = library_abi_path_;
+        lib_path      = library_path_;
+        abi_path      = library_abi_path_;
+        stamp_path    = library_stamp_path_;
+        manifest_path = manifest_path_;
+        variants_path = runtime_variants_path_;
         stores_snapshot = library_stores_.load(std::memory_order_relaxed);
     }
 
-    std::error_code ec;
-    std::filesystem::create_directories(lib_path.parent_path(), ec);
-    const auto tmp = lib_path.wstring() + L".tmp";
     const size_t saved_bytes = out.size();
-    {
-        std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
-        if (!ofs) return;
-        ofs.write(reinterpret_cast<const char*>(out.data()),
-                  static_cast<std::streamsize>(saved_bytes));
-    }
+    DWORD write_err = ERROR_SUCCESS;
+    const bool lib_saved = pso_shared::atomic_write_file_w(lib_path, out.data(), saved_bytes, &write_err);
     out.clear();
     out.shrink_to_fit();
-    std::filesystem::rename(tmp, lib_path, ec);
-    if (!ec) {
-        if (!abi_path.empty()) {
-            std::ofstream aofs(abi_path, std::ios::trunc);
-            if (aofs) {
-                char abuf[16]{};
-                std::snprintf(abuf, sizeof(abuf), "%08x\n", mendoza::shader::current_lifter_abi_hash());
-                aofs << abuf;
+    if (lib_saved) {
+        char abuf[16]{};
+        const int alen = std::snprintf(abuf, sizeof(abuf), "%08x", mendoza::shader::current_lifter_abi_hash());
+        if (!abi_path.empty() && alen > 0) {
+            char abuf_nl[18]{};
+            const int alen_nl = std::snprintf(abuf_nl, sizeof(abuf_nl), "%s\n", abuf);
+            DWORD abi_err = ERROR_SUCCESS;
+            if (alen_nl > 0 && !pso_shared::atomic_write_file_w(abi_path, abuf_nl, static_cast<size_t>(alen_nl), &abi_err)) {
+                spdlog::warn("[Dx12Pipeline] Atomic write of {} failed (GetLastError={})",
+                             abi_path.string(), abi_err);
+            }
+        }
+        if (!stamp_path.empty()) {
+            uint64_t prev_eligible = 0;
+            std::error_code sec;
+            if (std::filesystem::exists(stamp_path, sec) && !sec) {
+                std::ifstream sifs(stamp_path);
+                std::string line;
+                while (std::getline(sifs, line)) {
+                    if (!line.empty() && line.back() == '\r') line.pop_back();
+                    if (!line.empty() && line.find('=') == std::string::npos) {
+                        prev_eligible = std::strtoull(line.c_str(), nullptr, 10);
+                    }
+                }
+            }
+            const uint64_t eligible_out = prev_eligible > 0u ? prev_eligible : (stores_snapshot > 0u ? stores_snapshot : 1u);
+            const std::string stamp_txt =
+                pso_shared::compute_pipeline_library_stamp(manifest_path, variants_path, lib_path, abuf) +
+                std::to_string(eligible_out) + "\n";
+            DWORD stamp_err = ERROR_SUCCESS;
+            if (!pso_shared::atomic_write_file_w(stamp_path, stamp_txt.data(), stamp_txt.size(), &stamp_err)) {
+                spdlog::warn("[Dx12Pipeline] Atomic write of {} failed (GetLastError={})",
+                             stamp_path.string(), stamp_err);
             }
         }
         spdlog::info("[Dx12Pipeline] Saved ID3D12PipelineLibrary1 ({:.1f} KB, stores={}) to {}",
                      static_cast<double>(saved_bytes) / 1024.0,
                      stores_snapshot,
                      lib_path.string());
+    } else {
+        spdlog::warn("[Dx12Pipeline] Atomic save of ID3D12PipelineLibrary1 to {} failed (GetLastError={})",
+                     lib_path.string(), write_err);
     }
 }
 
@@ -220,7 +363,8 @@ ID3D12PipelineState* Dx12PipelineManager::create_native_graphics_pso(
     const D3D12_DEPTH_STENCIL_DESC* guest_ds,
     uint64_t pso_key,
     bool allow_cold_compile,
-    bool* out_compiled_cold) {
+    bool* out_compiled_cold,
+    bool allow_store) {
     if (out_compiled_cold) *out_compiled_cold = false;
     const auto& ctx = Dx12ContextManager::instance().ctx();
     ID3D12RootSignature* rs = Dx12DescriptorManager::instance().global_root_signature();
@@ -250,8 +394,6 @@ ID3D12PipelineState* Dx12PipelineManager::create_native_graphics_pso(
             has_a8_rtv = true;
         }
     }
-    const std::wstring effective_lib_name = pso_shared::apply_a8_key_suffix(lib_name, has_a8_rtv);
-
     desc.BlendState = pso_shared::sanitize_blend_desc(guest_blend, desc.RTVFormats, desc.NumRenderTargets);
     maybe_log_blend_enabled(pso_key, desc.BlendState, desc.NumRenderTargets);
     desc.SampleMask = UINT_MAX;
@@ -269,6 +411,10 @@ ID3D12PipelineState* Dx12PipelineManager::create_native_graphics_pso(
     maybe_log_depth_stencil_enabled(pso_key, desc.DepthStencilState, desc.DSVFormat);
     desc.SampleDesc.Count = pso_shared::sanitize_sample_count(rt_sig.sample_count);
     desc.SampleDesc.Quality = 0;
+
+    const std::wstring effective_lib_name = pso_shared::apply_state_key_suffix(
+        pso_shared::apply_a8_key_suffix(lib_name, has_a8_rtv),
+        desc.BlendState, desc.DepthStencilState);
 
     if (Dx12ContextManager::instance().device_lost_count() > 0u) {
         return nullptr;
@@ -319,13 +465,22 @@ ID3D12PipelineState* Dx12PipelineManager::create_native_graphics_pso(
         return nullptr;
     }
 
-    {
+    if (allow_store && !ctx.debug_layer_enabled) {
         std::lock_guard lk(lib_mtx_);
         if (pipeline_lib_ && !effective_lib_name.empty()) {
-            if (SUCCEEDED(pipeline_lib_->StorePipeline(effective_lib_name.c_str(), pso))) {
+            const HRESULT shr = pipeline_lib_->StorePipeline(effective_lib_name.c_str(), pso);
+            if (SUCCEEDED(shr)) {
                 library_dirty_ = true;
                 library_stores_.fetch_add(1, std::memory_order_relaxed);
                 dirty_stores_pending_.fetch_add(1, std::memory_order_relaxed);
+            } else {
+                static std::atomic<uint32_t> s_gfx_store_fail{0};
+                if (s_gfx_store_fail.fetch_add(1, std::memory_order_relaxed) < 16u) {
+                    spdlog::warn("[Dx12Pipeline] StorePipeline(Gfx) failed pso=0x{:016X} hr=0x{:08X} nrtv={} rtv0={} dsv={}",
+                                 pso_key, static_cast<uint32_t>(shr), desc.NumRenderTargets,
+                                 static_cast<uint32_t>(desc.RTVFormats[0]),
+                                 static_cast<uint32_t>(desc.DSVFormat));
+                }
             }
         }
     }
@@ -341,7 +496,8 @@ ID3D12PipelineState* Dx12PipelineManager::create_native_mesh_pso(
     const D3D12_DEPTH_STENCIL_DESC* guest_ds,
     uint64_t pso_key,
     bool allow_cold_compile,
-    bool* out_compiled_cold) {
+    bool* out_compiled_cold,
+    bool allow_store) {
     if (out_compiled_cold) *out_compiled_cold = false;
     const auto& ctx = Dx12ContextManager::instance().ctx();
     ID3D12RootSignature* rs = Dx12DescriptorManager::instance().global_root_signature();
@@ -368,8 +524,6 @@ ID3D12PipelineState* Dx12PipelineManager::create_native_mesh_pso(
             has_a8_rtv = true;
         }
     }
-    const std::wstring effective_lib_name = pso_shared::apply_a8_key_suffix(lib_name, has_a8_rtv);
-
     stream.blend.inner = pso_shared::sanitize_blend_desc(guest_blend, rta.RTFormats, rta.NumRenderTargets);
     maybe_log_blend_enabled(pso_key, stream.blend.inner, rta.NumRenderTargets);
     stream.sample_mask.inner = UINT_MAX;
@@ -386,6 +540,10 @@ ID3D12PipelineState* Dx12PipelineManager::create_native_mesh_pso(
     maybe_log_depth_stencil_enabled(pso_key, stream.depth_stencil.inner, stream.dsv_format.inner);
     stream.sample_desc.inner.Count = pso_shared::sanitize_sample_count(rt_sig.sample_count);
     stream.sample_desc.inner.Quality = 0;
+
+    const std::wstring effective_lib_name = pso_shared::apply_state_key_suffix(
+        pso_shared::apply_a8_key_suffix(lib_name, has_a8_rtv),
+        stream.blend.inner, stream.depth_stencil.inner);
 
     if (Dx12ContextManager::instance().device_lost_count() > 0u) {
         return nullptr;
@@ -436,13 +594,22 @@ ID3D12PipelineState* Dx12PipelineManager::create_native_mesh_pso(
         return nullptr;
     }
 
-    {
+    if (allow_store && !ctx.debug_layer_enabled) {
         std::lock_guard lk(lib_mtx_);
         if (pipeline_lib_ && !effective_lib_name.empty()) {
-            if (SUCCEEDED(pipeline_lib_->StorePipeline(effective_lib_name.c_str(), pso))) {
+            const HRESULT shr = pipeline_lib_->StorePipeline(effective_lib_name.c_str(), pso);
+            if (SUCCEEDED(shr)) {
                 library_dirty_ = true;
                 library_stores_.fetch_add(1, std::memory_order_relaxed);
                 dirty_stores_pending_.fetch_add(1, std::memory_order_relaxed);
+            } else {
+                static std::atomic<uint32_t> s_ms_store_fail{0};
+                if (s_ms_store_fail.fetch_add(1, std::memory_order_relaxed) < 16u) {
+                    spdlog::warn("[Dx12Pipeline] StorePipeline(Mesh) failed pso=0x{:016X} hr=0x{:08X} nrtv={} rtv0={} dsv={}",
+                                 pso_key, static_cast<uint32_t>(shr), rta.NumRenderTargets,
+                                 static_cast<uint32_t>(rta.RTFormats[0]),
+                                 static_cast<uint32_t>(stream.dsv_format.inner));
+                }
             }
         }
     }
@@ -453,7 +620,8 @@ ID3D12PipelineState* Dx12PipelineManager::create_native_compute_pso(
     const std::vector<uint8_t>& cs_dxil,
     const std::wstring& lib_name,
     bool allow_cold_compile,
-    bool* out_compiled_cold) {
+    bool* out_compiled_cold,
+    bool allow_store) {
     if (out_compiled_cold) *out_compiled_cold = false;
     const auto& ctx = Dx12ContextManager::instance().ctx();
     ID3D12RootSignature* rs = Dx12DescriptorManager::instance().global_root_signature();
@@ -506,13 +674,20 @@ ID3D12PipelineState* Dx12PipelineManager::create_native_compute_pso(
         return nullptr;
     }
 
-    {
+    if (allow_store && !ctx.debug_layer_enabled) {
         std::lock_guard lk(lib_mtx_);
         if (pipeline_lib_ && !lib_name.empty()) {
-            if (SUCCEEDED(pipeline_lib_->StorePipeline(lib_name.c_str(), pso))) {
+            const HRESULT shr = pipeline_lib_->StorePipeline(lib_name.c_str(), pso);
+            if (SUCCEEDED(shr)) {
                 library_dirty_ = true;
                 library_stores_.fetch_add(1, std::memory_order_relaxed);
                 dirty_stores_pending_.fetch_add(1, std::memory_order_relaxed);
+            } else {
+                static std::atomic<uint32_t> s_cs_store_fail{0};
+                if (s_cs_store_fail.fetch_add(1, std::memory_order_relaxed) < 16u) {
+                    spdlog::warn("[Dx12Pipeline] StorePipeline(CS) failed hr=0x{:08X}",
+                                 static_cast<uint32_t>(shr));
+                }
             }
         }
     }
@@ -529,7 +704,8 @@ ID3D12PipelineState* Dx12PipelineManager::get_or_create_fallback_graphics_pso(
     }
 
     ID3D12PipelineState* pso = create_native_graphics_pso(
-        fallback_vs_dxil_, fallback_ps_dxil_, rt_sig, make_cache_lib_key_w("FB_GFX", h, 0));
+        fallback_vs_dxil_, fallback_ps_dxil_, rt_sig, std::wstring{},
+        0, nullptr, nullptr, 0, true, nullptr, /*allow_store=*/false);
     if (!pso) return nullptr;
 
     std::lock_guard lk(pso_mtx_);
@@ -551,7 +727,8 @@ ID3D12PipelineState* Dx12PipelineManager::get_or_create_fallback_mesh_pso(
     }
 
     ID3D12PipelineState* pso = create_native_mesh_pso(
-        fallback_ms_dxil_, fallback_ps_dxil_, rt_sig, make_cache_lib_key_w("FB_MS", h, 0));
+        fallback_ms_dxil_, fallback_ps_dxil_, rt_sig, std::wstring{},
+        nullptr, nullptr, 0, true, nullptr, /*allow_store=*/false);
     if (!pso) return nullptr;
 
     std::lock_guard lk(pso_mtx_);
@@ -570,7 +747,8 @@ ID3D12PipelineState* Dx12PipelineManager::get_or_create_fallback_compute_pso() {
     }
 
     ID3D12PipelineState* pso = create_native_compute_pso(
-        fallback_cs_dxil_, make_cache_lib_key_w("FB_CS", 1, 0));
+        fallback_cs_dxil_, std::wstring{},
+        true, nullptr, /*allow_store=*/false);
     if (!pso) return nullptr;
 
     std::lock_guard lk(pso_mtx_);

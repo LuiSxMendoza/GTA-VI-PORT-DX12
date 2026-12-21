@@ -279,31 +279,102 @@ bool make_srv_format_and_plane(DXGI_FORMAT res_fmt, DXGI_FORMAT view_fmt,
     }
     auto is_compatible_typeless_view = [](DXGI_FORMAT typeless, DXGI_FORMAT view) noexcept -> bool {
         switch (typeless) {
+            case DXGI_FORMAT_R32G32B32A32_TYPELESS:
+                return view == DXGI_FORMAT_R32G32B32A32_FLOAT ||
+                       view == DXGI_FORMAT_R32G32B32A32_UINT ||
+                       view == DXGI_FORMAT_R32G32B32A32_SINT;
+            case DXGI_FORMAT_R32G32B32_TYPELESS:
+                return view == DXGI_FORMAT_R32G32B32_FLOAT ||
+                       view == DXGI_FORMAT_R32G32B32_UINT ||
+                       view == DXGI_FORMAT_R32G32B32_SINT;
+            case DXGI_FORMAT_R16G16B16A16_TYPELESS:
+                return view == DXGI_FORMAT_R16G16B16A16_FLOAT ||
+                       view == DXGI_FORMAT_R16G16B16A16_UNORM ||
+                       view == DXGI_FORMAT_R16G16B16A16_UINT ||
+                       view == DXGI_FORMAT_R16G16B16A16_SNORM ||
+                       view == DXGI_FORMAT_R16G16B16A16_SINT;
+            case DXGI_FORMAT_R32G32_TYPELESS:
+                return view == DXGI_FORMAT_R32G32_FLOAT ||
+                       view == DXGI_FORMAT_R32G32_UINT ||
+                       view == DXGI_FORMAT_R32G32_SINT;
+            case DXGI_FORMAT_R10G10B10A2_TYPELESS:
+                return view == DXGI_FORMAT_R10G10B10A2_UNORM ||
+                       view == DXGI_FORMAT_R10G10B10A2_UINT;
             case DXGI_FORMAT_R8G8B8A8_TYPELESS:
-                return view == DXGI_FORMAT_R8G8B8A8_UNORM || view == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB ||
-                       view == DXGI_FORMAT_R8G8B8A8_UINT || view == DXGI_FORMAT_R8G8B8A8_SNORM ||
+                return view == DXGI_FORMAT_R8G8B8A8_UNORM ||
+                       view == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB ||
+                       view == DXGI_FORMAT_R8G8B8A8_UINT ||
+                       view == DXGI_FORMAT_R8G8B8A8_SNORM ||
                        view == DXGI_FORMAT_R8G8B8A8_SINT;
+            case DXGI_FORMAT_R16G16_TYPELESS:
+                return view == DXGI_FORMAT_R16G16_FLOAT ||
+                       view == DXGI_FORMAT_R16G16_UNORM ||
+                       view == DXGI_FORMAT_R16G16_UINT ||
+                       view == DXGI_FORMAT_R16G16_SNORM ||
+                       view == DXGI_FORMAT_R16G16_SINT;
+            case DXGI_FORMAT_R32_TYPELESS:
+                return view == DXGI_FORMAT_R32_FLOAT ||
+                       view == DXGI_FORMAT_R32_UINT ||
+                       view == DXGI_FORMAT_R32_SINT;
+            case DXGI_FORMAT_R8G8_TYPELESS:
+                return view == DXGI_FORMAT_R8G8_UNORM ||
+                       view == DXGI_FORMAT_R8G8_UINT ||
+                       view == DXGI_FORMAT_R8G8_SNORM ||
+                       view == DXGI_FORMAT_R8G8_SINT;
+            case DXGI_FORMAT_R16_TYPELESS:
+                return view == DXGI_FORMAT_R16_FLOAT ||
+                       view == DXGI_FORMAT_R16_UNORM ||
+                       view == DXGI_FORMAT_R16_UINT ||
+                       view == DXGI_FORMAT_R16_SNORM ||
+                       view == DXGI_FORMAT_R16_SINT;
+            case DXGI_FORMAT_R8_TYPELESS:
+                return view == DXGI_FORMAT_R8_UNORM ||
+                       view == DXGI_FORMAT_R8_UINT ||
+                       view == DXGI_FORMAT_R8_SNORM ||
+                       view == DXGI_FORMAT_R8_SINT;
             case DXGI_FORMAT_B8G8R8A8_TYPELESS:
-                return view == DXGI_FORMAT_B8G8R8A8_UNORM || view == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
+                return view == DXGI_FORMAT_B8G8R8A8_UNORM ||
+                       view == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
+            case DXGI_FORMAT_B8G8R8X8_TYPELESS:
+                return view == DXGI_FORMAT_B8G8R8X8_UNORM ||
+                       view == DXGI_FORMAT_B8G8R8X8_UNORM_SRGB;
             case DXGI_FORMAT_BC1_TYPELESS:
                 return view == DXGI_FORMAT_BC1_UNORM || view == DXGI_FORMAT_BC1_UNORM_SRGB;
             case DXGI_FORMAT_BC2_TYPELESS:
                 return view == DXGI_FORMAT_BC2_UNORM || view == DXGI_FORMAT_BC2_UNORM_SRGB;
             case DXGI_FORMAT_BC3_TYPELESS:
                 return view == DXGI_FORMAT_BC3_UNORM || view == DXGI_FORMAT_BC3_UNORM_SRGB;
+            case DXGI_FORMAT_BC4_TYPELESS:
+                return view == DXGI_FORMAT_BC4_UNORM || view == DXGI_FORMAT_BC4_SNORM;
+            case DXGI_FORMAT_BC5_TYPELESS:
+                return view == DXGI_FORMAT_BC5_UNORM || view == DXGI_FORMAT_BC5_SNORM;
+            case DXGI_FORMAT_BC6H_TYPELESS:
+                return view == DXGI_FORMAT_BC6H_UF16 || view == DXGI_FORMAT_BC6H_SF16;
             case DXGI_FORMAT_BC7_TYPELESS:
                 return view == DXGI_FORMAT_BC7_UNORM || view == DXGI_FORMAT_BC7_UNORM_SRGB;
             default:
-                return true;
+                return false;
         }
     };
-    DXGI_FORMAT chosen = (view_fmt != DXGI_FORMAT_UNKNOWN &&
+    const bool view_ok = (view_fmt != DXGI_FORMAT_UNKNOWN &&
                           !is_typeless_dxgi_format(view_fmt) &&
                           !is_depth_only_or_ds_format(view_fmt) &&
                           !is_stencil_view_format(view_fmt) &&
-                          is_compatible_typeless_view(res_fmt, view_fmt))
-        ? view_fmt
-        : default_concrete_for_typeless(res_fmt);
+                          is_compatible_typeless_view(res_fmt, view_fmt));
+    if (!view_ok && view_fmt != DXGI_FORMAT_UNKNOWN &&
+        !is_typeless_dxgi_format(view_fmt) &&
+        !is_depth_only_or_ds_format(view_fmt) &&
+        !is_stencil_view_format(view_fmt)) {
+        static std::atomic<uint32_t> s_mismatch_logs{0u};
+        const uint32_t n = s_mismatch_logs.fetch_add(1u, std::memory_order_relaxed);
+        if (n < 16u) {
+            spdlog::warn("[Dx12Descriptors] Incompatible typeless view fmt={} for res_fmt={} -> fallback={}",
+                         static_cast<uint32_t>(view_fmt),
+                         static_cast<uint32_t>(res_fmt),
+                         static_cast<uint32_t>(default_concrete_for_typeless(res_fmt)));
+        }
+    }
+    DXGI_FORMAT chosen = view_ok ? view_fmt : default_concrete_for_typeless(res_fmt);
     if (is_typeless_dxgi_format(chosen) || is_depth_only_or_ds_format(chosen)) {
         chosen = default_concrete_for_typeless(res_fmt);
     }
@@ -700,7 +771,8 @@ GuestDescKind Dx12DescriptorManager::write_srv(uint32_t slot, ID3D12Resource* na
             ? GuestDescKind::RawBuf : GuestDescKind::Null;
     }
 
-    if (rdesc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
+    if ((rdesc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
+         rdesc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE3D) ||
         rdesc.SampleDesc.Count > 1u) {
         write_null_srv_at(ctx.device, slot);
         return GuestDescKind::Null;
@@ -743,6 +815,60 @@ GuestDescKind Dx12DescriptorManager::write_srv(uint32_t slot, ID3D12Resource* na
     UINT most_detailed = 0u;
     UINT mip_levels = rdesc.MipLevels;
     FLOAT min_lod = 0.0f;
+    if (rdesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D) {
+        s.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
+        if (desc && desc->ViewDimension == D3D12_SRV_DIMENSION_TEXTURE3D) {
+            if (desc->Texture3D.MostDetailedMip < rdesc.MipLevels) {
+                most_detailed = desc->Texture3D.MostDetailedMip;
+            }
+            const UINT avail_mips = (rdesc.MipLevels > most_detailed) ? (rdesc.MipLevels - most_detailed) : 1u;
+            if (desc->Texture3D.MipLevels != 0u && desc->Texture3D.MipLevels != static_cast<UINT>(-1)) {
+                mip_levels = (std::min<UINT>)(desc->Texture3D.MipLevels, avail_mips);
+            } else {
+                mip_levels = avail_mips;
+            }
+            if (desc->Texture3D.ResourceMinLODClamp > 0.0f) {
+                min_lod = desc->Texture3D.ResourceMinLODClamp;
+            }
+        }
+        s.Texture3D.MostDetailedMip = most_detailed;
+        s.Texture3D.MipLevels = (std::max<UINT>)(mip_levels, 1u);
+        s.Texture3D.ResourceMinLODClamp = min_lod;
+        ctx.device->CreateShaderResourceView(native_res, &s, cbv_srv_uav_cpu(slot));
+        return GuestDescKind::Img3dSrv;
+    }
+
+    const bool want_2d_array = (desc && desc->ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2DARRAY);
+    if (want_2d_array) {
+        if (desc->Texture2DArray.MostDetailedMip < rdesc.MipLevels) {
+            most_detailed = desc->Texture2DArray.MostDetailedMip;
+        }
+        const UINT avail_mips = (rdesc.MipLevels > most_detailed) ? (rdesc.MipLevels - most_detailed) : 1u;
+        if (desc->Texture2DArray.MipLevels != 0u && desc->Texture2DArray.MipLevels != static_cast<UINT>(-1)) {
+            mip_levels = (std::min<UINT>)(desc->Texture2DArray.MipLevels, avail_mips);
+        } else {
+            mip_levels = avail_mips;
+        }
+        if (desc->Texture2DArray.ResourceMinLODClamp > 0.0f) {
+            min_lod = desc->Texture2DArray.ResourceMinLODClamp;
+        }
+        UINT first_slice = (desc->Texture2DArray.FirstArraySlice < rdesc.DepthOrArraySize)
+            ? desc->Texture2DArray.FirstArraySlice : 0u;
+        const UINT avail_slices = (rdesc.DepthOrArraySize > first_slice)
+            ? (rdesc.DepthOrArraySize - first_slice) : 1u;
+        UINT array_size = (desc->Texture2DArray.ArraySize != 0u && desc->Texture2DArray.ArraySize != static_cast<UINT>(-1))
+            ? (std::min<UINT>)(desc->Texture2DArray.ArraySize, avail_slices) : avail_slices;
+        s.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+        s.Texture2DArray.MostDetailedMip = most_detailed;
+        s.Texture2DArray.MipLevels = (std::max<UINT>)(mip_levels, 1u);
+        s.Texture2DArray.FirstArraySlice = first_slice;
+        s.Texture2DArray.ArraySize = (std::max<UINT>)(array_size, 1u);
+        s.Texture2DArray.PlaneSlice = srv_plane;
+        s.Texture2DArray.ResourceMinLODClamp = min_lod;
+        ctx.device->CreateShaderResourceView(native_res, &s, cbv_srv_uav_cpu(slot));
+        return GuestDescKind::Img2dArraySrv;
+    }
+
     s.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
     if (desc && desc->ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2D) {
         if (desc->Texture2D.MostDetailedMip < rdesc.MipLevels) {
@@ -756,19 +882,6 @@ GuestDescKind Dx12DescriptorManager::write_srv(uint32_t slot, ID3D12Resource* na
         }
         if (desc->Texture2D.ResourceMinLODClamp > 0.0f) {
             min_lod = desc->Texture2D.ResourceMinLODClamp;
-        }
-    } else if (desc && desc->ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2DARRAY) {
-        if (desc->Texture2DArray.MostDetailedMip < rdesc.MipLevels) {
-            most_detailed = desc->Texture2DArray.MostDetailedMip;
-        }
-        const UINT avail_mips = (rdesc.MipLevels > most_detailed) ? (rdesc.MipLevels - most_detailed) : 1u;
-        if (desc->Texture2DArray.MipLevels != 0u && desc->Texture2DArray.MipLevels != static_cast<UINT>(-1)) {
-            mip_levels = (std::min<UINT>)(desc->Texture2DArray.MipLevels, avail_mips);
-        } else {
-            mip_levels = avail_mips;
-        }
-        if (desc->Texture2DArray.ResourceMinLODClamp > 0.0f) {
-            min_lod = desc->Texture2DArray.ResourceMinLODClamp;
         }
     }
     s.Texture2D.MostDetailedMip = most_detailed;

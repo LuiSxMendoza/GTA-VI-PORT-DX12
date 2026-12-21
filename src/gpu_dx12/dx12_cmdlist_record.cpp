@@ -693,8 +693,16 @@ void cmd_record_execute_indirect(MendozaCommandListX* cl,
     op.is_mesh = cl->rec_buf->current_is_mesh;
     if (kind == IndirectExecKind::Unknown) {
         if (op.is_compute) kind = IndirectExecKind::Dispatch;
-        else if (op.is_mesh) kind = IndirectExecKind::DispatchMesh;
+        else if (op.is_mesh) {
+            kind = IndirectExecKind::DispatchMesh;
+            op.indirect_ngg_draw_compat = true;
+        }
         else kind = IndirectExecKind::Draw;
+    } else if (op.is_mesh && (kind == IndirectExecKind::Draw || kind == IndirectExecKind::DispatchMesh)) {
+        // Xbox Scarlett NGG Draw-compat indirect args ({total_threads, gy, 0}) may arrive typed as Draw or DispatchMesh.
+        // kIndirectSanitizerHlsl (g_mode == 2) leaves gz > 0 untouched and only rescues gz == 0 && gx > 0.
+        kind = IndirectExecKind::DispatchMesh;
+        op.indirect_ngg_draw_compat = true;
     }
     op.indirect_kind = kind;
     op.indirect_has_roots = has_roots;

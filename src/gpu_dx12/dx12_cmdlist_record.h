@@ -64,6 +64,7 @@ struct RecordedOp {
     bool           has_vp  = false;
     bool           has_sc  = false;
     bool           indirect_has_roots = false;
+    bool           indirect_ngg_draw_compat = false;
     bool           rs_has_tables = false;
     uint8_t        rs_total_sgprs = 0;
     uint8_t        num_rtvs = 0;

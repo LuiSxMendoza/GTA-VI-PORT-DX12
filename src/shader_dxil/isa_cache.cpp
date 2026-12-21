@@ -195,7 +195,7 @@ bool IsaCache::persist_stage_blob(IsaStageKind stage, uint64_t hash,
         }
     }
 
-    // Atomic write: unique temp file -> flush -> MoveFileExW
+    // Atomic write: CreateFileW -> WriteFile -> FlushFileBuffers -> MoveFileExW(WRITE_THROUGH)
     const uint64_t seq = g_tmp_seq.fetch_add(1, std::memory_order_relaxed);
     const DWORD pid = GetCurrentProcessId();
     const DWORD tid = GetCurrentThreadId();
@@ -204,28 +204,44 @@ bool IsaCache::persist_stage_blob(IsaStageKind stage, uint64_t hash,
     std::filesystem::path tmp_path = dest;
     tmp_path += suffix;
 
-    bool write_ok = false;
-    {
-        std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
-        if (ofs.is_open()) {
-            ofs.write(reinterpret_cast<const char*>(data), static_cast<std::streamsize>(size));
-            ofs.flush();
-            write_ok = ofs.good();
-        }
+    HANDLE hFile = CreateFileW(tmp_path.c_str(), GENERIC_WRITE, 0, nullptr,
+                               CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hFile == INVALID_HANDLE_VALUE) {
+        spdlog::warn("[IsaCache] CreateFileW({}) failed (GetLastError={})", tmp_path.string(), GetLastError());
+        return false;
     }
+    const auto* ptr = data;
+    size_t remaining = size;
+    bool write_ok = true;
+    while (remaining > 0u) {
+        const DWORD chunk = static_cast<DWORD>((std::min<size_t>)(remaining, 16u * 1024u * 1024u));
+        DWORD written = 0u;
+        if (!WriteFile(hFile, ptr, chunk, &written, nullptr) || written == 0u) {
+            write_ok = false;
+            break;
+        }
+        ptr += written;
+        remaining -= written;
+    }
+    if (write_ok && !FlushFileBuffers(hFile)) {
+        write_ok = false;
+    }
+    CloseHandle(hFile);
 
     if (!write_ok) {
-        std::filesystem::remove(tmp_path, ec);
+        DeleteFileW(tmp_path.c_str());
         return false;
     }
 
     const BOOL moved = MoveFileExW(
         tmp_path.c_str(), dest.c_str(),
-        MOVEFILE_REPLACE_EXISTING);
+        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
     if (!moved) {
+        const DWORD move_err = GetLastError();
         // If another thread/process raced and created the exact same immutable blob, accept it.
-        std::filesystem::remove(tmp_path, ec);
+        DeleteFileW(tmp_path.c_str());
         if (!std::filesystem::exists(dest, ec) || ec) {
+            spdlog::warn("[IsaCache] MoveFileExW({}) failed (GetLastError={})", dest.string(), move_err);
             return false;
         }
     }
@@ -248,12 +264,31 @@ bool IsaCache::ensure_manifest_header_locked() {
         }
     }
 
-    std::ofstream ofs(manifest_path_, std::ios::binary | std::ios::trunc);
-    if (!ofs.is_open()) return false;
+    const uint64_t seq = g_tmp_seq.fetch_add(1, std::memory_order_relaxed);
+    wchar_t suffix[96];
+    std::swprintf(suffix, 96, L".tmp.%lu.%lu.%llu",
+                  GetCurrentProcessId(), GetCurrentThreadId(), static_cast<unsigned long long>(seq));
+    std::filesystem::path tmp_path = manifest_path_;
+    tmp_path += suffix;
+
+    HANDLE hFile = CreateFileW(tmp_path.c_str(), GENERIC_WRITE, 0, nullptr,
+                               CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hFile == INVALID_HANDLE_VALUE) return false;
     IsaManifestHeader hdr{};
-    ofs.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
-    ofs.flush();
-    return ofs.good();
+    DWORD written = 0u;
+    const bool ok = WriteFile(hFile, &hdr, static_cast<DWORD>(sizeof(hdr)), &written, nullptr) &&
+                    written == sizeof(hdr) && FlushFileBuffers(hFile);
+    CloseHandle(hFile);
+    if (!ok) {
+        DeleteFileW(tmp_path.c_str());
+        return false;
+    }
+    if (!MoveFileExW(tmp_path.c_str(), manifest_path_.c_str(),
+                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        DeleteFileW(tmp_path.c_str());
+        return false;
+    }
+    return true;
 }
 
 bool IsaCache::persist_pso_entry(const IsaPsoManifestEntry& entry) {
@@ -274,13 +309,16 @@ bool IsaCache::persist_pso_entry(const IsaPsoManifestEntry& entry) {
         return false;
     }
 
-    std::ofstream ofs(manifest_path_, std::ios::binary | std::ios::app);
-    if (!ofs.is_open()) {
+    HANDLE hFile = CreateFileW(manifest_path_.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ, nullptr,
+                               OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hFile == INVALID_HANDLE_VALUE) {
         return false;
     }
-    ofs.write(reinterpret_cast<const char*>(&entry), sizeof(entry));
-    ofs.flush();
-    if (!ofs.good()) {
+    DWORD written = 0u;
+    const bool ok = WriteFile(hFile, &entry, static_cast<DWORD>(sizeof(entry)), &written, nullptr) &&
+                    written == sizeof(entry) && FlushFileBuffers(hFile);
+    CloseHandle(hFile);
+    if (!ok) {
         return false;
     }
 

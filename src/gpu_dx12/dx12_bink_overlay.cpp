@@ -4,11 +4,13 @@
 
 #include "dx12_bink_overlay.h"
 
+#include "d3d12_device_dx12.h"
 #include "dx12_cmdlist_draw.h"
 #include "dx12_context.h"
 #include "dx12_framedump.h"
 #include "dx12_memory.h"
 #include "dx12_pipeline.h"
+#include "dx12_pso_shared.h"
 #include "dx12_precompile_ui.h"
 #include "dx12_resource_tracker.h"
 #include "dx12_stage_inspector.h"
@@ -17,6 +19,7 @@
 #include "audio/xaudio2_shim.h"
 #include "diagnostics/renderdoc_bridge.h"
 #include "input/input_bridge.h"
+#include "os_vfs/virtual_fs.h"
 #include "os_vfs/xgameruntime_shim.h"
 
 #include <SDL3/SDL.h>
@@ -31,6 +34,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <mutex>
 
 namespace mendoza::gpu {
 
@@ -487,6 +491,7 @@ bool Dx12BinkOverlay::initialize() {
         ImGui::DestroyContext();
     }
 
+    ensure_graceful_shutdown_event();
     initialized_ = true;
     return true;
 }
@@ -697,7 +702,7 @@ void Dx12BinkOverlay::pump_sdl_events(uint64_t present_frame) {
         const bool want_mouse = imgui_ready_ && ImGui::GetIO().WantCaptureMouse;
         mendoza::input::InputBridge::instance().on_sdl_event(ev, !want_mouse);
 
-        if (ev.type == SDL_EVENT_QUIT) {
+        if (ev.type == SDL_EVENT_QUIT || ev.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) {
             sc.request_quit();
         } else if (ev.type == SDL_EVENT_WINDOW_RESIZED ||
                    ev.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED) {
@@ -786,8 +791,25 @@ bool Dx12BinkOverlay::render_and_present(uint64_t present_frame,
     }
 
     pump_sdl_events(present_frame);
+    if (check_graceful_shutdown_requested()) {
+        perform_graceful_shutdown_and_exit();
+    }
 
     if (Dx12ContextManager::instance().device_lost_count() > 0u || !sc.is_valid()) {
+        if (Dx12ContextManager::instance().device_lost_count() > 0u &&
+            !device_lost_title_updated_ && sc.hwnd()) {
+            const auto& ctx = Dx12ContextManager::instance().ctx();
+            const HRESULT reason = ctx.device ? ctx.device->GetDeviceRemovedReason() : E_FAIL;
+            wchar_t cur_title[256]{};
+            GetWindowTextW(sc.hwnd(), cur_title, static_cast<int>(sizeof(cur_title) / sizeof(cur_title[0])));
+            wchar_t new_title[320]{};
+            swprintf_s(new_title, L"%s [GPU DEVICE_REMOVED 0x%08X]",
+                       cur_title[0] ? cur_title : L"Mendoza | GTA VI",
+                       static_cast<uint32_t>(reason));
+            SetWindowTextW(sc.hwnd(), new_title);
+            device_lost_title_updated_ = true;
+        }
+        maybe_write_watchdog_heartbeat(false, present_frame, dx12_draws, world3d_frames_seen_ > 0u);
         Sleep(16);
         out_bink_active = false;
         out_guest_blitted = false;
@@ -891,10 +913,32 @@ bool Dx12BinkOverlay::render_and_present(uint64_t present_frame,
         }
     }
 
+    const bool bink_just_ended = (last_bink_active_ && !bink_drawn);
+    if (bink_just_ended && last_bink_w_ >= 3840u) {
+        // Hold pure black for 3 frames after 4K Rockstar Bink2 teardown so the guest's
+        // zeroed YCbCr quad (green 0,207,0) never flashes on screen.
+        post_bink4k_black_hold_frames_ = 3u;
+    }
+    if (bink_drawn) {
+        last_bink_w_ = bink.y_w;
+        post_bink4k_black_hold_frames_ = 0u;
+        if (bink.y_w >= 2560u && bink.y_w < 3840u && loading_screen_frames_seen_ > 0u) {
+            loading_backdrop_retired_ = true;
+        }
+    }
+
     bool guest_blitted = false;
     if (!bink_drawn) {
         auto& si = Dx12StageInspector::instance();
-        if (si.view_mode() != StageViewMode::Normal) {
+        if (world3d_frames_seen_ > 0u || dx12_draws >= 500u) {
+            loading_backdrop_retired_ = true;
+            si.apply_force_3d_vis_if_needed(true);
+        }
+        if (post_bink4k_black_hold_frames_ > 0u) {
+            --post_bink4k_black_hold_frames_;
+            const float pure_black[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+            cmd->ClearRenderTargetView(rtv, pure_black, 0, nullptr);
+        } else if (si.view_mode() != StageViewMode::Normal) {
             guest_blitted = si.render_view(cmd, sc.width(), sc.height());
         } else if (guest_present_va != 0) {
             guest_blitted = try_blit_guest_present(cmd, frame_idx, guest_present_va, sc.width(), sc.height(), dx12_draws);
@@ -958,11 +1002,19 @@ bool Dx12BinkOverlay::render_and_present(uint64_t present_frame,
     if (!bink_drawn && st.dx12_draws >= 500u) {
         ++world3d_frames_seen_;
     }
-    const bool do_verify = should_capture_verify(present_frame, bink_drawn, bink_just_changed, st.dx12_draws);
-    const char* tag = bink_drawn ? "bink2_4k" : (guest_blitted ? "guest_blit" : "imgui_hud");
+    std::string witness_png_path;
+    const bool do_witness = consume_watchdog_capture_request(present_frame, witness_png_path);
+    const bool do_verify = do_witness || should_capture_verify(present_frame, bink_drawn, bink_just_changed, st.dx12_draws);
+    const char* tag = do_witness ? "watchdog_witness" : (bink_drawn ? "bink2_4k" : (guest_blitted ? "guest_blit" : "imgui_hud"));
     const auto pr_t0 = std::chrono::steady_clock::now();
-    const bool presented = sc.end_frame_and_present(frame_idx, sync_interval_, do_verify, present_frame, tag);
+    const bool presented = sc.end_frame_and_present(
+        frame_idx, sync_interval_, do_verify, present_frame, tag,
+        nullptr, do_witness ? witness_png_path.c_str() : nullptr);
     const auto pr_t1 = std::chrono::steady_clock::now();
+    if (do_witness && presented) {
+        spdlog::info("[Watchdog-Witness] png={}", witness_png_path);
+    }
+    maybe_write_watchdog_heartbeat(false, present_frame, st.dx12_draws, st.in_3d_world);
     const double present_ms = std::chrono::duration<double, std::milli>(pr_t1 - pr_t0).count();
 
     auto flush_bink_perf = [&](uint64_t fnum) {
@@ -1073,39 +1125,100 @@ bool probe_watchdog_signature(uintptr_t base) noexcept {
     }
 }
 
+std::mutex& watchdog_mtx() noexcept {
+    static std::mutex m;
+    return m;
+}
+int g_watchdog_hold_refs = 0;
+uint8_t g_watchdog_prev_val = 0u;
+volatile uint8_t* g_watchdog_pause_flag = nullptr;
+volatile uint8_t* g_watchdog_reset_flag = nullptr;
+
+bool ensure_watchdog_flags_locked() noexcept {
+    if (g_watchdog_pause_flag && g_watchdog_reset_flag) return true;
+    HMODULE exe = GetModuleHandleW(nullptr);
+    if (!exe) return false;
+    const auto base = reinterpret_cast<uintptr_t>(exe);
+    if (!probe_watchdog_signature(base)) return false;
+    g_watchdog_pause_flag = reinterpret_cast<volatile uint8_t*>(base + 0x71B6330ULL);
+    g_watchdog_reset_flag = reinterpret_cast<volatile uint8_t*>(base + 0x71B6331ULL);
+    return true;
+}
+
+} // namespace
+
+ScopedGameWatchdogHold::ScopedGameWatchdogHold(bool enable, bool quiet) noexcept
+    : quiet_(quiet) {
+    if (!enable) return;
+    std::lock_guard lk(watchdog_mtx());
+    if (!ensure_watchdog_flags_locked()) return;
+    if (g_watchdog_hold_refs == 0) {
+        g_watchdog_prev_val = *g_watchdog_pause_flag;
+        *g_watchdog_pause_flag = 1u;
+        if (!quiet_) {
+            spdlog::info("[PrecompileGate] Game 30s watchdog paused safely (flag=0x{:016X} prev={})",
+                         static_cast<uint64_t>(reinterpret_cast<uintptr_t>(g_watchdog_pause_flag)),
+                         static_cast<unsigned>(g_watchdog_prev_val));
+        }
+    }
+    ++g_watchdog_hold_refs;
+    active_ = true;
+}
+
+ScopedGameWatchdogHold::~ScopedGameWatchdogHold() noexcept {
+    if (!active_) return;
+    std::lock_guard lk(watchdog_mtx());
+    if (g_watchdog_hold_refs > 0) {
+        --g_watchdog_hold_refs;
+        if (g_watchdog_hold_refs == 0 && g_watchdog_pause_flag && g_watchdog_reset_flag) {
+            *g_watchdog_reset_flag = 1u;
+            *g_watchdog_pause_flag = g_watchdog_prev_val;
+            if (!quiet_) {
+                spdlog::info("[PrecompileGate] Game 30s watchdog resumed (timer reset, restored={})",
+                             static_cast<unsigned>(g_watchdog_prev_val));
+            }
+        }
+    }
+}
+
+namespace {
+
 class ScopedGameWatchdogPause {
 public:
-    ScopedGameWatchdogPause() noexcept {
-        HMODULE exe = GetModuleHandleW(nullptr);
-        if (!exe) return;
-        const auto base = reinterpret_cast<uintptr_t>(exe);
-        if (!probe_watchdog_signature(base)) return;
-        pause_flag_ = reinterpret_cast<volatile uint8_t*>(base + 0x71B6330ULL);
-        reset_flag_ = reinterpret_cast<volatile uint8_t*>(base + 0x71B6331ULL);
-        prev_val_   = *pause_flag_;
-        *pause_flag_ = 1u;
-        active_ = true;
-        spdlog::info("[PrecompileGate] Game 30s watchdog paused safely (flag=0x{:016X} prev={})",
-                     static_cast<uint64_t>(base + 0x71B6330ULL), static_cast<unsigned>(prev_val_));
-    }
-    ~ScopedGameWatchdogPause() noexcept {
-        if (!active_) return;
-        *reset_flag_ = 1u;
-        *pause_flag_ = prev_val_;
-        spdlog::info("[PrecompileGate] Game 30s watchdog resumed (timer reset, restored={})",
-                     static_cast<unsigned>(prev_val_));
-    }
-    ScopedGameWatchdogPause(const ScopedGameWatchdogPause&) = delete;
-    ScopedGameWatchdogPause& operator=(const ScopedGameWatchdogPause&) = delete;
-
+    ScopedGameWatchdogPause() noexcept : hold_(true, false) {}
 private:
-    volatile uint8_t* pause_flag_ = nullptr;
-    volatile uint8_t* reset_flag_ = nullptr;
-    uint8_t           prev_val_   = 0u;
-    bool              active_     = false;
+    ScopedGameWatchdogHold hold_;
 };
 
 } // namespace
+
+void pulse_game_watchdog_reset() noexcept {
+    static std::atomic<int> s_init_state{0}; // 0=uninit, 1=ready, -1=unavailable
+    static volatile uint8_t* s_reset_flag = nullptr;
+    int st = s_init_state.load(std::memory_order_acquire);
+    if (st == 0) {
+        HMODULE exe = GetModuleHandleW(nullptr);
+        if (exe) {
+            const auto base = reinterpret_cast<uintptr_t>(exe);
+            if (probe_watchdog_signature(base)) {
+                s_reset_flag = reinterpret_cast<volatile uint8_t*>(base + 0x71B6331ULL);
+                s_init_state.store(1, std::memory_order_release);
+                spdlog::info("[Dx12Debug] Game 30s watchdog keep-alive armed (reset_flag=0x{:016X})",
+                             static_cast<uint64_t>(base + 0x71B6331ULL));
+                st = 1;
+            } else {
+                s_init_state.store(-1, std::memory_order_release);
+                st = -1;
+            }
+        } else {
+            s_init_state.store(-1, std::memory_order_release);
+            st = -1;
+        }
+    }
+    if (st == 1 && s_reset_flag) {
+        *s_reset_flag = 1u;
+    }
+}
 
 void Dx12BinkOverlay::run_precompile_gate_if_needed(uint64_t present_frame,
                                                     double fps,
@@ -1237,9 +1350,13 @@ void Dx12BinkOverlay::run_precompile_gate_if_needed(uint64_t present_frame,
             DispatchMessageW(&msg);
         }
         pump_sdl_events(present_frame);
-        if (sc.quit_requested() || Dx12ContextManager::instance().device_lost_count() > 0u) {
-            spdlog::warn("[PrecompileGate] ModeA interrupted (quit={} device_lost={}) after {:.1f}s",
-                         sc.quit_requested() ? 1 : 0,
+        maybe_write_watchdog_heartbeat(true, present_frame, dx12_draws, world3d_frames_seen_ > 0u);
+        if (check_graceful_shutdown_requested()) {
+            spdlog::warn("[PrecompileGate] ModeA interrupted by graceful shutdown after {:.1f}s", elapsed_s);
+            perform_graceful_shutdown_and_exit();
+        }
+        if (Dx12ContextManager::instance().device_lost_count() > 0u) {
+            spdlog::warn("[PrecompileGate] ModeA interrupted (quit=0 device_lost={}) after {:.1f}s",
                          Dx12ContextManager::instance().device_lost_count(), elapsed_s);
             break;
         }
@@ -1267,8 +1384,12 @@ void Dx12BinkOverlay::run_precompile_gate_if_needed(uint64_t present_frame,
 
         // Decide periodic screenshot capture (initial right after first presented frame, every precompile_capture_sec_, and final).
         bool do_cap = false;
+        bool is_watchdog_witness = false;
         std::string cap_path;
-        if (!cap_dir.empty()) {
+        if (consume_watchdog_capture_request(present_frame, cap_path)) {
+            do_cap = true;
+            is_watchdog_witness = true;
+        } else if (!cap_dir.empty()) {
             const double since_cap = std::chrono::duration<double>(tick_t0 - last_cap_tp).count();
             if ((!took_initial_cap && tick_idx >= 1u) ||
                 (took_initial_cap && since_cap >= static_cast<double>(precompile_capture_sec_)) ||
@@ -1358,15 +1479,20 @@ void Dx12BinkOverlay::run_precompile_gate_if_needed(uint64_t present_frame,
             }
             t_sub3 = std::chrono::steady_clock::now();
 
-            frame_presented = sc.end_frame_and_present(frame_idx, 1u, do_cap, present_frame, "precompile_gate",
+            frame_presented = sc.end_frame_and_present(frame_idx, 1u, do_cap, present_frame,
+                                                       is_watchdog_witness ? "watchdog_witness" : "precompile_gate",
                                                        nullptr, do_cap ? cap_path.c_str() : nullptr);
             t_sub4 = std::chrono::steady_clock::now();
             if (do_cap && frame_presented) {
                 std::error_code cap_ec;
                 if (std::filesystem::exists(cap_path, cap_ec) && !cap_ec) {
-                    ++precompile_capture_seq_;
-                    took_initial_cap = true;
-                    last_cap_tp = tick_t0;
+                    if (is_watchdog_witness) {
+                        spdlog::info("[Watchdog-Witness] png={}", cap_path);
+                    } else {
+                        ++precompile_capture_seq_;
+                        took_initial_cap = true;
+                        last_cap_tp = tick_t0;
+                    }
                 }
             }
         }
@@ -1434,7 +1560,9 @@ void Dx12BinkOverlay::shutdown() {
     mendoza::audio::set_loading_audio_mute(false);
     if (!initialized_) return;
 
-    Dx12Swapchain::instance().wait_all_frames();
+    if (Dx12ContextManager::instance().device_lost_count() == 0u) {
+        Dx12Swapchain::instance().wait_all_frames();
+    }
 
     if (imgui_ready_) {
         ImGui_ImplDX12_Shutdown();
@@ -1461,8 +1589,133 @@ void Dx12BinkOverlay::shutdown() {
     safe_release(bink_pso_);
     safe_release(bink_rs_);
     safe_release(srv_heap_);
+    if (graceful_shutdown_event_) {
+        CloseHandle(graceful_shutdown_event_);
+        graceful_shutdown_event_ = nullptr;
+    }
     initialized_ = false;
     spdlog::info("[Dx12BinkOverlay] Shutdown complete");
+}
+
+namespace {
+std::filesystem::path resolve_overlay_log_dir() {
+    char env_dir[MAX_PATH]{};
+    if (GetEnvironmentVariableA("MENDOZA_LOG_DIR", env_dir, MAX_PATH) > 0 && env_dir[0] != '\0') {
+        return std::filesystem::path(env_dir);
+    }
+    return std::filesystem::path("logs");
+}
+} // namespace
+
+void Dx12BinkOverlay::ensure_graceful_shutdown_event() {
+    if (graceful_shutdown_event_) return;
+    wchar_t ev_name[128]{};
+    swprintf_s(ev_name, L"Local\\MendozaGracefulShutdown_%lu", GetCurrentProcessId());
+    graceful_shutdown_event_ = CreateEventW(nullptr, TRUE, FALSE, ev_name);
+    if (!graceful_shutdown_event_) {
+        spdlog::warn("[Dx12BinkOverlay] CreateEventW(MendozaGracefulShutdown) failed (err={})", GetLastError());
+    }
+}
+
+bool Dx12BinkOverlay::check_graceful_shutdown_requested() {
+    if (Dx12Swapchain::instance().quit_requested()) {
+        return true;
+    }
+    if (!graceful_shutdown_event_) {
+        ensure_graceful_shutdown_event();
+    }
+    if (graceful_shutdown_event_ && WaitForSingleObject(graceful_shutdown_event_, 0) == WAIT_OBJECT_0) {
+        return true;
+    }
+    static uint64_t s_last_sig_check_ms = 0;
+    const uint64_t now_ms = GetTickCount64();
+    if (now_ms - s_last_sig_check_ms >= 200u) {
+        s_last_sig_check_ms = now_ms;
+        const std::filesystem::path sig_path = resolve_overlay_log_dir() / ".graceful_shutdown";
+        if (mendoza::os::raw_get_file_attributes_w(sig_path.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            DeleteFileW(sig_path.c_str());
+            return true;
+        }
+    }
+    return false;
+}
+
+void Dx12BinkOverlay::perform_graceful_shutdown_and_exit() {
+    if (graceful_shutdown_started_.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
+    spdlog::info("[Mendoza] Graceful shutdown triggered - flushing pipeline library...");
+    mendoza::audio::set_loading_audio_mute(false);
+    if (mendoza::gpu::begin_gpu_shutdown()) {
+        if (Dx12ContextManager::instance().device_lost_count() == 0u) {
+            Dx12ContextManager::instance().wait_for_gpu_idle();
+        }
+        mendoza::gpu::shutdown_gpu_resources_from_present();
+        if (!mendoza::gpu::Dx12PipelineManager::instance().wants_fast_exit()) {
+            Dx12ContextManager::instance().shutdown();
+        }
+    }
+    spdlog::info("[Mendoza] Goodbye.");
+    if (auto lg = spdlog::default_logger()) {
+        lg->flush();
+    }
+    ExitProcess(0);
+}
+
+void Dx12BinkOverlay::maybe_write_watchdog_heartbeat(bool mode_a_active,
+                                                     uint64_t present_frame,
+                                                     uint32_t dx12_draws,
+                                                     bool in_3d_world) {
+    const uint64_t now_ms = GetTickCount64();
+    if (last_heartbeat_mono_ms_ != 0u && (now_ms - last_heartbeat_mono_ms_) < 2000u) {
+        return;
+    }
+    last_heartbeat_mono_ms_ = now_ms;
+
+    const auto& pipe = Dx12PipelineManager::instance();
+    const auto snap = pipe.precompile_progress();
+    const auto pstats = pipe.stats();
+    const uint64_t completed_pso = pstats.pso_gfx_ready + pstats.pso_cs_ready + pstats.pso_mesh_ready;
+    const uint64_t dev_lost = Dx12ContextManager::instance().device_lost_count();
+
+    char buf[512]{};
+    const int len = std::snprintf(
+        buf, sizeof(buf),
+        "{\"pid\":%lu,\"ts_mono_ms\":%llu,\"mode_a_active\":%s,\"frame\":%llu,\"dx12_draws\":%u,"
+        "\"in_3d_world\":%s,\"pending_pso\":%llu,\"pending_dxil\":%llu,\"pending_var\":%llu,"
+        "\"completed_pso\":%llu,\"completed_jobs\":%llu,\"dxil_ok\":%llu,\"device_lost\":%llu}\n",
+        static_cast<unsigned long>(GetCurrentProcessId()),
+        static_cast<unsigned long long>(now_ms),
+        mode_a_active ? "true" : "false",
+        static_cast<unsigned long long>(present_frame),
+        dx12_draws,
+        in_3d_world ? "true" : "false",
+        static_cast<unsigned long long>(snap.pending_total),
+        static_cast<unsigned long long>(snap.pending_dxil_jobs),
+        static_cast<unsigned long long>(snap.pending_variant_jobs),
+        static_cast<unsigned long long>(completed_pso),
+        static_cast<unsigned long long>(snap.completed_jobs),
+        static_cast<unsigned long long>(pstats.dxil_ok),
+        static_cast<unsigned long long>(dev_lost));
+    if (len > 0) {
+        const std::filesystem::path hb_path = resolve_overlay_log_dir() / "watchdog_heartbeat.json";
+        pso_shared::atomic_write_file_w(hb_path, buf, static_cast<size_t>(len));
+    }
+}
+
+bool Dx12BinkOverlay::consume_watchdog_capture_request(uint64_t present_frame, std::string& out_png_path) {
+    const std::filesystem::path log_dir = resolve_overlay_log_dir();
+    const std::filesystem::path req_path = log_dir / ".watchdog_capture_req";
+    if (mendoza::os::raw_get_file_attributes_w(req_path.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        return false;
+    }
+    DeleteFileW(req_path.c_str());
+    const uint32_t seq = ++watchdog_witness_seq_;
+    char fname[96]{};
+    std::snprintf(fname, sizeof(fname), "watchdog_witness_%03u_f%llu.png",
+                  seq, static_cast<unsigned long long>(present_frame));
+    out_png_path = (log_dir / fname).string();
+    return true;
 }
 
 } // namespace mendoza::gpu

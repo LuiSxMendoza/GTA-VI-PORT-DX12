@@ -14,6 +14,10 @@
 - **Ejecutor (`OPENCODE`):**
   - Implementa código en `src/` y `tools/`, compila `build-relwithdebinfo`, ejecuta pruebas autónomas y precompilación, anuncia cada corrida del juego con `[CORRIDA INICIO]`/`[CORRIDA FIN]` y entrega evidencia exacta en `.agent_bridge/resultado_opencode.md`.
   - **Autonomía total dentro de su ronda:** trabaja de principio a fin sin pedir permiso intermedio para leer, editar, compilar o probar hipótesis; solo se detiene al cumplir el objetivo de la ronda, ante un bloqueo real de entorno o freno de seguridad.
+- **Protocolo Estricto por Fases (Hard-Stop — NO NEGOCIABLE):**
+  - Cada fase dictada en `.agent_bridge/orden_antigravity.md` tiene alcance cerrado y criterios exactos de cierre.
+  - En cuanto `OPENCODE` cumpla todos los criterios de la fase dictada, **DEBE DETENERSE DE INMEDIATO** y devolver `.agent_bridge/turno.txt` a `ANTIGRAVITY`, **AUNQUE aparezcan errores nuevos en la corrida de prueba**.
+  - **PROHIBIDO** que `OPENCODE` o `ANTIGRAVITY` abran correcciones extra sobre errores nuevos o fuera de alcance dentro de la misma fase. `ANTIGRAVITY` audita código/logs/PNGs, documenta lo cumplido y cualquier error nuevo detectado, y **se detiene esperando análisis y autorización del usuario** para dictar la siguiente fase o ejecutar `git commit`/`git push`.
 - **Política FIX-FORWARD permanente:**
   - Queda **PROHIBIDO** ordenar rollbacks o revertir features/arquitectura planificada ante crashes (`0xC0000005`), `DXGI_ERROR_DEVICE_HUNG` o regresiones de integración: se diagnostica la causa raíz con evidencia primaria y se **corrige hacia adelante**.
   - **Cuándo SÍ aplica revertir:** únicamente en sondas temporales `[TEMP-DIAG-*]` al cerrar ronda o en micro-optimizaciones especulativas ya comprobadas inútiles.
@@ -105,6 +109,9 @@ No reportar en chat comandos rutinarios (`cmake`, `ninja`, `rg`). En **cada** co
     - Desensamblado RDNA2 (`gfx1030`): `H:\Archivos de Programa\RGA\2.15\utils\lc\opencl\bin\llvm-objdump.exe` (`-d --mcpu=gfx1030`) y `amdgpu-dis.exe` (`RGA\2.15\utils\lc\disassembler\`).
     - Perfilado / Captura: RenderDoc `1.47` (`H:\Archivos de Programa\RenderDoc\1.47\RenderDoc_1.47_64`), Tracy `0.15.0` (`H:\Archivos de Programa\Tracy\0.15.0`).
   - Antes de lanzar `tools/run_test.py`, verificar que no existan instancias previas de `game_scarlett_master` o `mendoza_launcher` bloqueando logs o DLL, y mantener la ventana al frente automáticamente.
+- **Regla Permanente de Corridas Automatizadas (Prohibido matar compilación activa):**
+  - Ninguna corrida automatizada (`tools/run_test.py` / `mendoza_launcher.exe --timeout`) puede cerrar a la fuerza el juego a mitad de una compilación activa de shaders/pipelines (`ModeA` activo o `pending_pso > 0` / `pending_dxil > 0` con avance real).
+  - Toda corrida debe operar con **Watchdog Adaptativo por Progreso** (prórroga automática `+120 s` hasta techo seguro `900 s` / `4` prórrogas si hubo avance en los últimos `45 s`, capturando PNG testigo; corte por stall solo tras `>= 60 s` sin avance de `frame` ni `completed_pso`) + **Cierre Ordenado (*Graceful Shutdown*)** (`WM_CLOSE` / evento de salida limpia esperando hasta `15 s` para que `shutdown()` guarde `dx12_pipeline_library.bin` completo, usando terminación forzada solo como último recurso) + **Guardado Atómico** (`*.tmp` + flush a disco + `MoveFileExW(..., MOVEFILE_REPLACE_EXISTING)` en `dx12_pipeline_library.bin`, `.abi`, `.stamp` y `pso_manifest.bin`).
 
 ---
 

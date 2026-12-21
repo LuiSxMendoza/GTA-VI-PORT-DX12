@@ -1220,14 +1220,25 @@ private:
                             out_bytes = out_cap;
                             dec_ok = true;
                         } else {
-                            static std::atomic<uint32_t> bp_err_cnt{0};
-                            if (bp_err_cnt.fetch_add(1, std::memory_order_relaxed) < 16) {
-                                spdlog::warn("[DStorageQueue] BCPack(mode={}, file={}, srcSz=0x{:X}, dstSz=0x{:X}) decode failed: {}",
-                                             bcpack_mode, op.fname, bp_len, out_cap, bp_err);
-                            }
                             if (bcpack_mode == 6) {
+                                // BC6H HDR (mode=6) uses proprietary MDU rANS tables not yet decoded;
+                                // log header bytes once for Phase 2 analysis and zero-fill safely.
+                                static std::atomic<bool> mode6_logged{false};
+                                if (!mode6_logged.exchange(true, std::memory_order_relaxed)) {
+                                    const uint8_t* b = bp_src;
+                                    uint32_t h0 = (bp_len >= 4) ? (uint32_t(b[0]) | (uint32_t(b[1]) << 8) | (uint32_t(b[2]) << 16) | (uint32_t(b[3]) << 24)) : 0u;
+                                    uint32_t h1 = (bp_len >= 8) ? (uint32_t(b[4]) | (uint32_t(b[5]) << 8) | (uint32_t(b[6]) << 16) | (uint32_t(b[7]) << 24)) : 0u;
+                                    spdlog::info("[DStorageQueue] BCPack mode=6 (BC6H HDR) deferred to Phase 2: file={} srcSz=0x{:X} dstSz=0x{:X} hdr=0x{:08X}_{:08X} (zero-fill)",
+                                                 op.fname, bp_len, out_cap, h0, h1);
+                                }
                                 out_bytes = out_cap;
                                 dec_ok = true;
+                            } else {
+                                static std::atomic<uint32_t> bp_err_cnt{0};
+                                if (bp_err_cnt.fetch_add(1, std::memory_order_relaxed) < 16) {
+                                    spdlog::warn("[DStorageQueue] BCPack(mode={}, file={}, srcSz=0x{:X}, dstSz=0x{:X}) decode failed: {}",
+                                                 bcpack_mode, op.fname, bp_len, out_cap, bp_err);
+                                }
                             }
                         }
                     }

@@ -21,6 +21,8 @@
 
 #include <spdlog/spdlog.h>
 
+#include <atomic>
+
 namespace mendoza::gpu {
 
 D3D12FrameStats get_d3d12_frame_stats() {
@@ -44,20 +46,38 @@ D3D12FrameStats get_d3d12_frame_stats() {
 
 bool begin_gpu_shutdown(uint32_t max_pool_wait_ms) {
     (void)max_pool_wait_ms;
-    return true;
+    static std::atomic<bool> s_gpu_shutdown_started{false};
+    return !s_gpu_shutdown_started.exchange(true, std::memory_order_acq_rel);
 }
 
-void shutdown_gpu_resources() {
-    shutdown_dx12_present_pipeline();
+static void shutdown_gpu_resources_impl(bool from_present) {
+    if (from_present) {
+        shutdown_dx12_present_pipeline_unlocked();
+    } else {
+        shutdown_dx12_present_pipeline();
+    }
+    Dx12StageInspector::instance().shutdown();
+    Dx12RenderPassGraph::instance().shutdown();
     Dx12FrameDump::instance().shutdown();
     Dx12CommandExecutor::instance().shutdown();
     Dx12PipelineManager::instance().shutdown();
+    if (Dx12PipelineManager::instance().wants_fast_exit()) {
+        return;
+    }
     Dx12CommandBridge::instance().shutdown();
     Dx12DetilePipeline::instance().shutdown();
     dx12_slot70_shutdown();
     Dx12DescriptorManager::instance().shutdown();
     Dx12ResourceTracker::instance().shutdown();
     Dx12MemoryManager::instance().shutdown();
+}
+
+void shutdown_gpu_resources() {
+    shutdown_gpu_resources_impl(false);
+}
+
+void shutdown_gpu_resources_from_present() {
+    shutdown_gpu_resources_impl(true);
 }
 
 HRESULT d3d12_xbox_create_device(

@@ -531,6 +531,9 @@ int main(int argc, char* argv[]) {
     auto start_time = std::chrono::steady_clock::now();
     bool exited = false;
     DWORD exit_code = 0;
+    bool graceful_requested = false;
+    auto graceful_start = start_time;
+    constexpr int64_t kGracefulShutdownWaitMs = 15000;
     std::unordered_map<uint64_t, std::string> loaded_modules;
     std::unordered_map<DWORD, HANDLE> thread_handles;
     std::unordered_set<DWORD> suspended_for_step;
@@ -539,14 +542,52 @@ int main(int argc, char* argv[]) {
     std::deque<std::string> recent_debug_strings;
     DWORD stepping_tid = 0;
 
+    auto request_child_graceful_shutdown = [&](DWORD target_pid) {
+        struct EnumCtx { DWORD pid; int posted; } ectx{ target_pid, 0 };
+        EnumWindows([](HWND hwnd, LPARAM lp) -> BOOL {
+            auto* c = reinterpret_cast<EnumCtx*>(lp);
+            DWORD wpid = 0;
+            GetWindowThreadProcessId(hwnd, &wpid);
+            if (wpid == c->pid && IsWindowVisible(hwnd)) {
+                PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                ++c->posted;
+            }
+            return TRUE;
+        }, reinterpret_cast<LPARAM>(&ectx));
+        wchar_t ev_name[128]{};
+        swprintf_s(ev_name, L"Local\\MendozaGracefulShutdown_%lu", target_pid);
+        HANDLE hEv = OpenEventW(EVENT_MODIFY_STATE, FALSE, ev_name);
+        if (!hEv) {
+            hEv = CreateEventW(nullptr, TRUE, TRUE, ev_name);
+        } else {
+            SetEvent(hEv);
+        }
+        if (hEv) {
+            CloseHandle(hEv);
+        }
+        spdlog::warn("[Launcher] Timeout ({} ms) reached — requested graceful shutdown (WM_CLOSE posted={}, waiting up to {} ms)",
+                     timeout_ms, ectx.posted, kGracefulShutdownWaitMs);
+    };
+
     while (!exited) {
         if (has_timeout) {
-            auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-                std::chrono::steady_clock::now() - start_time).count();
+            const auto now_tp = std::chrono::steady_clock::now();
+            const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                now_tp - start_time).count();
             if (elapsed > timeout_ms) {
-                spdlog::warn("[Launcher] Timeout ({} ms) reached — terminating controlled test", timeout_ms);
-                TerminateProcess(pi.hProcess, 0);
-                break;
+                if (!graceful_requested) {
+                    graceful_requested = true;
+                    graceful_start = now_tp;
+                    request_child_graceful_shutdown(pi.dwProcessId);
+                } else {
+                    const auto wait_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        now_tp - graceful_start).count();
+                    if (wait_ms >= kGracefulShutdownWaitMs) {
+                        spdlog::warn("[Launcher] Graceful shutdown exceeded {} ms — forcing TerminateProcess", kGracefulShutdownWaitMs);
+                        TerminateProcess(pi.hProcess, 0);
+                        break;
+                    }
+                }
             }
         }
 

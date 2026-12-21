@@ -390,6 +390,12 @@ static DWORD WINAPI Hooked_GetFileAttributesW(LPCWSTR lpFileName) {
     return attr;
 }
 
+uint32_t raw_get_file_attributes_w(const wchar_t* path) noexcept {
+    if (!path || path[0] == L'\0') return static_cast<uint32_t>(INVALID_FILE_ATTRIBUTES);
+    auto orig = g_origGetFileAttributesW ? g_origGetFileAttributesW : &GetFileAttributesW;
+    return static_cast<uint32_t>(orig(path));
+}
+
 static DWORD WINAPI Hooked_GetFileAttributesA(LPCSTR lpFileName) {
     auto orig = g_origGetFileAttributesA ? g_origGetFileAttributesA : &GetFileAttributesA;
     std::string translated;

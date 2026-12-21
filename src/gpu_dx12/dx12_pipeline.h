@@ -14,6 +14,7 @@
 #include <Windows.h>
 #include <d3d12.h>
 
+#include "gpu_dx12/dx12_pso_shared.h"
 #include "shader_dxil/rdna2/rdna2_types.h"
 
 #include <array>
@@ -186,6 +187,10 @@ public:
         return bink_intro_finished_.load(std::memory_order_acquire);
     }
 
+    [[nodiscard]] bool wants_fast_exit() const noexcept {
+        return fast_exit_after_shutdown_.load(std::memory_order_acquire);
+    }
+
 private:
     Dx12PipelineManager() = default;
     ~Dx12PipelineManager() = default;
@@ -312,6 +317,16 @@ private:
 
     bool load_pipeline_library();
     void save_pipeline_library();
+    void save_runtime_variants_if_dirty();
+    void record_runtime_pso_variant(uint64_t pso_key,
+                                    bool is_mesh,
+                                    const GraphicsRtSignature& rt_sig,
+                                    const D3D12_BLEND_DESC* guest_blend,
+                                    const D3D12_DEPTH_STENCIL_DESC* guest_ds,
+                                    uint64_t vs_hash = 0,
+                                    uint64_t ms_hash = 0,
+                                    uint64_t ps_hash = 0,
+                                    uint64_t cs_hash = 0);
     bool can_cold_compile_this_frame() const;
     void note_cold_compile_this_frame(uint64_t elapsed_us);
 
@@ -326,7 +341,8 @@ private:
                                                     const D3D12_DEPTH_STENCIL_DESC* guest_ds = nullptr,
                                                     uint64_t pso_key = 0,
                                                     bool allow_cold_compile = true,
-                                                    bool* out_compiled_cold = nullptr);
+                                                    bool* out_compiled_cold = nullptr,
+                                                    bool allow_store = true);
     ID3D12PipelineState* create_native_mesh_pso(const std::vector<uint8_t>& ms_dxil,
                                                 const std::vector<uint8_t>& ps_dxil,
                                                 const GraphicsRtSignature& rt_sig,
@@ -335,11 +351,13 @@ private:
                                                 const D3D12_DEPTH_STENCIL_DESC* guest_ds = nullptr,
                                                 uint64_t pso_key = 0,
                                                 bool allow_cold_compile = true,
-                                                bool* out_compiled_cold = nullptr);
+                                                bool* out_compiled_cold = nullptr,
+                                                bool allow_store = true);
     ID3D12PipelineState* create_native_compute_pso(const std::vector<uint8_t>& cs_dxil,
                                                    const std::wstring& lib_name,
                                                    bool allow_cold_compile = true,
-                                                   bool* out_compiled_cold = nullptr);
+                                                   bool* out_compiled_cold = nullptr,
+                                                   bool allow_store = true);
 
     ID3D12PipelineState* get_or_create_fallback_graphics_pso(const GraphicsRtSignature& rt_sig);
     ID3D12PipelineState* get_or_create_fallback_mesh_pso(const GraphicsRtSignature& rt_sig);
@@ -359,6 +377,15 @@ private:
     std::filesystem::path cache_dir_;
     std::filesystem::path library_path_;
     std::filesystem::path library_abi_path_;
+    std::filesystem::path library_stamp_path_;
+    std::filesystem::path runtime_variants_path_;
+    std::filesystem::path manifest_path_;
+
+    std::mutex                                          runtime_variants_mtx_;
+    std::vector<pso_shared::RuntimePsoVariantRecord>    runtime_variants_;
+    std::unordered_set<uint64_t>                        runtime_variant_keys_;
+    bool                                                runtime_variants_dirty_ = false;
+    std::atomic<bool>                                   fast_exit_after_shutdown_{false};
 
     mutable std::mutex     lib_mtx_;
     ID3D12PipelineLibrary1* pipeline_lib_ = nullptr;

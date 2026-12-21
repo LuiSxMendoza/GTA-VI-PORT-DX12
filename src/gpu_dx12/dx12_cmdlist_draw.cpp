@@ -25,11 +25,14 @@
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <mutex>
+#include <string>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -69,10 +72,16 @@ void CSMain(uint3 dtid : SV_DispatchThreadID) {
     }
     if (idx >= g_count) return;
     uint base = idx * g_stride + g_exec_off;
-    if (g_mode == 0u) {
+    if (g_mode == 0u || g_mode == 2u) {
         uint gx = g_buf.Load(base + 0u);
         uint gy = g_buf.Load(base + 4u);
         uint gz = g_buf.Load(base + 8u);
+        if (g_mode == 2u && gz == 0u && gx > 0u) {
+            // Xbox Scarlett NGG Draw-compat indirect args: {total_threads, gy, 0} -> 128-thread groups.
+            gx = (gx + 127u) >> 7u;
+            gy = max(gy, 1u);
+            gz = 1u;
+        }
         if (gx == 0u || gy == 0u || gz == 0u || gx > 65535u || gy > 65535u || gz > 65535u) {
             g_buf.Store3(base, uint3(0u, 0u, 0u));
         } else {
@@ -105,6 +114,32 @@ void CSMain(uint3 dtid : SV_DispatchThreadID) {
     }
 }
 )HLSL";
+static constexpr const char* kDepthPlaneCopyHlsl = R"HLSL(
+cbuffer DepthCopyParams : register(b0) {
+    uint g_src_x;
+    uint g_src_y;
+    uint g_src_mip;
+    uint g_pad;
+};
+Texture2D<float> g_src_depth : register(t0);
+
+float4 VSMain(uint vid : SV_VertexID) : SV_Position {
+    float2 uv = float2((vid << 1) & 2, vid & 2);
+    return float4(uv.x * 2.0f - 1.0f, 1.0f - uv.y * 2.0f, 0.0f, 1.0f);
+}
+
+float PSMainDsv(float4 pos : SV_Position) : SV_Depth {
+    int2 xy = int2(pos.xy) + int2(g_src_x, g_src_y);
+    return g_src_depth.Load(int3(xy, int(g_src_mip)));
+}
+
+float PSMainRtv(float4 pos : SV_Position) : SV_Target0 {
+    int2 xy = int2(pos.xy) + int2(g_src_x, g_src_y);
+    return g_src_depth.Load(int3(xy, int(g_src_mip)));
+}
+)HLSL";
+
+constexpr uint32_t kDepthCopySlotsPerFrame    = 256u;
 constexpr uint32_t kMaxDetilesPerFrame        = 4u;
 constexpr uint32_t kMaxDetilesPerSubmit       = 4u;
 constexpr uint32_t kMaxBufUploadsPerFrame     = 8u;
@@ -391,7 +426,7 @@ bool Dx12CommandExecutor::initialize() {
         shutdown();
         return false;
     }
-    cmd_list_->SetName(L"Mendoza_GuestExec_CmdList");
+    cmd_list_->SetName(L"Mendoza_ExecCmdList");
     if (ctx.supports_mesh_shaders) {
         if (FAILED(cmd_list_->QueryInterface(IID_PPV_ARGS(&cmd_list6_)))) {
             cmd_list6_ = nullptr;
@@ -595,10 +630,109 @@ bool Dx12CommandExecutor::initialize() {
         }
     }
 
+    // GPU-side Depth plane-0 copy (R32G8X24_TYPELESS -> R32_TYPELESS/D32_FLOAT/R32_FLOAT)
+    {
+        using PFN_D3DCompile = HRESULT(WINAPI*)(LPCVOID, SIZE_T, LPCSTR, const void*,
+                                                void*, LPCSTR, LPCSTR, UINT, UINT,
+                                                ID3DBlob**, ID3DBlob**);
+        HMODULE hcomp = LoadLibraryW(L"d3dcompiler_47.dll");
+        auto pCompile = hcomp ? reinterpret_cast<PFN_D3DCompile>(GetProcAddress(hcomp, "D3DCompile")) : nullptr;
+        if (pCompile) {
+            ID3DBlob* vs_blob = nullptr;
+            ID3DBlob* ps_dsv_blob = nullptr;
+            ID3DBlob* ps_rtv_blob = nullptr;
+            ID3DBlob* err_blob = nullptr;
+            const HRESULT hvs = pCompile(kDepthPlaneCopyHlsl, std::strlen(kDepthPlaneCopyHlsl),
+                                         "depth_plane_copy.hlsl", nullptr, nullptr,
+                                         "VSMain", "vs_5_0", 0, 0, &vs_blob, &err_blob);
+            if (err_blob) { err_blob->Release(); err_blob = nullptr; }
+            const HRESULT hpd = pCompile(kDepthPlaneCopyHlsl, std::strlen(kDepthPlaneCopyHlsl),
+                                         "depth_plane_copy.hlsl", nullptr, nullptr,
+                                         "PSMainDsv", "ps_5_0", 0, 0, &ps_dsv_blob, &err_blob);
+            if (err_blob) { err_blob->Release(); err_blob = nullptr; }
+            const HRESULT hpr = pCompile(kDepthPlaneCopyHlsl, std::strlen(kDepthPlaneCopyHlsl),
+                                         "depth_plane_copy.hlsl", nullptr, nullptr,
+                                         "PSMainRtv", "ps_5_0", 0, 0, &ps_rtv_blob, &err_blob);
+            if (err_blob) { err_blob->Release(); err_blob = nullptr; }
+            if (SUCCEEDED(hvs) && SUCCEEDED(hpd) && SUCCEEDED(hpr) && vs_blob && ps_dsv_blob && ps_rtv_blob) {
+                D3D12_DESCRIPTOR_RANGE rng{};
+                rng.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+                rng.NumDescriptors = 1;
+                rng.BaseShaderRegister = 0;
+                rng.RegisterSpace = 0;
+                rng.OffsetInDescriptorsFromTableStart = 0;
+                D3D12_ROOT_PARAMETER rps[2]{};
+                rps[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+                rps[0].Constants.ShaderRegister = 0;
+                rps[0].Constants.RegisterSpace = 0;
+                rps[0].Constants.Num32BitValues = 4;
+                rps[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+                rps[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+                rps[1].DescriptorTable.NumDescriptorRanges = 1;
+                rps[1].DescriptorTable.pDescriptorRanges = &rng;
+                rps[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+                D3D12_ROOT_SIGNATURE_DESC rsd{};
+                rsd.NumParameters = 2;
+                rsd.pParameters = rps;
+                rsd.Flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
+                ID3DBlob* rs_blob = nullptr;
+                if (SUCCEEDED(D3D12SerializeRootSignature(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &rs_blob, &err_blob)) &&
+                    rs_blob &&
+                    SUCCEEDED(ctx.device->CreateRootSignature(0, rs_blob->GetBufferPointer(), rs_blob->GetBufferSize(),
+                                                              IID_PPV_ARGS(&depth_copy_rs_))) && depth_copy_rs_) {
+                    depth_copy_rs_->SetName(L"Mendoza_DepthPlaneCopy_RS");
+                    D3D12_GRAPHICS_PIPELINE_STATE_DESC pd{};
+                    pd.pRootSignature = depth_copy_rs_;
+                    pd.VS = { vs_blob->GetBufferPointer(), vs_blob->GetBufferSize() };
+                    pd.PS = { ps_dsv_blob->GetBufferPointer(), ps_dsv_blob->GetBufferSize() };
+                    pd.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+                    pd.SampleMask = UINT_MAX;
+                    pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+                    pd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+                    pd.RasterizerState.DepthClipEnable = FALSE;
+                    pd.DepthStencilState.DepthEnable = TRUE;
+                    pd.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+                    pd.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+                    pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+                    pd.NumRenderTargets = 0;
+                    pd.DSVFormat = DXGI_FORMAT_D32_FLOAT;
+                    pd.SampleDesc = {1, 0};
+                    if (SUCCEEDED(ctx.device->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&depth_copy_dsv_pso_))) && depth_copy_dsv_pso_) {
+                        depth_copy_dsv_pso_->SetName(L"Mendoza_DepthPlaneCopy_DSV_PSO");
+                    }
+                    pd.PS = { ps_rtv_blob->GetBufferPointer(), ps_rtv_blob->GetBufferSize() };
+                    pd.DepthStencilState.DepthEnable = FALSE;
+                    pd.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+                    pd.NumRenderTargets = 1;
+                    pd.RTVFormats[0] = DXGI_FORMAT_R32_FLOAT;
+                    pd.DSVFormat = DXGI_FORMAT_UNKNOWN;
+                    if (SUCCEEDED(ctx.device->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&depth_copy_rtv_pso_))) && depth_copy_rtv_pso_) {
+                        depth_copy_rtv_pso_->SetName(L"Mendoza_DepthPlaneCopy_RTV_PSO");
+                    }
+                    D3D12_DESCRIPTOR_HEAP_DESC hd{};
+                    hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+                    hd.NumDescriptors = kSlotsInFlight * kDepthCopySlotsPerFrame;
+                    hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+                    if (SUCCEEDED(ctx.device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&depth_copy_srv_heap_))) && depth_copy_srv_heap_) {
+                        depth_copy_srv_heap_->SetName(L"Mendoza_DepthPlaneCopy_SrvHeap");
+                        depth_copy_srv_stride_ = ctx.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                    }
+                }
+                if (rs_blob) rs_blob->Release();
+                if (err_blob) err_blob->Release();
+            }
+            if (vs_blob) vs_blob->Release();
+            if (ps_dsv_blob) ps_dsv_blob->Release();
+            if (ps_rtv_blob) ps_rtv_blob->Release();
+        }
+    }
+
     root_table_slots_.assign(kRootTableCacheSlots, FixedRootTableSlot{});
     initialized_.store(true, std::memory_order_release);
-    spdlog::info("[Dx12CmdExec] Initialized (slots={}, rtv_heap={}, dsv_heap={}, diag_uav=4KB, ind_san={})",
-                 kSlotsInFlight, kRtvHeapCap, kDsvHeapCap, (ind_san_pso_ && ind_san_bufs_[0]) ? "ON" : "OFF");
+    spdlog::info("[Dx12CmdExec] Initialized (slots={}, rtv_heap={}, dsv_heap={}, diag_uav=4KB, ind_san={}, depth_copy={})",
+                 kSlotsInFlight, kRtvHeapCap, kDsvHeapCap,
+                 (ind_san_pso_ && ind_san_bufs_[0]) ? "ON" : "OFF",
+                 (depth_copy_rs_ && depth_copy_dsv_pso_ && depth_copy_srv_heap_) ? "ON" : "OFF");
     return true;
 }
 
@@ -643,6 +777,10 @@ void Dx12CommandExecutor::shutdown() {
     for (uint32_t si = 0; si < kSlotsInFlight; ++si) {
         if (ind_san_bufs_[si]) { ind_san_bufs_[si]->Release(); ind_san_bufs_[si] = nullptr; }
     }
+    if (depth_copy_dsv_pso_) { depth_copy_dsv_pso_->Release(); depth_copy_dsv_pso_ = nullptr; }
+    if (depth_copy_rtv_pso_) { depth_copy_rtv_pso_->Release(); depth_copy_rtv_pso_ = nullptr; }
+    if (depth_copy_rs_) { depth_copy_rs_->Release(); depth_copy_rs_ = nullptr; }
+    if (depth_copy_srv_heap_) { depth_copy_srv_heap_->Release(); depth_copy_srv_heap_ = nullptr; }
 }
 
 void Dx12CommandExecutor::report_device_removed_locked(
@@ -664,6 +802,22 @@ void Dx12CommandExecutor::report_device_removed_locked(
                   static_cast<unsigned long long>(last_pso_key_),
                   static_cast<uint32_t>(last_op_kind_),
                   static_cast<unsigned long long>(get_present_frame_count()));
+    if (recent_ops_count_ > 0u) {
+        const size_t start = (recent_ops_head_ + kRecentOpsCap - recent_ops_count_) % kRecentOpsCap;
+        spdlog::error("[Dx12Exec] RecentOps ring (count={}):", recent_ops_count_);
+        for (size_t i = 0; i < recent_ops_count_; ++i) {
+            const auto& r = recent_ops_[(start + i) % kRecentOpsCap];
+            spdlog::error(
+                "[Dx12Exec]   [-{}] op={} kind={} mesh={} pso=0x{:016X} rtv={} dsv={} vb=0x{:X} ib=0x{:X} ind=0x{:X} cbv=[0x{:X},0x{:X},0x{:X},0x{:X}] srv=0x{:X} uav=0x{:X}",
+                recent_ops_count_ - 1u - i, r.op_idx, static_cast<uint32_t>(r.kind), static_cast<uint32_t>(r.is_mesh),
+                static_cast<unsigned long long>(r.pso_key), static_cast<uint32_t>(r.num_rtvs), static_cast<uint32_t>(r.has_dsv),
+                static_cast<unsigned long long>(r.vbv_va), static_cast<unsigned long long>(r.ibv_va),
+                static_cast<unsigned long long>(r.indirect_arg_va),
+                static_cast<unsigned long long>(r.cbv_vas[0]), static_cast<unsigned long long>(r.cbv_vas[1]),
+                static_cast<unsigned long long>(r.cbv_vas[2]), static_cast<unsigned long long>(r.cbv_vas[3]),
+                static_cast<unsigned long long>(r.root_srv_va), static_cast<unsigned long long>(r.root_uav_va));
+        }
+    }
     Dx12ContextManager::instance().dump_dred_report(reason);
     if (auto lg = spdlog::default_logger()) lg->flush();
 }
@@ -970,6 +1124,10 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
     if (!ctx.valid || !ctx.device || !ctx.direct_queue || !global_rs) return;
 
     std::lock_guard lk(exec_mtx_);
+    ScopedGameWatchdogHold debug_wdog_hold(ctx.debug_layer_enabled, true);
+    if (ctx.debug_layer_enabled) {
+        pulse_game_watchdog_reset();
+    }
     const uint64_t cur_frame = get_present_frame_count();
     const uint64_t cur_wrap_epoch = Dx12MemoryManager::instance().upload_wrap_count();
     if (cur_frame != budget_frame_) {
@@ -1265,6 +1423,13 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
         if (copy_n > 0u) {
             std::memcpy(&out_consts[stage_sgpr_base], op.consts, copy_n * sizeof(uint32_t));
         }
+        // v0.12 FASE 3 Bloque 1: espejo MS + PS. El Mesh Shader consume sus User SGPRs
+        // en s[16..31] (stage_sgpr_base=16), pero el Pixel Shader emparejado lee s[8..15]
+        // (base=8). Auditoría ISA 518/518 isa_ms_*.bin: ninguno lee s[8..15] antes de
+        // sobrescribirlo, por lo que es seguro replicar op.consts[0..7] en out_consts[8..15].
+        if (is_mesh_op) {
+            std::memcpy(&out_consts[8], op.consts, 8u * sizeof(uint32_t));
+        }
         // Communicate dynamic TGID SGPR slot to CS HLSL prologue via s[31] magic tag.
         if (is_dispatch_op && op.rs_total_sgprs > 0u) {
             const uint32_t tgid_base = stage_sgpr_base + static_cast<uint32_t>(op.rs_total_sgprs);
@@ -1462,9 +1627,21 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
                 if (target_sgpr < 32u) {
                     out_consts[target_sgpr] = packed;
                 }
+                // v0.12 FASE 3 Bloque 1: espejo PS s[8..15] para DispatchMesh.
+                if (is_mesh_op && sgpr_off < 8u) {
+                    const uint32_t mirror_sgpr = 8u + static_cast<uint32_t>(sgpr_off);
+                    if (mirror_sgpr < 16u) out_consts[mirror_sgpr] = packed;
+                }
             } else if (target_sgpr + 1u < 32u) {
                 out_consts[target_sgpr + 0u] = packed;
                 out_consts[target_sgpr + 1u] = slot;
+                if (is_mesh_op && sgpr_off < 8u) {
+                    const uint32_t mirror_sgpr = 8u + static_cast<uint32_t>(sgpr_off);
+                    if (mirror_sgpr + 1u < 16u) {
+                        out_consts[mirror_sgpr + 0u] = packed;
+                        out_consts[mirror_sgpr + 1u] = slot;
+                    }
+                }
             }
         };
 
@@ -2009,8 +2186,45 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
     uint64_t ind_san_cursor = 0ULL;
     D3D12_RESOURCE_STATES ind_san_cur_state = D3D12_RESOURCE_STATE_COMMON;
 
+    struct ScopedDebugSlowOp {
+        bool enabled;
+        uint64_t frame;
+        size_t op_idx;
+        size_t total_ops;
+        uint8_t kind;
+        uint8_t ik;
+        uint64_t pso;
+        std::chrono::steady_clock::time_point t0;
+        ScopedDebugSlowOp(bool en, uint64_t f, size_t idx, size_t tot, const RecordedOp& o) noexcept
+            : enabled(en), frame(f), op_idx(idx), total_ops(tot),
+              kind(static_cast<uint8_t>(o.kind)),
+              ik(static_cast<uint8_t>(o.indirect_kind)),
+              pso(o.pso_key),
+              t0(en ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{}) {}
+        ~ScopedDebugSlowOp() noexcept {
+            if (!enabled) return;
+            const auto us = std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - t0).count();
+            if (us > 1000000) {
+                static std::atomic<uint32_t> s_slow_op_logs{0};
+                const uint32_t n = s_slow_op_logs.fetch_add(1u, std::memory_order_relaxed);
+                if (n < 32u) {
+                    spdlog::info("[Dx12Debug-SlowOp] frame={} op={}/{} kind={} ik={} pso=0x{:016X} ms={:.1f}",
+                                 frame, op_idx, total_ops,
+                                 static_cast<unsigned>(kind), static_cast<unsigned>(ik),
+                                 pso, us / 1000.0);
+                    if (auto lg = spdlog::default_logger()) lg->flush();
+                }
+            }
+        }
+    };
+
     for (size_t op_idx = 0; op_idx < batch.size(); ++op_idx) {
+        if (ctx.debug_layer_enabled && (op_idx & 15u) == 15u) {
+            pulse_game_watchdog_reset();
+        }
         const RecordedOp& op = batch[op_idx];
+        ScopedDebugSlowOp slow_op_guard(ctx.debug_layer_enabled, cur_frame, op_idx, batch.size(), op);
         if (op.kind != RecordedOpKind::Draw) {
             invalidate_draw_state();
         }
@@ -2066,6 +2280,11 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
             D3D12_CPU_DESCRIPTOR_HANDLE h{};
             if (auto cit = rtv_handle_cache.find(ckey); cit != rtv_handle_cache.end()) {
                 h = cit->second;
+                const auto prev_state = tracker.get_resource_state(base_va);
+                if (prev_state != D3D12_RESOURCE_STATE_RENDER_TARGET) {
+                    emit_transition(cmd_list_, nat, prev_state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                    tracker.set_resource_state(base_va, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                }
             } else {
                 if (rtv_cursor_ >= rtv_limit) {
                     fail_clr("rtv_cap", clr_drop_rtv_cap_);
@@ -2274,6 +2493,113 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
             uint8_t src_planes = 1, dst_planes = 1;
             const bool fmt_compat = copy_formats_compatible(sd.Format, dd.Format, src_planes, dst_planes);
             if (!fmt_compat || src_planes != dst_planes) {
+                // GPU-side Depth plane-0 copy for R32G8X24_TYPELESS / D32_FLOAT_S8X24_UINT -> R32_TYPELESS / D32_FLOAT / R32_FLOAT
+                const bool is_src_d32s8 = (sd.Format == DXGI_FORMAT_R32G8X24_TYPELESS ||
+                                           sd.Format == DXGI_FORMAT_D32_FLOAT_S8X24_UINT);
+                const bool is_dst_r32 = (dd.Format == DXGI_FORMAT_R32_TYPELESS ||
+                                         dd.Format == DXGI_FORMAT_D32_FLOAT ||
+                                         dd.Format == DXGI_FORMAT_R32_FLOAT);
+                const bool dst_can_dsv = (dd.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0 &&
+                                         depth_copy_dsv_pso_ != nullptr && dsv_cursor_ < dsv_limit;
+                const bool dst_can_rtv = !dst_can_dsv && (dd.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) != 0 &&
+                                         depth_copy_rtv_pso_ != nullptr && rtv_cursor_ < rtv_limit;
+                if (is_src_d32s8 && is_dst_r32 &&
+                    sd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
+                    dd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
+                    sd.SampleDesc.Count == 1 && dd.SampleDesc.Count == 1 &&
+                    depth_copy_rs_ && depth_copy_srv_heap_ && (dst_can_dsv || dst_can_rtv)) {
+                    const UINT src_mips = sd.MipLevels ? sd.MipLevels : 1u;
+                    const UINT dst_mips = dd.MipLevels ? dd.MipLevels : 1u;
+                    const UINT src_mip = (op.kind == RecordedOpKind::CopyTextureRegion) ? (op.src_subresource % src_mips) : 0u;
+                    const UINT dst_mip = (op.kind == RecordedOpKind::CopyTextureRegion) ? (op.dst_subresource % dst_mips) : 0u;
+                    const UINT src_w = (std::max<UINT>)(1u, static_cast<UINT>(sd.Width >> src_mip));
+                    const UINT src_h = (std::max<UINT>)(1u, static_cast<UINT>(sd.Height >> src_mip));
+                    const UINT dst_w = (std::max<UINT>)(1u, static_cast<UINT>(dd.Width >> dst_mip));
+                    const UINT dst_h = (std::max<UINT>)(1u, static_cast<UINT>(dd.Height >> dst_mip));
+                    const UINT copy_w = (std::min)(src_w, dst_w);
+                    const UINT copy_h = (std::min)(src_h, dst_h);
+                    const UINT src_x = (op.kind == RecordedOpKind::CopyTextureRegion && op.has_src_box) ? op.src_box.left : 0u;
+                    const UINT src_y = (op.kind == RecordedOpKind::CopyTextureRegion && op.has_src_box) ? op.src_box.top : 0u;
+
+                    transition_stale_rts_to_srv(nullptr, 0);
+                    invalidate_draw_state();
+
+                    const auto prev_src_st = tracker.get_resource_state(src_base_va);
+                    const auto prev_dst_st = tracker.get_resource_state(dst_base_va);
+                    const auto target_dst_st = dst_can_dsv ? D3D12_RESOURCE_STATE_DEPTH_WRITE : D3D12_RESOURCE_STATE_RENDER_TARGET;
+                    emit_transition(cmd_list_, nat_src, prev_src_st, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+                    tracker.set_resource_state(src_base_va, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+                    emit_transition(cmd_list_, nat_dst, prev_dst_st, target_dst_st);
+                    tracker.set_resource_state(dst_base_va, target_dst_st);
+
+                    const uint32_t srv_slot = slot * kDepthCopySlotsPerFrame + (depth_copy_srv_cursor_++ % kDepthCopySlotsPerFrame);
+                    D3D12_CPU_DESCRIPTOR_HANDLE srv_cpu = depth_copy_srv_heap_->GetCPUDescriptorHandleForHeapStart();
+                    srv_cpu.ptr += static_cast<SIZE_T>(srv_slot) * depth_copy_srv_stride_;
+                    D3D12_GPU_DESCRIPTOR_HANDLE srv_gpu = depth_copy_srv_heap_->GetGPUDescriptorHandleForHeapStart();
+                    srv_gpu.ptr += static_cast<UINT64>(srv_slot) * depth_copy_srv_stride_;
+                    D3D12_SHADER_RESOURCE_VIEW_DESC srvd{};
+                    srvd.Format = DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
+                    srvd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+                    srvd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                    srvd.Texture2D.MostDetailedMip = 0;
+                    srvd.Texture2D.MipLevels = src_mips;
+                    srvd.Texture2D.PlaneSlice = 0;
+                    ctx.device->CreateShaderResourceView(nat_src, &srvd, srv_cpu);
+
+                    if (dst_can_dsv) {
+                        D3D12_CPU_DESCRIPTOR_HANDLE dh = dsv_heap_->GetCPUDescriptorHandleForHeapStart();
+                        dh.ptr += static_cast<SIZE_T>(dsv_cursor_++) * dsv_stride_;
+                        D3D12_DEPTH_STENCIL_VIEW_DESC dsvd{};
+                        dsvd.Format = DXGI_FORMAT_D32_FLOAT;
+                        dsvd.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
+                        dsvd.Texture2D.MipSlice = dst_mip;
+                        ctx.device->CreateDepthStencilView(nat_dst, &dsvd, dh);
+                        cmd_list_->OMSetRenderTargets(0, nullptr, FALSE, &dh);
+                        cmd_list_->SetPipelineState(depth_copy_dsv_pso_);
+                    } else {
+                        D3D12_CPU_DESCRIPTOR_HANDLE rh = rtv_heap_->GetCPUDescriptorHandleForHeapStart();
+                        rh.ptr += static_cast<SIZE_T>(rtv_cursor_++) * rtv_stride_;
+                        D3D12_RENDER_TARGET_VIEW_DESC rtvd{};
+                        rtvd.Format = DXGI_FORMAT_R32_FLOAT;
+                        rtvd.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+                        rtvd.Texture2D.MipSlice = dst_mip;
+                        ctx.device->CreateRenderTargetView(nat_dst, &rtvd, rh);
+                        cmd_list_->OMSetRenderTargets(1, &rh, FALSE, nullptr);
+                        cmd_list_->SetPipelineState(depth_copy_rtv_pso_);
+                    }
+
+                    D3D12_VIEWPORT vp{0.0f, 0.0f, static_cast<float>(copy_w), static_cast<float>(copy_h), 0.0f, 1.0f};
+                    D3D12_RECT sc{0, 0, static_cast<LONG>(copy_w), static_cast<LONG>(copy_h)};
+                    cmd_list_->RSSetViewports(1, &vp);
+                    cmd_list_->RSSetScissorRects(1, &sc);
+                    ID3D12DescriptorHeap* heaps[1] = { depth_copy_srv_heap_ };
+                    cmd_list_->SetDescriptorHeaps(1, heaps);
+                    cmd_list_->SetGraphicsRootSignature(depth_copy_rs_);
+                    const uint32_t dconsts[4] = { src_x, src_y, src_mip, 0u };
+                    cmd_list_->SetGraphicsRoot32BitConstants(0, 4, dconsts, 0);
+                    cmd_list_->SetGraphicsRootDescriptorTable(1, srv_gpu);
+                    cmd_list_->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                    cmd_list_->DrawInstanced(3, 1, 0, 0);
+
+                    desc_mgr.bind_global_heaps(cmd_list_);
+                    emit_transition(cmd_list_, nat_src, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, prev_src_st);
+                    tracker.set_resource_state(src_base_va, prev_src_st);
+                    emit_transition(cmd_list_, nat_dst, target_dst_st, prev_dst_st);
+                    tracker.set_resource_state(dst_base_va, prev_dst_st);
+                    tracker.clear_dirty_flag(dst_base_va);
+
+                    if (op.kind == RecordedOpKind::CopyResource) gpu_copy_res_exec_.fetch_add(1, std::memory_order_relaxed);
+                    else gpu_copy_tex_exec_.fetch_add(1, std::memory_order_relaxed);
+                    rec.executed = true;
+                    rpg_record(op, rec);
+                    if (si_active_now) {
+                        Dx12StageInspector::instance().on_copy_texture(
+                            static_cast<uint32_t>(op_idx), src_base_va, dst_base_va,
+                            static_cast<uint32_t>(dd.Width), dd.Height, dd.Format);
+                    }
+                    ++executed_ops;
+                    continue;
+                }
                 skip_copy("incompatible_planes_fmt");
                 continue;
             }
@@ -2837,6 +3163,21 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
             }
             last_op_kind_ = static_cast<uint8_t>(op.kind);
             last_pso_key_ = op.pso_key;
+            {
+                RecentExecOp re{};
+                re.op_idx = static_cast<uint32_t>(op_idx);
+                re.kind = static_cast<uint8_t>(op.kind);
+                re.is_mesh = 0u;
+                re.num_rtvs = rt_sig.num_rtvs;
+                re.has_dsv = has_valid_dsv ? 1u : 0u;
+                re.pso_key = op.pso_key;
+                re.vbv_va = (op.vbv_mask & 1u) ? op.vbvs[0].BufferLocation : 0ULL;
+                re.ibv_va = op.indexed ? op.ibv.BufferLocation : 0ULL;
+                for (int ci = 0; ci < 4; ++ci) re.cbv_vas[ci] = cbv_vas[ci];
+                re.root_srv_va = root_srv_va;
+                re.root_uav_va = diag_va;
+                record_recent_op_locked(re);
+            }
 
             dx12_draws_total_.fetch_add(1, std::memory_order_relaxed);
             if (is_fallback) {
@@ -2912,6 +3253,16 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
             }
             last_op_kind_ = static_cast<uint8_t>(op.kind);
             last_pso_key_ = op.pso_key;
+            {
+                RecentExecOp re{};
+                re.op_idx = static_cast<uint32_t>(op_idx);
+                re.kind = static_cast<uint8_t>(op.kind);
+                re.pso_key = op.pso_key;
+                for (int ci = 0; ci < 4; ++ci) re.cbv_vas[ci] = cbv_vas[ci];
+                re.root_srv_va = root_srv_va;
+                re.root_uav_va = diag_va;
+                record_recent_op_locked(re);
+            }
 
             D3D12_RESOURCE_BARRIER uav_b{};
             uav_b.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
@@ -3185,6 +3536,19 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
             }
             last_op_kind_ = static_cast<uint8_t>(op.kind);
             last_pso_key_ = op.pso_key;
+            {
+                RecentExecOp re{};
+                re.op_idx = static_cast<uint32_t>(op_idx);
+                re.kind = static_cast<uint8_t>(op.kind);
+                re.is_mesh = 1u;
+                re.num_rtvs = rt_sig.num_rtvs;
+                re.has_dsv = has_valid_dsv ? 1u : 0u;
+                re.pso_key = op.pso_key;
+                for (int ci = 0; ci < 4; ++ci) re.cbv_vas[ci] = cbv_vas[ci];
+                re.root_srv_va = root_srv_va;
+                re.root_uav_va = diag_va;
+                record_recent_op_locked(re);
+            }
 
             dx12_mesh_dispatches_.fetch_add(1, std::memory_order_relaxed);
             frame_mesh_dispatches_.fetch_add(1, std::memory_order_relaxed);
@@ -3232,6 +3596,8 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
             uint32_t exec_cs_consts[32]{};
             D3D12_GPU_VIRTUAL_ADDRESS exec_cs_cbvs[4]{dummy_va, dummy_va, dummy_va, dummy_va};
             D3D12_GPU_VIRTUAL_ADDRESS exec_cs_srv = dummy_va;
+            D3D12_GPU_VIRTUAL_ADDRESS exec_gfx_cbvs[4]{dummy_va, dummy_va, dummy_va, dummy_va};
+            D3D12_GPU_VIRTUAL_ADDRESS exec_gfx_srv = dummy_va;
 
             if (ik == IndirectExecKind::Dispatch) {
                 transition_stale_rts_to_srv(nullptr, 0);
@@ -3395,6 +3761,8 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
                 D3D12_GPU_VIRTUAL_ADDRESS cbv_vas[4]{dummy_va, dummy_va, dummy_va, dummy_va};
                 D3D12_GPU_VIRTUAL_ADDRESS root_srv_va = dummy_va;
                 resolve_op_roots(op, resolved_consts, cbv_vas, root_srv_va);
+                for (int ci = 0; ci < 4; ++ci) exec_gfx_cbvs[ci] = cbv_vas[ci];
+                exec_gfx_srv = root_srv_va;
 
                 cmd_list_->SetGraphicsRootSignature(global_rs);
                 cmd_list_->SetPipelineState(pso);
@@ -3511,12 +3879,21 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
                 const uint32_t stage_sgpr_base = (ik == IndirectExecKind::Dispatch)
                     ? (op.rs_has_tables ? 4u : 0u)
                     : ((ik == IndirectExecKind::DispatchMesh || op.is_mesh) ? 16u : 8u);
+                const bool is_mesh_dispatch =
+                    (ik == IndirectExecKind::DispatchMesh || op.is_mesh) && ik != IndirectExecKind::Dispatch;
                 D3D12_INDIRECT_ARGUMENT_DESC cargs[kMaxIndirectRootArgs]{};
                 uint32_t cur_off = 0u;
                 bool all_inline_consts = true;
                 for (uint8_t ri = 0; ri < op.num_indirect_root_args; ++ri) {
                     const auto& ra = op.indirect_root_args[ri];
                     const uint32_t dst_off = stage_sgpr_base + static_cast<uint32_t>(ra.sgpr_offset);
+                    // v0.12 FASE 3 Bloque 1: en DispatchMesh la firma nativa escribe solo s[16..31];
+                    // si un arg constante toca sgpr_offset < 8 (User SGPRs del PS emparejado s[8..15]),
+                    // caer al bucle CPU para que resolve_op_roots() aplique el espejo MS+PS.
+                    if (is_mesh_dispatch && ra.kind == RecordedRootKind::None && ra.sgpr_offset < 8u) {
+                        all_inline_consts = false;
+                        break;
+                    }
                     if (ra.kind != RecordedRootKind::None || ra.num_values == 0u ||
                         ra.byte_offset != cur_off || (dst_off + ra.num_values) > 32u) {
                         all_inline_consts = false;
@@ -3666,13 +4043,14 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
                                         const bool is_dispatch_like =
                                             (ik == IndirectExecKind::Dispatch || ik == IndirectExecKind::DispatchMesh);
                                         uint32_t san_consts[8]{};
-                                        san_consts[0] = is_dispatch_like ? 0u : 1u;
+                                        san_consts[0] = (ik == IndirectExecKind::DispatchMesh && op.indirect_ngg_draw_compat)
+                                            ? 2u : (is_dispatch_like ? 0u : 1u);
                                         san_consts[1] = safe_max;
                                         san_consts[2] = stride;
                                         san_consts[3] = static_cast<uint32_t>(probe_arg_delta);
-                                        san_consts[4] = is_dispatch_like ? 512u : kMaxVerticesPerDraw;
+                                        san_consts[4] = is_dispatch_like ? 16384u : kMaxVerticesPerDraw;
                                         san_consts[5] = is_dispatch_like ? 512u : kMaxInstancesPerDraw;
-                                        san_consts[6] = is_dispatch_like ? 32768u : 262144u;
+                                        san_consts[6] = is_dispatch_like ? 65536u : 262144u;
                                         san_consts[7] = nat_cnt ? (0x80000000u | static_cast<uint32_t>(aligned_arg)) : 0u;
 
                                         cmd_list_->SetComputeRootSignature(ind_san_rs_);
@@ -3932,6 +4310,23 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
                 }
                 last_op_kind_ = static_cast<uint8_t>(op.kind);
                 last_pso_key_ = op.pso_key;
+                {
+                    RecentExecOp re{};
+                    re.op_idx = static_cast<uint32_t>(op_idx);
+                    re.kind = static_cast<uint8_t>(op.kind);
+                    re.is_mesh = (ik == IndirectExecKind::DispatchMesh) ? 1u : 0u;
+                    re.num_rtvs = ind_num_rtvs;
+                    re.has_dsv = ind_has_dsv ? 1u : 0u;
+                    re.pso_key = op.pso_key;
+                    re.vbv_va = (op.vbv_mask & 1u) ? op.vbvs[0].BufferLocation : 0ULL;
+                    re.ibv_va = (ik == IndirectExecKind::DrawIndexed) ? op.ibv.BufferLocation : 0ULL;
+                    re.indirect_arg_va = op.indirect_arg_va;
+                    const D3D12_GPU_VIRTUAL_ADDRESS* src_cbvs = (ik == IndirectExecKind::Dispatch) ? exec_cs_cbvs : exec_gfx_cbvs;
+                    for (int ci = 0; ci < 4; ++ci) re.cbv_vas[ci] = src_cbvs[ci];
+                    re.root_srv_va = (ik == IndirectExecKind::Dispatch) ? exec_cs_srv : exec_gfx_srv;
+                    re.root_uav_va = diag_va;
+                    record_recent_op_locked(re);
+                }
                 dx12_indirect_execs_.fetch_add(1, std::memory_order_relaxed);
                 if (ik == IndirectExecKind::Dispatch) {
                     D3D12_RESOURCE_BARRIER uav_b{};
@@ -4001,6 +4396,9 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
 
     HRESULT close_hr = S_OK;
     {
+        if (ctx.debug_layer_enabled) {
+            pulse_game_watchdog_reset();
+        }
         ScopedUsAcc close_acc(want_diag, diag_close_exec_us);
         close_hr = cmd_list_->Close();
         if (SUCCEEDED(close_hr)) {
@@ -4016,8 +4414,15 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
                 report_device_removed_locked("queue_signal", fence_->GetCompletedValue(), fv, sig_hr);
             }
             slot_fences_[slot] = fv;
-        } else if (close_hr == DXGI_ERROR_DEVICE_REMOVED || close_hr == DXGI_ERROR_DEVICE_RESET) {
-            report_device_removed_locked("cmdlist_close", fence_->GetCompletedValue(), next_fence_val_, close_hr);
+        } else {
+            spdlog::error("[Dx12Exec] cmd_list_->Close() FAILED hr=0x{:08X} frame={} last_pso=0x{:016X} last_op_kind={}",
+                          static_cast<uint32_t>(close_hr),
+                          static_cast<unsigned long long>(get_present_frame_count()),
+                          static_cast<unsigned long long>(last_pso_key_),
+                          static_cast<uint32_t>(last_op_kind_));
+            if (close_hr == DXGI_ERROR_DEVICE_REMOVED || close_hr == DXGI_ERROR_DEVICE_RESET) {
+                report_device_removed_locked("cmdlist_close", fence_->GetCompletedValue(), next_fence_val_, close_hr);
+            }
         }
     }
     if (FAILED(close_hr)) {

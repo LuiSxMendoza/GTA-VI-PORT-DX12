@@ -4,6 +4,8 @@
 
 #include "dx12_precompile_ui.h"
 
+#include "dx12_context.h"
+
 #include <imgui.h>
 #include <spdlog/spdlog.h>
 
@@ -207,9 +209,10 @@ void Dx12PrecompileUI::prewarm_fonts_if_needed() {
 
 void Dx12PrecompileUI::draw_live_toast_if_needed(bool in_3d_world, bool bink_active, bool allow_pre_3d_toast,
                                                  const PrecompileProgressSnapshot& snap) {
-    // Strict Gate 1 lock: never display while Bink2 4K is playing.
+    // Strict Gate 1 lock: never display while Bink2 4K is playing or after GPU DEVICE_REMOVED.
     // Once the intro FMV ends, allow non-blocking precompile toast over Onboarding/menus.
-    if (bink_active || (!in_3d_world && !allow_pre_3d_toast)) {
+    if (bink_active || (!in_3d_world && !allow_pre_3d_toast) ||
+        Dx12ContextManager::instance().device_lost_count() > 0u) {
         toast_active_    = false;
         toast_zero_time_ = -1.0;
         return;

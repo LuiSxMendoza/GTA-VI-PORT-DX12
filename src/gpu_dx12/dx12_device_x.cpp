@@ -562,6 +562,7 @@ uint64_t __stdcall dev_get_adapter_luid(void* a0, void* a1) {
 HRESULT __stdcall dev_noop_ok(void* /*self*/) { return S_OK; }
 
 // Xbox Scarlett DeviceX extension slots observed during RAGE boot:
+//   Slot 71 (+0x238): WriteValueImmediate / direct GPU/CPU sync write hint
 //   Slot 74 (+0x250): RegisterTitleMemory / VirtualMemoryRange notification post-XMemMapPhysicalPages
 //   Slot 78 (+0x270): SetFrameIntervalX / display cadence setup
 //   Slot 79 (+0x278): ScheduleFrameEventX / frame event setup
@@ -572,15 +573,6 @@ HRESULT __stdcall dev_xbox_ext_slot(void* /*self*/, uint64_t a1, uint64_t a2, ui
     if (calls.fetch_add(1, std::memory_order_relaxed) == 0) {
         spdlog::info("[ID3D12DeviceX] Xbox slot {} (+0x{:X}) handled (a1=0x{:X}, a2=0x{:X}, a3=0x{:X}, a4=0x{:X}) -> S_OK",
                      Slot, Slot * 8, a1, a2, a3, a4);
-    }
-    return S_OK;
-}
-
-HRESULT __stdcall dev_unimpl_slot71(void* /*self*/, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4) {
-    static std::atomic<uint32_t> calls{0};
-    if (calls.fetch_add(1, std::memory_order_relaxed) < 4u) {
-        spdlog::warn("[ID3D12DeviceX] Unimplemented slot 71 (+0x238) (a1=0x{:X}, a2=0x{:X}, a3=0x{:X}, a4=0x{:X}, ret=0x{:X})",
-                     a1, a2, a3, a4, reinterpret_cast<uintptr_t>(_ReturnAddress()));
     }
     return S_OK;
 }
@@ -646,7 +638,7 @@ void* const* make_device_vtbl(std::index_sequence<Is...>) {
         t[62]  = reinterpret_cast<void*>(&dev_create_pso_x);         // CreateGraphicsPipelineStateX alt
         t[67]  = reinterpret_cast<void*>(&dev_create_pso_slot67);    // PSO clone/variant
         t[70]  = reinterpret_cast<void*>(&dev_slot70_view);          // DeviceSlot70
-        t[71]  = reinterpret_cast<void*>(&dev_unimpl_slot71);        // Unimplemented slot 71 (+0x238) diag
+        t[71]  = reinterpret_cast<void*>(&dev_xbox_ext_slot<71>);    // Xbox WriteValueImmediate (+0x238)
         t[73]  = reinterpret_cast<void*>(&dev_create_cmd_list_x);    // CreateCommandListX (6 params)
         t[74]  = reinterpret_cast<void*>(&dev_xbox_ext_slot<74>);    // Xbox RegisterTitleMemory/VM hint
         t[78]  = reinterpret_cast<void*>(&dev_xbox_ext_slot<78>);    // Xbox SetFrameIntervalX

@@ -37,6 +37,7 @@ D3D12FrameStats get_d3d12_frame_stats();
 
 bool begin_gpu_shutdown(uint32_t max_pool_wait_ms = 1500u);
 void shutdown_gpu_resources();
+void shutdown_gpu_resources_from_present();
 
 HRESULT d3d12_xbox_create_device(
     void* pAdapter,

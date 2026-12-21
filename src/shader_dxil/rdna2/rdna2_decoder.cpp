@@ -1487,10 +1487,11 @@ bool decode_rdna2_shader(const XboxShaderStageInfo& stage_info, Rdna2DecodedProg
             inst.src_count = 3;
             inst.extra0    = dmask;
             // GFX10 MIMG: w0[5:3]=dim, w0[12]=unorm, w0[15]=r128, w1[30]=a16, w1[31]=d16
-            inst.extra1    = ((w0 >> 3) & 0x7u)
+            const uint32_t mimg_dim = (w0 >> 3) & 0x7u;
+            inst.extra1    = mimg_dim
                            | (((w0 >> 12) & 0x1u) << 8)
                            | (((w1 >> 31) & 0x1u) << 9)
-                           | (((w1 >> 30) & 0x1u) << 10); // [2:0]=dim, bit8=unorm, bit9=d16, bit10=a16
+                           | (((w1 >> 30) & 0x1u) << 10); // [2:0]=dim, bit8=unorm, bit9=d16, bit10=a16, [23:16]=nsa_vaddr2, bit24=has_nsa_vaddr2
             if (nsa_extra >= 1u) {
                 const uint32_t nw[3] = {w2, w3, w4};
                 for (uint32_t k = 0; k < nsa_extra; ++k) {
@@ -1499,9 +1500,14 @@ bool decode_rdna2_shader(const XboxShaderStageInfo& stage_info, Rdna2DecodedProg
                         if (vr > out.max_vgpr) out.max_vgpr = vr;
                     }
                 }
-                // NSA address word 0 low byte is the 2nd coordinate VGPR (V for 2D sample/load)
+                // NSA address word 0 low byte is 2nd coord VGPR (V), byte 1 is 3rd coord VGPR (W/Slice)
                 inst.src[3] = make_vgpr(w2 & 0xFFu, out.max_vgpr);
                 inst.src_count = 4;
+                const uint32_t nsa_vaddr2 = (w2 >> 8) & 0xFFu;
+                inst.extra1 |= (nsa_vaddr2 << 16u) | (1u << 24u);
+            } else if (mimg_dim == 2u || mimg_dim == 5u || mimg_dim == 3u) {
+                // Non-NSA 3D / 2D_ARRAY / CUBE uses sequential vaddr+1 and vaddr+2
+                if (vaddr + 2u > out.max_vgpr) out.max_vgpr = vaddr + 2u;
             }
             ++out.image_samples;
             if (const char* m = lookup_mimg(inst.opcode)) {

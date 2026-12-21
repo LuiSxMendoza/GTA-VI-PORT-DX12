@@ -48,6 +48,7 @@
 #include <filesystem>
 #include <fstream>
 #include <mutex>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -394,6 +395,7 @@ struct PsoBakeSharedState {
 
     std::atomic<uint64_t>   baked_ok{0};
     std::atomic<uint64_t>   baked_fail{0};
+    std::atomic<uint64_t>   store_invalidarg_count{0};
     std::atomic<uint64_t>   done_count{0};
     uint64_t                total_count = 0;
     SteadyClock::time_point start_tp;
@@ -569,8 +571,11 @@ DWORD WINAPI pso_bake_worker_proc(LPVOID param) {
                     }
                 }
                 if (!ok) {
+                    if (shr == E_INVALIDARG) {
+                        st->store_invalidarg_count.fetch_add(1, std::memory_order_relaxed);
+                    }
                     static std::atomic<uint32_t> s_store_fail_logs{0};
-                    if (s_store_fail_logs.fetch_add(1, std::memory_order_relaxed) < 8) {
+                    if (s_store_fail_logs.fetch_add(1, std::memory_order_relaxed) < 16u) {
                         spdlog::warn("[mendoza_shader_precompile] StorePipeline failed kind={} pso=0x{:016X} hr=0x{:08X} nrtv={} rtv0={} dsv={} rect={} vsp={} blend={} ds={}",
                                      static_cast<unsigned>(job.kind),
                                      static_cast<unsigned long long>(job.entry.pso_key),
@@ -650,48 +655,47 @@ void run_offline_pso_bake(const std::filesystem::path& isa_dir,
     const std::filesystem::path lib_path = eff_lib_dir / "dx12_pipeline_library.bin";
     const std::filesystem::path abi_path = eff_lib_dir / "dx12_pipeline_library.abi";
     const std::filesystem::path stamp_path = eff_lib_dir / "dx12_pipeline_library.stamp";
+    const std::filesystem::path runtime_variants_path = eff_lib_dir / "runtime_pso_variants.bin";
+    const std::filesystem::path manifest_path = isa_dir / "pso_manifest.bin";
     const uint32_t expected_abi = current_lifter_abi_hash();
 
-    // R3c.1 Fast-path stamp: if manifest + pipeline library + ABI are unchanged since the
-    // last 0-FAIL bake, avoid spinning up a headless DX12 device + NVIDIA driver teardown (~45s).
+    // Shared stamp (v=2) synchronized with runtime Dx12PipelineManager::save_pipeline_library().
     auto compute_bake_stamp = [&]() -> std::string {
-        std::error_code sec;
-        const auto mf_path = isa_dir / "pso_manifest.bin";
-        const uint64_t mf_sz = std::filesystem::exists(mf_path, sec) && !sec ? std::filesystem::file_size(mf_path, sec) : 0ULL;
-        const int64_t mf_mt = std::filesystem::exists(mf_path, sec) && !sec
-            ? std::filesystem::last_write_time(mf_path, sec).time_since_epoch().count() : 0LL;
-        const uint64_t lb_sz = std::filesystem::exists(lib_path, sec) && !sec ? std::filesystem::file_size(lib_path, sec) : 0ULL;
-        const int64_t lb_mt = std::filesystem::exists(lib_path, sec) && !sec
-            ? std::filesystem::last_write_time(lib_path, sec).time_since_epoch().count() : 0LL;
-        char sbuf[192]{};
-        std::snprintf(sbuf, sizeof(sbuf), "v1|%s|%08x|%llu|%lld|%llu|%lld",
-                      abi_buf, expected_abi,
-                      static_cast<unsigned long long>(mf_sz),
-                      static_cast<long long>(mf_mt),
-                      static_cast<unsigned long long>(lb_sz),
-                      static_cast<long long>(lb_mt));
-        return std::string(sbuf);
+        return mendoza::gpu::pso_shared::compute_pipeline_library_stamp(
+            manifest_path, runtime_variants_path, lib_path, abi_buf);
     };
     {
         std::error_code sec;
         if (std::filesystem::exists(stamp_path, sec) && !sec &&
             std::filesystem::exists(lib_path, sec) && !sec) {
             std::ifstream sifs(stamp_path);
-            std::string saved_stamp;
+            std::stringstream ss;
+            ss << sifs.rdbuf();
+            const std::string full_saved = ss.str();
+            const std::string saved_key = mendoza::gpu::pso_shared::normalize_stamp_key(full_saved);
             uint64_t saved_eligible = 0;
-            if (std::getline(sifs, saved_stamp) && (sifs >> saved_eligible) && saved_eligible > 0u) {
-                if (saved_stamp == compute_bake_stamp()) {
-                    const double dt = std::chrono::duration<double>(SteadyClock::now() - bake_t0).count();
-                    const double sz_mb = static_cast<double>(std::filesystem::file_size(lib_path, sec)) / (1024.0 * 1024.0);
-                    std::printf("PRECOMPILE_PSO_START|%llu|%llu|0|%s\n",
-                                static_cast<unsigned long long>(saved_eligible),
-                                static_cast<unsigned long long>(saved_eligible),
-                                abi_buf);
-                    std::printf("PRECOMPILE_PSO_DONE|0|%llu|0|%.2f|%.1f\n",
-                                static_cast<unsigned long long>(saved_eligible), dt, sz_mb);
-                    std::fflush(stdout);
-                    return;
+            {
+                std::istringstream lis(full_saved);
+                std::string line;
+                while (std::getline(lis, line)) {
+                    if (!line.empty() && line.back() == '\r') line.pop_back();
+                    if (!line.empty() && line.find('=') == std::string::npos) {
+                        saved_eligible = std::strtoull(line.c_str(), nullptr, 10);
+                    }
                 }
+            }
+            if (saved_eligible > 0u && !saved_key.empty() &&
+                saved_key == mendoza::gpu::pso_shared::normalize_stamp_key(compute_bake_stamp())) {
+                const double dt = std::chrono::duration<double>(SteadyClock::now() - bake_t0).count();
+                const double sz_mb = static_cast<double>(std::filesystem::file_size(lib_path, sec)) / (1024.0 * 1024.0);
+                std::printf("PRECOMPILE_PSO_START|%llu|%llu|0|%s\n",
+                            static_cast<unsigned long long>(saved_eligible),
+                            static_cast<unsigned long long>(saved_eligible),
+                            abi_buf);
+                std::printf("PRECOMPILE_PSO_DONE|0|%llu|0|%.2f|%.1f\n",
+                            static_cast<unsigned long long>(saved_eligible), dt, sz_mb);
+                std::fflush(stdout);
+                return;
             }
         }
     }
@@ -770,31 +774,25 @@ void run_offline_pso_bake(const std::filesystem::path& isa_dir,
 
     uint64_t total_eligible = 0;
     uint64_t lib_hits = 0;
+    uint64_t skipped_corrupt = 0;
+    uint64_t added_runtime_variants = 0;
     std::unordered_set<uint64_t> seen_cs_hashes;
+    std::unordered_set<std::wstring> seen_effective_keys;
+    std::unordered_map<uint64_t, const IsaPsoManifestEntry*> manifest_by_key;
+    manifest_by_key.reserve(manifest.size());
     std::vector<BakeJob> missing_jobs;
+    std::vector<BakeJob> all_eligible_jobs;
     missing_jobs.reserve(manifest.size());
+    if (!existing_blob.empty()) all_eligible_jobs.reserve(manifest.size());
 
-    for (const auto& e : manifest) {
-        if (e.pso_key == 0u) continue;
-        const bool is_cs = (e.flags & kIsaPsoFlagCompute) != 0u;
-        const bool is_ms = (e.flags & kIsaPsoFlagMesh) != 0u;
-        if (is_ms && !mesh_supported) continue;
-
-        BakeJob job{};
-        job.entry = e;
-
-        if (is_cs) {
-            if (e.cs_hash == 0u) continue;
-            if (!seen_cs_hashes.insert(e.cs_hash).second) continue;
-            job.kind = 1u;
-            job.stage0_dxil = make_dxil_path("cs_6_6", e.cs_hash);
-            if (!std::filesystem::exists(job.stage0_dxil, ec) || ec) continue;
-            job.dxil_bytes = static_cast<uint32_t>(std::filesystem::file_size(job.stage0_dxil, ec));
-            if (ec || job.dxil_bytes < 64u) continue;
-            job.effective_key = mendoza::gpu::pso_shared::make_lib_key_w("CS2", e.cs_hash, 0u);
-
-            ++total_eligible;
-            if (!existing_blob.empty()) {
+    auto probe_and_queue_job = [&](BakeJob&& job) {
+        if (!seen_effective_keys.insert(job.effective_key).second) {
+            return;
+        }
+        ++total_eligible;
+        bool hit = false;
+        if (!existing_blob.empty()) {
+            if (job.kind == 1u) {
                 std::vector<uint8_t> b0;
                 if (read_binary_file(job.stage0_dxil, b0)) {
                     D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
@@ -803,64 +801,10 @@ void run_offline_pso_bake(const std::filesystem::path& isa_dir,
                     ID3D12PipelineState* pso = nullptr;
                     if (SUCCEEDED(pipeline_lib->LoadComputePipeline(job.effective_key.c_str(), &desc, IID_PPV_ARGS(&pso))) && pso) {
                         pso->Release();
-                        ++lib_hits;
-                        continue;
+                        hit = true;
                     }
                 }
-            }
-            missing_jobs.push_back(std::move(job));
-            continue;
-        }
-
-        if ((e.flags & kIsaPsoFlagHasRtSig) == 0u) continue;
-        OfflineRtSignature sig{};
-        sig.num_rtvs = (std::min<uint8_t>)(e.num_rtvs, 8u);
-        sig.topo_type = e.topo_type;
-        sig.sample_count = e.sample_count > 0u ? e.sample_count : 1u;
-        sig.is_rectlist = e.is_rectlist;
-        bool has_a8_rtv = false;
-        for (uint8_t i = 0; i < 8u; ++i) {
-            sig.rtv_formats[i] = static_cast<DXGI_FORMAT>(e.rtv_formats[i]);
-            if (i < sig.num_rtvs &&
-                mendoza::gpu::pso_shared::sanitize_rtv_format(sig.rtv_formats[i]) == DXGI_FORMAT_A8_UNORM) {
-                has_a8_rtv = true;
-            }
-        }
-        sig.dsv_format = static_cast<DXGI_FORMAT>(e.dsv_format);
-        job.rt_sig = sig;
-        job.sig_h = mendoza::gpu::pso_shared::fnv1a_bytes(&sig, sizeof(sig));
-
-        if ((e.flags & kIsaPsoFlagHasBlend) != 0u && e.blend_bytes_sz == sizeof(D3D12_BLEND_DESC)) {
-            std::memcpy(&job.blend_desc, e.blend_bytes, sizeof(D3D12_BLEND_DESC));
-            job.has_blend = true;
-        }
-        if ((e.flags & kIsaPsoFlagHasDs) != 0u && e.ds_bytes_sz == sizeof(D3D12_DEPTH_STENCIL_DESC)) {
-            std::memcpy(&job.ds_desc, e.ds_bytes, sizeof(D3D12_DEPTH_STENCIL_DESC));
-            job.has_ds = true;
-            job.ds_key_h = mendoza::gpu::pso_shared::hash_ds_desc(job.ds_desc);
-        }
-
-        if (is_ms) {
-            if (e.ms_hash == 0u) continue;
-            job.kind = 2u;
-            job.stage0_dxil = make_dxil_path("ms_6_6", e.ms_hash);
-            if (!std::filesystem::exists(job.stage0_dxil, ec) || ec) continue;
-            const auto sz0 = std::filesystem::file_size(job.stage0_dxil, ec);
-            if (ec || sz0 < 64u) continue;
-            uint64_t total_b = sz0;
-            if (e.ps_hash != 0u) {
-                job.stage1_dxil = make_dxil_path("ps_6_6", e.ps_hash);
-                if (!std::filesystem::exists(job.stage1_dxil, ec) || ec) continue;
-                const auto sz1 = std::filesystem::file_size(job.stage1_dxil, ec);
-                if (ec || sz1 < 64u) continue;
-                total_b += sz1;
-            }
-            job.dxil_bytes = static_cast<uint32_t>((std::min<uint64_t>)(total_b, UINT32_MAX));
-            job.effective_key = mendoza::gpu::pso_shared::apply_a8_key_suffix(
-                mendoza::gpu::pso_shared::make_lib_key_w("M5", e.pso_key, job.sig_h, job.ds_key_h), has_a8_rtv);
-
-            ++total_eligible;
-            if (!existing_blob.empty()) {
+            } else if (job.kind == 2u) {
                 std::vector<uint8_t> b0, b1;
                 if (read_binary_file(job.stage0_dxil, b0) &&
                     (job.stage1_dxil.empty() || read_binary_file(job.stage1_dxil, b1))) {
@@ -868,9 +812,9 @@ void run_offline_pso_bake(const std::filesystem::path& isa_dir,
                     stream.root_sig.inner = root_sig;
                     stream.ms.inner = { b0.data(), b0.size() };
                     D3D12_RT_FORMAT_ARRAY rta{};
-                    rta.NumRenderTargets = sig.num_rtvs;
+                    rta.NumRenderTargets = job.rt_sig.num_rtvs;
                     for (UINT i = 0; i < rta.NumRenderTargets; ++i) {
-                        rta.RTFormats[i] = mendoza::gpu::pso_shared::sanitize_rtv_format(sig.rtv_formats[i]);
+                        rta.RTFormats[i] = mendoza::gpu::pso_shared::sanitize_rtv_format(job.rt_sig.rtv_formats[i]);
                         if (rta.RTFormats[i] == DXGI_FORMAT_UNKNOWN) {
                             rta.RTFormats[i] = DXGI_FORMAT_R8G8B8A8_UNORM;
                         }
@@ -885,73 +829,41 @@ void run_offline_pso_bake(const std::filesystem::path& isa_dir,
                     rast.DepthClipEnable = FALSE;
                     stream.rast.inner = rast;
                     stream.rtv_formats.inner = rta;
-                    stream.dsv_format.inner = mendoza::gpu::pso_shared::sanitize_dsv_format(sig.dsv_format);
+                    stream.dsv_format.inner = mendoza::gpu::pso_shared::sanitize_dsv_format(job.rt_sig.dsv_format);
                     stream.depth_stencil.inner = mendoza::gpu::pso_shared::sanitize_depth_stencil_desc(
                         job.has_ds ? &job.ds_desc : nullptr, stream.dsv_format.inner);
-                    stream.sample_desc.inner.Count = mendoza::gpu::pso_shared::sanitize_sample_count(sig.sample_count);
+                    stream.sample_desc.inner.Count = mendoza::gpu::pso_shared::sanitize_sample_count(job.rt_sig.sample_count);
                     stream.sample_desc.inner.Quality = 0;
                     D3D12_PIPELINE_STATE_STREAM_DESC sdesc{ sizeof(stream), &stream };
                     ID3D12PipelineState* pso = nullptr;
                     const HRESULT lhr = pipeline_lib->LoadPipeline(job.effective_key.c_str(), &sdesc, IID_PPV_ARGS(&pso));
                     if (SUCCEEDED(lhr) && pso) {
                         pso->Release();
-                        ++lib_hits;
-                        continue;
-                    }
-                    static int ms_load_err_logs = 0;
-                    if (ms_load_err_logs < 3) {
-                        ++ms_load_err_logs;
-                        spdlog::warn("[mendoza_shader_precompile] MS LoadPipeline miss pso=0x{:016X} hr=0x{:08X}",
-                                     static_cast<unsigned long long>(e.pso_key),
-                                     static_cast<unsigned>(lhr));
+                        hit = true;
+                    } else {
+                        static int ms_load_err_logs = 0;
+                        if (ms_load_err_logs < 3) {
+                            ++ms_load_err_logs;
+                            spdlog::warn("[mendoza_shader_precompile] MS LoadPipeline miss pso=0x{:016X} hr=0x{:08X}",
+                                         static_cast<unsigned long long>(job.entry.pso_key),
+                                         static_cast<unsigned>(lhr));
+                        }
                     }
                 }
-            }
-            missing_jobs.push_back(std::move(job));
-        } else {
-            if (e.vs_hash == 0u) continue;
-            job.kind = 3u;
-            job.stage0_dxil = make_dxil_path("vs_6_6", e.vs_hash);
-            if (!std::filesystem::exists(job.stage0_dxil, ec) || ec) continue;
-            const auto sz0 = std::filesystem::file_size(job.stage0_dxil, ec);
-            if (ec || sz0 < 64u) continue;
-            uint64_t total_b = sz0;
-            if (e.ps_hash != 0u) {
-                job.stage1_dxil = make_dxil_path("ps_6_6", e.ps_hash);
-                if (!std::filesystem::exists(job.stage1_dxil, ec) || ec) continue;
-                const auto sz1 = std::filesystem::file_size(job.stage1_dxil, ec);
-                if (ec || sz1 < 64u) continue;
-                total_b += sz1;
-            }
-            if (sig.is_rectlist != 0u) {
-                char isa_name[64]{};
-                std::snprintf(isa_name, sizeof(isa_name), "isa_vs_%016llx.bin",
-                              static_cast<unsigned long long>(e.vs_hash));
-                std::vector<uint8_t> vs_isa;
-                if (read_binary_file(isa_dir / isa_name, vs_isa)) {
-                    job.vs_param_cnt = mendoza::gpu::pso_shared::compute_vs_param_count(vs_isa);
-                }
-            }
-            job.dxil_bytes = static_cast<uint32_t>((std::min<uint64_t>)(total_b, UINT32_MAX));
-            job.effective_key = mendoza::gpu::pso_shared::apply_a8_key_suffix(
-                mendoza::gpu::pso_shared::make_lib_key_w(sig.is_rectlist ? "G4R2" : "G4", e.pso_key, job.sig_h, job.ds_key_h),
-                has_a8_rtv);
-
-            ++total_eligible;
-            if (!existing_blob.empty()) {
+            } else if (job.kind == 3u) {
                 std::vector<uint8_t> b0, b1;
                 if (read_binary_file(job.stage0_dxil, b0) &&
                     (job.stage1_dxil.empty() || read_binary_file(job.stage1_dxil, b1))) {
                     D3D12_GRAPHICS_PIPELINE_STATE_DESC desc{};
                     desc.pRootSignature = root_sig;
                     desc.VS = { b0.data(), b0.size() };
-                    if (sig.is_rectlist != 0u) {
+                    if (job.rt_sig.is_rectlist != 0u) {
                         const auto& gs = get_or_compile_rectlist_gs(st, job.vs_param_cnt);
                         if (!gs.empty()) desc.GS = { gs.data(), gs.size() };
                     }
-                    desc.NumRenderTargets = sig.num_rtvs;
+                    desc.NumRenderTargets = job.rt_sig.num_rtvs;
                     for (UINT i = 0; i < desc.NumRenderTargets; ++i) {
-                        desc.RTVFormats[i] = mendoza::gpu::pso_shared::sanitize_rtv_format(sig.rtv_formats[i]);
+                        desc.RTVFormats[i] = mendoza::gpu::pso_shared::sanitize_rtv_format(job.rt_sig.rtv_formats[i]);
                         if (desc.RTVFormats[i] == DXGI_FORMAT_UNKNOWN) {
                             desc.RTVFormats[i] = DXGI_FORMAT_R8G8B8A8_UNORM;
                         }
@@ -966,22 +878,217 @@ void run_offline_pso_bake(const std::filesystem::path& isa_dir,
                     rast.DepthClipEnable = FALSE;
                     desc.RasterizerState = rast;
                     desc.InputLayout = { nullptr, 0 };
-                    desc.PrimitiveTopologyType = mendoza::gpu::pso_shared::sanitize_cache_topo_type(sig.topo_type);
-                    desc.DSVFormat = mendoza::gpu::pso_shared::sanitize_dsv_format(sig.dsv_format);
+                    desc.PrimitiveTopologyType = mendoza::gpu::pso_shared::sanitize_cache_topo_type(job.rt_sig.topo_type);
+                    desc.DSVFormat = mendoza::gpu::pso_shared::sanitize_dsv_format(job.rt_sig.dsv_format);
                     desc.DepthStencilState = mendoza::gpu::pso_shared::sanitize_depth_stencil_desc(
                         job.has_ds ? &job.ds_desc : nullptr, desc.DSVFormat);
-                    desc.SampleDesc.Count = mendoza::gpu::pso_shared::sanitize_sample_count(sig.sample_count);
+                    desc.SampleDesc.Count = mendoza::gpu::pso_shared::sanitize_sample_count(job.rt_sig.sample_count);
                     desc.SampleDesc.Quality = 0;
                     ID3D12PipelineState* pso = nullptr;
                     if (SUCCEEDED(pipeline_lib->LoadGraphicsPipeline(job.effective_key.c_str(), &desc, IID_PPV_ARGS(&pso))) && pso) {
                         pso->Release();
-                        ++lib_hits;
-                        continue;
+                        hit = true;
                     }
                 }
             }
+        }
+        if (!existing_blob.empty()) {
+            all_eligible_jobs.push_back(job);
+        }
+        if (hit) {
+            ++lib_hits;
+        } else {
             missing_jobs.push_back(std::move(job));
         }
+    };
+
+    auto build_gfx_or_ms_job = [&](const IsaPsoManifestEntry& e,
+                                   bool is_ms,
+                                   const OfflineRtSignature& sig,
+                                   bool has_blend, const D3D12_BLEND_DESC& blend_desc,
+                                   bool has_ds, const D3D12_DEPTH_STENCIL_DESC& ds_desc,
+                                   BakeJob& out_job) -> bool {
+        out_job = BakeJob{};
+        out_job.entry = e;
+        out_job.rt_sig = sig;
+        out_job.sig_h = mendoza::gpu::pso_shared::fnv1a_bytes(&sig, sizeof(sig));
+        out_job.has_blend = has_blend;
+        if (has_blend) out_job.blend_desc = blend_desc;
+        out_job.has_ds = has_ds;
+        if (has_ds) {
+            out_job.ds_desc = ds_desc;
+            out_job.ds_key_h = mendoza::gpu::pso_shared::hash_ds_desc(ds_desc);
+        }
+    bool has_a8_rtv = false;
+    DXGI_FORMAT eff_rtv[8]{};
+    const uint8_t eff_nrtv = (std::min<uint8_t>)(sig.num_rtvs, 8u);
+    for (uint8_t i = 0; i < eff_nrtv; ++i) {
+        eff_rtv[i] = mendoza::gpu::pso_shared::sanitize_rtv_format(sig.rtv_formats[i]);
+        if (eff_rtv[i] == DXGI_FORMAT_UNKNOWN) {
+            eff_rtv[i] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        }
+        if (eff_rtv[i] == DXGI_FORMAT_A8_UNORM) {
+            has_a8_rtv = true;
+        }
+    }
+    const DXGI_FORMAT eff_dsv = mendoza::gpu::pso_shared::sanitize_dsv_format(sig.dsv_format);
+    const D3D12_BLEND_DESC eff_blend = mendoza::gpu::pso_shared::sanitize_blend_desc(
+        has_blend ? &blend_desc : nullptr, eff_rtv, eff_nrtv);
+    const D3D12_DEPTH_STENCIL_DESC eff_ds = mendoza::gpu::pso_shared::sanitize_depth_stencil_desc(
+        has_ds ? &ds_desc : nullptr, eff_dsv);
+    if (is_ms) {
+        if (e.ms_hash == 0u || !mesh_supported) return false;
+        out_job.kind = 2u;
+        out_job.stage0_dxil = make_dxil_path("ms_6_6", e.ms_hash);
+        if (!std::filesystem::exists(out_job.stage0_dxil, ec) || ec) return false;
+        const auto sz0 = std::filesystem::file_size(out_job.stage0_dxil, ec);
+        if (ec || sz0 < 64u) return false;
+        uint64_t total_b = sz0;
+        if (e.ps_hash != 0u) {
+            out_job.stage1_dxil = make_dxil_path("ps_6_6", e.ps_hash);
+            if (!std::filesystem::exists(out_job.stage1_dxil, ec) || ec) return false;
+            const auto sz1 = std::filesystem::file_size(out_job.stage1_dxil, ec);
+            if (ec || sz1 < 64u) return false;
+            total_b += sz1;
+        }
+        out_job.dxil_bytes = static_cast<uint32_t>((std::min<uint64_t>)(total_b, UINT32_MAX));
+        out_job.effective_key = mendoza::gpu::pso_shared::apply_state_key_suffix(
+            mendoza::gpu::pso_shared::apply_a8_key_suffix(
+                mendoza::gpu::pso_shared::make_lib_key_w("M5", e.pso_key, out_job.sig_h, out_job.ds_key_h),
+                has_a8_rtv),
+            eff_blend, eff_ds);
+        return true;
+    }
+    if (e.vs_hash == 0u) return false;
+    out_job.kind = 3u;
+    out_job.stage0_dxil = make_dxil_path("vs_6_6", e.vs_hash);
+    if (!std::filesystem::exists(out_job.stage0_dxil, ec) || ec) return false;
+    const auto sz0 = std::filesystem::file_size(out_job.stage0_dxil, ec);
+    if (ec || sz0 < 64u) return false;
+    uint64_t total_b = sz0;
+    if (e.ps_hash != 0u) {
+        out_job.stage1_dxil = make_dxil_path("ps_6_6", e.ps_hash);
+        if (!std::filesystem::exists(out_job.stage1_dxil, ec) || ec) return false;
+        const auto sz1 = std::filesystem::file_size(out_job.stage1_dxil, ec);
+        if (ec || sz1 < 64u) return false;
+        total_b += sz1;
+    }
+    if (sig.is_rectlist != 0u) {
+        char isa_name[64]{};
+        std::snprintf(isa_name, sizeof(isa_name), "isa_vs_%016llx.bin",
+                      static_cast<unsigned long long>(e.vs_hash));
+        std::vector<uint8_t> vs_isa;
+        if (read_binary_file(isa_dir / isa_name, vs_isa)) {
+            out_job.vs_param_cnt = mendoza::gpu::pso_shared::compute_vs_param_count(vs_isa);
+        }
+    }
+    out_job.dxil_bytes = static_cast<uint32_t>((std::min<uint64_t>)(total_b, UINT32_MAX));
+    out_job.effective_key = mendoza::gpu::pso_shared::apply_state_key_suffix(
+        mendoza::gpu::pso_shared::apply_a8_key_suffix(
+            mendoza::gpu::pso_shared::make_lib_key_w(sig.is_rectlist ? "G4R2" : "G4", e.pso_key, out_job.sig_h, out_job.ds_key_h),
+            has_a8_rtv),
+        eff_blend, eff_ds);
+    return true;
+    };
+
+    for (const auto& e : manifest) {
+        if (e.pso_key == 0u) continue;
+        manifest_by_key[e.pso_key] = &e;
+        const bool is_cs = (e.flags & kIsaPsoFlagCompute) != 0u;
+        const bool is_ms = (e.flags & kIsaPsoFlagMesh) != 0u;
+        if (is_ms && !mesh_supported) continue;
+
+        if (is_cs) {
+            if (e.cs_hash == 0u) continue;
+            if (!seen_cs_hashes.insert(e.cs_hash).second) continue;
+            BakeJob job{};
+            job.entry = e;
+            job.kind = 1u;
+            job.stage0_dxil = make_dxil_path("cs_6_6", e.cs_hash);
+            if (!std::filesystem::exists(job.stage0_dxil, ec) || ec) continue;
+            job.dxil_bytes = static_cast<uint32_t>(std::filesystem::file_size(job.stage0_dxil, ec));
+            if (ec || job.dxil_bytes < 64u) continue;
+            job.effective_key = mendoza::gpu::pso_shared::make_lib_key_w("CS2", e.cs_hash, 0u);
+            probe_and_queue_job(std::move(job));
+            continue;
+        }
+
+        if ((e.flags & kIsaPsoFlagHasRtSig) == 0u) continue;
+        if (mendoza::gpu::pso_shared::is_manifest_entry_rt_corrupt(
+                e.num_rtvs, e.topo_type, e.rtv_formats, e.dsv_format, e.ps_hash)) {
+            ++skipped_corrupt;
+            continue;
+        }
+
+        OfflineRtSignature sig{};
+        sig.num_rtvs = (std::min<uint8_t>)(e.num_rtvs, 8u);
+        sig.topo_type = e.topo_type;
+        sig.sample_count = e.sample_count > 0u ? e.sample_count : 1u;
+        sig.is_rectlist = e.is_rectlist;
+        for (uint8_t i = 0; i < 8u; ++i) {
+            sig.rtv_formats[i] = static_cast<DXGI_FORMAT>(e.rtv_formats[i]);
+        }
+        sig.dsv_format = static_cast<DXGI_FORMAT>(e.dsv_format);
+
+        D3D12_BLEND_DESC blend_desc{};
+        bool has_blend = false;
+        if ((e.flags & kIsaPsoFlagHasBlend) != 0u && e.blend_bytes_sz == sizeof(D3D12_BLEND_DESC)) {
+            std::memcpy(&blend_desc, e.blend_bytes, sizeof(D3D12_BLEND_DESC));
+            has_blend = true;
+        }
+        D3D12_DEPTH_STENCIL_DESC ds_desc{};
+        bool has_ds = false;
+        if ((e.flags & kIsaPsoFlagHasDs) != 0u && e.ds_bytes_sz == sizeof(D3D12_DEPTH_STENCIL_DESC)) {
+            std::memcpy(&ds_desc, e.ds_bytes, sizeof(D3D12_DEPTH_STENCIL_DESC));
+            has_ds = true;
+        }
+
+        BakeJob job{};
+        if (build_gfx_or_ms_job(e, is_ms, sig, has_blend, blend_desc, has_ds, ds_desc, job)) {
+            probe_and_queue_job(std::move(job));
+        }
+    }
+
+    // Consume runtime_pso_variants.bin captured by real gameplay runs.
+    const auto runtime_variants = mendoza::gpu::pso_shared::load_runtime_pso_variants(runtime_variants_path);
+    for (const auto& rv : runtime_variants) {
+        if (rv.pso_key == 0u) continue;
+        auto mit = manifest_by_key.find(rv.pso_key);
+        if (mit == manifest_by_key.end() || !mit->second) continue;
+        const IsaPsoManifestEntry& e = *mit->second;
+        if ((e.flags & kIsaPsoFlagCompute) != 0u) continue;
+        const bool is_ms = (rv.flags & mendoza::gpu::pso_shared::kRuntimeVariantFlagMesh) != 0u ||
+                           (e.flags & kIsaPsoFlagMesh) != 0u;
+        if (mendoza::gpu::pso_shared::is_manifest_entry_rt_corrupt(
+                rv.num_rtvs, rv.topo_type, rv.rtv_formats, rv.dsv_format, e.ps_hash)) {
+            ++skipped_corrupt;
+            continue;
+        }
+        OfflineRtSignature sig{};
+        sig.num_rtvs = (std::min<uint8_t>)(rv.num_rtvs, 8u);
+        sig.topo_type = rv.topo_type;
+        sig.sample_count = rv.sample_count > 0u ? rv.sample_count : 1u;
+        sig.is_rectlist = (rv.flags & mendoza::gpu::pso_shared::kRuntimeVariantFlagRect) != 0u ? 1u : rv.is_rectlist;
+        for (uint8_t i = 0; i < 8u; ++i) {
+            sig.rtv_formats[i] = static_cast<DXGI_FORMAT>(rv.rtv_formats[i]);
+        }
+        sig.dsv_format = static_cast<DXGI_FORMAT>(rv.dsv_format);
+        const bool has_blend = (rv.flags & mendoza::gpu::pso_shared::kRuntimeVariantFlagBlend) != 0u;
+        const bool has_ds    = (rv.flags & mendoza::gpu::pso_shared::kRuntimeVariantFlagDs) != 0u;
+        BakeJob job{};
+        if (build_gfx_or_ms_job(e, is_ms, sig, has_blend, rv.blend_desc, has_ds, rv.ds_desc, job)) {
+            const size_t before = seen_effective_keys.size();
+            probe_and_queue_job(std::move(job));
+            if (seen_effective_keys.size() > before) {
+                ++added_runtime_variants;
+            }
+        }
+    }
+    if (skipped_corrupt > 0u || added_runtime_variants > 0u) {
+        spdlog::warn("[mendoza_shader_precompile] Manifest hygiene: skipped_corrupt={} added_runtime_variants={} total_eligible={}",
+                     static_cast<unsigned long long>(skipped_corrupt),
+                     static_cast<unsigned long long>(added_runtime_variants),
+                     static_cast<unsigned long long>(total_eligible));
     }
 
     std::printf("PRECOMPILE_PSO_START|%llu|%llu|%llu|%s\n",
@@ -991,13 +1098,16 @@ void run_offline_pso_bake(const std::filesystem::path& isa_dir,
                 abi_buf);
     std::fflush(stdout);
 
-    if (!missing_jobs.empty()) {
-        std::sort(missing_jobs.begin(), missing_jobs.end(), [](const BakeJob& a, const BakeJob& b) {
+    auto run_bake_batch = [&](std::vector<BakeJob>& batch) {
+        std::sort(batch.begin(), batch.end(), [](const BakeJob& a, const BakeJob& b) {
             return a.dxil_bytes < b.dxil_bytes;
         });
+        st.jobs.clear();
+        st.giant_active = 0;
+        st.mega_active = 0;
         st.total_count = total_eligible;
         st.done_count.store(lib_hits, std::memory_order_relaxed);
-        for (auto& j : missing_jobs) st.jobs.push_back(std::move(j));
+        for (auto& j : batch) st.jobs.push_back(std::move(j));
 
         uint32_t hw = std::thread::hardware_concurrency();
         if (hw == 0u) hw = 8u;
@@ -1019,6 +1129,30 @@ void run_offline_pso_bake(const std::filesystem::path& isa_dir,
             WaitForMultipleObjects(static_cast<DWORD>(handles.size()), handles.data(), TRUE, INFINITE);
             for (HANDLE h : handles) CloseHandle(h);
         }
+    };
+
+    if (!missing_jobs.empty()) {
+        run_bake_batch(missing_jobs);
+
+        // Auto-recompact into a fresh ID3D12PipelineLibrary1 if existing blob suffered E_INVALIDARG collisions.
+        const uint64_t invalidarg_cnt = st.store_invalidarg_count.load(std::memory_order_relaxed);
+        if (invalidarg_cnt > 0u && !existing_blob.empty() && !all_eligible_jobs.empty()) {
+            spdlog::warn("[mendoza_shader_precompile] Detected {} E_INVALIDARG StorePipeline collisions; recompacting fresh pipeline library ({} PSOs)",
+                         static_cast<unsigned long long>(invalidarg_cnt),
+                         static_cast<unsigned long long>(all_eligible_jobs.size()));
+            ID3D12PipelineLibrary1* fresh_lib = nullptr;
+            if (SUCCEEDED(device->CreatePipelineLibrary(nullptr, 0, IID_PPV_ARGS(&fresh_lib))) && fresh_lib) {
+                pipeline_lib->Release();
+                pipeline_lib = fresh_lib;
+                st.pipeline_lib = fresh_lib;
+                existing_blob.clear();
+                lib_hits = 0;
+                st.baked_ok.store(0, std::memory_order_relaxed);
+                st.baked_fail.store(0, std::memory_order_relaxed);
+                st.store_invalidarg_count.store(0, std::memory_order_relaxed);
+                run_bake_batch(all_eligible_jobs);
+            }
+        }
 
         const uint64_t newly_baked = st.baked_ok.load(std::memory_order_relaxed);
         double saved_mb = static_cast<double>(existing_blob.size()) / (1024.0 * 1024.0);
@@ -1027,30 +1161,32 @@ void run_offline_pso_bake(const std::filesystem::path& isa_dir,
             if (needed > 0u && needed <= mendoza::gpu::pso_shared::kMaxPipelineLibraryBytes) {
                 std::vector<uint8_t> out(needed);
                 if (SUCCEEDED(pipeline_lib->Serialize(out.data(), out.size()))) {
-                    std::filesystem::create_directories(eff_lib_dir, ec);
-                    const auto tmp = lib_path.wstring() + L".tmp";
-                    {
-                        std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
-                        if (ofs) ofs.write(reinterpret_cast<const char*>(out.data()), static_cast<std::streamsize>(out.size()));
-                    }
-                    std::filesystem::rename(tmp, lib_path, ec);
-                    if (!ec) {
-                        std::ofstream aofs(abi_path, std::ios::trunc);
-                        if (aofs) {
-                            char abuf[16]{};
-                            std::snprintf(abuf, sizeof(abuf), "%08x\n", expected_abi);
-                            aofs << abuf;
+                    DWORD write_err = ERROR_SUCCESS;
+                    if (mendoza::gpu::pso_shared::atomic_write_file_w(lib_path, out.data(), out.size(), &write_err)) {
+                        char abuf[16]{};
+                        const int alen = std::snprintf(abuf, sizeof(abuf), "%08x\n", expected_abi);
+                        DWORD abi_err = ERROR_SUCCESS;
+                        if (alen > 0 && !mendoza::gpu::pso_shared::atomic_write_file_w(
+                                abi_path, abuf, static_cast<size_t>(alen), &abi_err)) {
+                            spdlog::warn("[PrecompilePSO] Atomic write of {} failed (GetLastError={})",
+                                         abi_path.string(), abi_err);
                         }
                         saved_mb = static_cast<double>(out.size()) / (1024.0 * 1024.0);
+                    } else {
+                        spdlog::warn("[PrecompilePSO] Atomic save of {} failed (GetLastError={})",
+                                     lib_path.string(), write_err);
                     }
                 }
             }
         }
         const uint64_t fail_cnt = st.baked_fail.load(std::memory_order_relaxed);
         if (fail_cnt == 0u && total_eligible > 0u) {
-            std::ofstream sofs(stamp_path, std::ios::trunc);
-            if (sofs) {
-                sofs << compute_bake_stamp() << "\n" << total_eligible << "\n";
+            const std::string stamp_txt = compute_bake_stamp() + "\n" + std::to_string(total_eligible) + "\n";
+            DWORD stamp_err = ERROR_SUCCESS;
+            if (!mendoza::gpu::pso_shared::atomic_write_file_w(
+                    stamp_path, stamp_txt.data(), stamp_txt.size(), &stamp_err)) {
+                spdlog::warn("[PrecompilePSO] Atomic write of {} failed (GetLastError={})",
+                             stamp_path.string(), stamp_err);
             }
         }
         const double dt = std::chrono::duration<double>(SteadyClock::now() - bake_t0).count();
@@ -1062,9 +1198,12 @@ void run_offline_pso_bake(const std::filesystem::path& isa_dir,
         std::fflush(stdout);
     } else {
         if (total_eligible > 0u) {
-            std::ofstream sofs(stamp_path, std::ios::trunc);
-            if (sofs) {
-                sofs << compute_bake_stamp() << "\n" << total_eligible << "\n";
+            const std::string stamp_txt = compute_bake_stamp() + "\n" + std::to_string(total_eligible) + "\n";
+            DWORD stamp_err = ERROR_SUCCESS;
+            if (!mendoza::gpu::pso_shared::atomic_write_file_w(
+                    stamp_path, stamp_txt.data(), stamp_txt.size(), &stamp_err)) {
+                spdlog::warn("[PrecompilePSO] Atomic write of {} failed (GetLastError={})",
+                             stamp_path.string(), stamp_err);
             }
         }
         const double dt = std::chrono::duration<double>(SteadyClock::now() - bake_t0).count();
@@ -1104,6 +1243,7 @@ int main(int argc, char** argv) {
     uint32_t requested_threads = 0;
     bool offline_o3 = false;
     bool bake_pso   = false;
+    bool audit_3d   = false;
 
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -1121,11 +1261,13 @@ int main(int argc, char** argv) {
             offline_o3 = true;
         } else if (a == "--bake-pso") {
             bake_pso = true;
+        } else if (a == "--audit-3d") {
+            audit_3d = true;
         } else if (a == "--verbose") {
             spdlog::set_level(spdlog::level::info);
         } else if (a == "--help" || a == "-h") {
             std::fprintf(stderr,
-                         "Usage: mendoza_shader_precompile [--isa-dir DIR] [--cache-dir DIR] [--lib-dir DIR] [--threads N] [--o3] [--bake-pso] [--verbose]\n");
+                         "Usage: mendoza_shader_precompile [--isa-dir DIR] [--cache-dir DIR] [--lib-dir DIR] [--threads N] [--o3] [--bake-pso] [--audit-3d] [--verbose]\n");
             return 0;
         }
     }
@@ -1139,6 +1281,157 @@ int main(int argc, char** argv) {
                   current_lifter_abi_hash_for_profile("cs_6_6"));
 
     const auto all_blobs = IsaCache::enumerate_blobs(isa_dir);
+
+    if (audit_3d) {
+        struct KeyBlobSpec {
+            const char* label;
+            IsaStageKind stage;
+            uint64_t hash;
+        };
+        static const KeyBlobSpec kKeyBlobs[] = {
+            { "Depth op=45 (pso=0xBBA661076A102811) MS", IsaStageKind::Mesh,   0xf53e81fca79f6b15ULL },
+            { "GBuf0 op=723 (pso=0xF74B4580BF018A5F) MS", IsaStageKind::Mesh,  0xe805d903c71d5dc3ULL },
+            { "GBuf0 op=723 (pso=0xF74B4580BF018A5F) PS", IsaStageKind::Pixel, 0xebba9532adcf8deaULL },
+            { "GBuf0 op=766 MS",                          IsaStageKind::Mesh,  0xc2c869457130551aULL },
+            { "GBuf0 op=796 MS",                          IsaStageKind::Mesh,  0xaa5d79faa9143dd1ULL },
+            { "TDR f=6311 (pso=0x4A444A01A5C399FD) VS",   IsaStageKind::Vertex,0x46320bca0ea9b751ULL },
+            { "TDR f=6311 (pso=0x4A444A01A5C399FD) PS",   IsaStageKind::Pixel, 0xe220e9e1f4cb4519ULL },
+            { "UI rayas (pso=0x6EEC6A480BC68FEB) PS",     IsaStageKind::Pixel, 0x8a9328353d388e99ULL },
+        };
+
+        std::unordered_map<std::string, uint64_t> global_fb;
+        std::unordered_map<std::string, uint64_t> stage_fb[4]; // 0=MS, 1=PS, 2=VS, 3=CS
+        uint64_t stage_blobs[4]{}, stage_insts[4]{}, stage_dec_unk[4]{}, stage_ir_unk[4]{};
+        uint64_t total_blobs = 0, decode_fail = 0, cfg_fail = 0, ir_fail = 0;
+
+        auto stage_slot = [](IsaStageKind k) -> int {
+            switch (k) {
+                case IsaStageKind::Mesh:    return 0;
+                case IsaStageKind::Pixel:   return 1;
+                case IsaStageKind::Vertex:  return 2;
+                case IsaStageKind::Compute: return 3;
+                default:                    return -1;
+            }
+        };
+        static const char* kStageNames[4] = { "MS", "PS", "VS", "CS" };
+
+        auto print_sorted_map = [](const std::unordered_map<std::string, uint64_t>& m, size_t max_rows) {
+            std::vector<std::pair<std::string, uint64_t>> rows(m.begin(), m.end());
+            std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) {
+                if (a.second != b.second) return a.second > b.second;
+                return a.first < b.first;
+            });
+            if (rows.empty()) {
+                std::printf("  (none)\n");
+                return;
+            }
+            const size_t n = (std::min)(rows.size(), max_rows);
+            for (size_t i = 0; i < n; ++i) {
+                std::printf("  %8llu  %s\n", static_cast<unsigned long long>(rows[i].second), rows[i].first.c_str());
+            }
+            if (rows.size() > max_rows) {
+                std::printf("  ... (%zu more entries)\n", rows.size() - max_rows);
+            }
+        };
+
+        std::printf("=== MENDOZA --audit-3d STATIC LIFTER AUDIT ===\n");
+        std::printf("ISA dir: %s | Blobs found: %zu | ABI: %s\n\n",
+                    isa_dir.string().c_str(), all_blobs.size(), abi_buf);
+        std::printf("--- KEY BLOBS ---\n");
+
+        for (const auto& b : all_blobs) {
+            const int sidx = stage_slot(b.stage);
+            if (sidx < 0) continue;
+            ++total_blobs;
+            ++stage_blobs[sidx];
+
+            std::vector<uint8_t> raw;
+            if (!IsaCache::load_stage_blob(b.file_path, raw) || raw.size() < 4u) {
+                ++decode_fail;
+                continue;
+            }
+            XboxShaderStageInfo si{};
+            si.stage          = to_shader_stage(b.stage);
+            si.code_ptr       = raw.data();
+            si.code_size      = raw.size();
+            si.prologue_bytes = detect_xbox_shader_prologue(raw.data(), raw.size());
+
+            Rdna2DecodedProgram dec{};
+            if (!decode_rdna2_shader(si, dec)) {
+                ++decode_fail;
+                continue;
+            }
+            stage_insts[sidx] += dec.instructions.size();
+            stage_dec_unk[sidx] += dec.unknown_opcodes;
+
+            std::unordered_map<std::string, uint64_t> local_fb;
+            for (const auto& di : dec.instructions) {
+                if (di.encoding == Rdna2Encoding::Unknown) {
+                    char ubuf[64]{};
+                    std::snprintf(ubuf, sizeof(ubuf), "DECODER_UNK:0x%08X", di.raw_words[0]);
+                    ++local_fb[ubuf];
+                }
+            }
+
+            Rdna2Cfg cfg{};
+            if (!build_rdna2_cfg(dec, cfg)) {
+                ++cfg_fail;
+                continue;
+            }
+            IrProgram ir{};
+            if (!build_rdna2_ir(dec, cfg, ir, &local_fb)) {
+                ++ir_fail;
+                continue;
+            }
+            stage_ir_unk[sidx] += ir.unknown_inst_count;
+
+            for (const auto& kv : local_fb) {
+                global_fb[kv.first] += kv.second;
+                stage_fb[sidx][kv.first] += kv.second;
+            }
+
+            for (const auto& kb : kKeyBlobs) {
+                if (kb.stage == b.stage && kb.hash == b.hash) {
+                    uint64_t fb_sum = 0;
+                    for (const auto& kv : local_fb) fb_sum += kv.second;
+                    std::printf("[KEY] %s | %s (%zu B) | insts=%zu dec_unk=%u ir_unk=%u fb_total=%llu | ms_thr=%u verts=%u prims=%u\n",
+                                kb.label, b.file_path.filename().string().c_str(), raw.size(),
+                                dec.instructions.size(), dec.unknown_opcodes, ir.unknown_inst_count,
+                                static_cast<unsigned long long>(fb_sum),
+                                ir.ms_threads_x, ir.ms_max_verts, ir.ms_max_prims);
+                    print_sorted_map(local_fb, 40u);
+                }
+            }
+        }
+
+        std::printf("\n--- CORPUS SUMMARY ---\n");
+        std::printf("Total blobs=%llu | decode_fail=%llu | cfg_fail=%llu | ir_fail=%llu\n",
+                    static_cast<unsigned long long>(total_blobs),
+                    static_cast<unsigned long long>(decode_fail),
+                    static_cast<unsigned long long>(cfg_fail),
+                    static_cast<unsigned long long>(ir_fail));
+        for (int s = 0; s < 4; ++s) {
+            uint64_t fb_sum = 0;
+            for (const auto& kv : stage_fb[s]) fb_sum += kv.second;
+            std::printf("  Stage %-2s: blobs=%4llu insts=%7llu dec_unk=%4llu ir_unk=%4llu fb_total=%6llu distinct_fb=%zu\n",
+                        kStageNames[s],
+                        static_cast<unsigned long long>(stage_blobs[s]),
+                        static_cast<unsigned long long>(stage_insts[s]),
+                        static_cast<unsigned long long>(stage_dec_unk[s]),
+                        static_cast<unsigned long long>(stage_ir_unk[s]),
+                        static_cast<unsigned long long>(fb_sum),
+                        stage_fb[s].size());
+        }
+
+        std::printf("\n--- GLOBAL FALLBACK / UNKNOWN OPCODES (SORTED BY FREQUENCY) ---\n");
+        print_sorted_map(global_fb, 120u);
+        for (int s = 0; s < 4; ++s) {
+            std::printf("\n--- STAGE %s FALLBACK / UNKNOWN OPCODES ---\n", kStageNames[s]);
+            print_sorted_map(stage_fb[s], 60u);
+        }
+        std::fflush(stdout);
+        return 0;
+    }
 
     // Fast path: empty isa_cache -> exit immediately (< 0.05 s) without loading DXC.
     if (all_blobs.empty()) {
