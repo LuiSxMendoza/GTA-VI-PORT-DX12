@@ -111,7 +111,10 @@ uint64_t dx12_slot70_persist_evict_epoch();
 /// If a raw AMD GFX10 T#/V# descriptor, resolves it to a dynamic slot and writes magic_kind + heap_idx.
 /// If out_keep_refs is provided, appends AddRef'd backing ID3D12Resource* pointers to keep them alive
 /// until the command list fence completes.
+/// If out_uav_vas is provided, appends base/guest VAs of resolved buffer UAVs so the caller can
+/// transition them to D3D12_RESOURCE_STATE_UNORDERED_ACCESS and preserve gpu_written tracking.
 bool resolve_guest_desc32_inplace(uint32_t dwords[8], bool is_sampler,
-                                  std::vector<ID3D12Resource*>* out_keep_refs = nullptr);
+                                  std::vector<ID3D12Resource*>* out_keep_refs = nullptr,
+                                  std::vector<uint64_t>* out_uav_vas = nullptr);
 
 } // namespace mendoza::gpu

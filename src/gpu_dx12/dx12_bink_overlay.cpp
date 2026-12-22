@@ -1666,6 +1666,11 @@ void Dx12BinkOverlay::perform_graceful_shutdown_and_exit() {
     if (auto lg = spdlog::default_logger()) {
         lg->flush();
     }
+    if (mendoza::gpu::Dx12PipelineManager::instance().wants_fast_exit()) {
+        spdlog::shutdown();
+        std::fflush(nullptr);
+        TerminateProcess(GetCurrentProcess(), 0);
+    }
     ExitProcess(0);
 }
 

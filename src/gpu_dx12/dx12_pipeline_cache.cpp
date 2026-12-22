@@ -79,6 +79,22 @@ using pso_shared::MeshPsoStream;
 
 } // namespace
 
+void Dx12PipelineManager::unmap_pipeline_library_locked() {
+    if (library_map_view_) {
+        UnmapViewOfFile(library_map_view_);
+        library_map_view_ = nullptr;
+    }
+    library_map_size_ = 0;
+    if (library_map_) {
+        CloseHandle(library_map_);
+        library_map_ = nullptr;
+    }
+    if (library_file_ != INVALID_HANDLE_VALUE) {
+        CloseHandle(library_file_);
+        library_file_ = INVALID_HANDLE_VALUE;
+    }
+}
+
 bool Dx12PipelineManager::load_pipeline_library() {
     const auto& ctx = Dx12ContextManager::instance().ctx();
     if (!ctx.device) return false;
@@ -103,22 +119,37 @@ bool Dx12PipelineManager::load_pipeline_library() {
                          static_cast<double>(sz) / (1024.0 * 1024.0));
         }
         if (!ec && sz > 0 && sz <= kMaxPipelineLibraryBytes) {
-            std::ifstream ifs(library_path_, std::ios::binary);
-            if (ifs) {
-                library_blob_.resize(static_cast<size_t>(sz));
-                if (ifs.read(reinterpret_cast<char*>(library_blob_.data()),
-                             static_cast<std::streamsize>(sz))) {
-                    HRESULT hr = ctx.device->CreatePipelineLibrary(
-                        library_blob_.data(), library_blob_.size(), IID_PPV_ARGS(&pipeline_lib_));
-                    if (SUCCEEDED(hr) && pipeline_lib_) {
-                        library_loaded_ = true;
-                        spdlog::info("[Dx12Pipeline] Loaded ID3D12PipelineLibrary1 ({:.1f} KB, abi=0x{:08X}) from {}",
-                                     static_cast<double>(sz) / 1024.0, expected_abi, library_path_.string());
-                        return true;
+            unmap_pipeline_library_locked();
+            HANDLE hFile = CreateFileW(
+                library_path_.c_str(), GENERIC_READ,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (hFile != INVALID_HANDLE_VALUE) {
+                HANDLE hMap = CreateFileMappingW(hFile, nullptr, PAGE_READONLY, 0, 0, nullptr);
+                if (hMap) {
+                    const void* view = MapViewOfFile(hMap, FILE_MAP_READ, 0, 0, 0);
+                    if (view) {
+                        library_file_ = hFile;
+                        library_map_ = hMap;
+                        library_map_view_ = static_cast<const uint8_t*>(view);
+                        library_map_size_ = static_cast<size_t>(sz);
+                        HRESULT hr = ctx.device->CreatePipelineLibrary(
+                            library_map_view_, library_map_size_, IID_PPV_ARGS(&pipeline_lib_));
+                        if (SUCCEEDED(hr) && pipeline_lib_) {
+                            library_loaded_ = true;
+                            spdlog::info("[Dx12Pipeline] Loaded ID3D12PipelineLibrary1 ({:.1f} KB, abi=0x{:08X}, mapped-ro) from {}",
+                                         static_cast<double>(sz) / 1024.0, expected_abi, library_path_.string());
+                            return true;
+                        }
+                        spdlog::info("[Dx12Pipeline] Pipeline library cache invalidated (hr=0x{:08X}); recreating fresh library",
+                                     static_cast<uint32_t>(hr));
+                        unmap_pipeline_library_locked();
+                    } else {
+                        CloseHandle(hMap);
+                        CloseHandle(hFile);
                     }
-                    spdlog::info("[Dx12Pipeline] Pipeline library cache invalidated (hr=0x{:08X}); recreating fresh library",
-                                 static_cast<uint32_t>(hr));
-                    library_blob_.clear();
+                } else {
+                    CloseHandle(hFile);
                 }
             }
         }
@@ -272,6 +303,7 @@ void Dx12PipelineManager::save_pipeline_library() {
     std::filesystem::path manifest_path;
     std::filesystem::path variants_path;
     uint64_t stores_snapshot = 0;
+    bool released_for_replace = false;
     {
         std::lock_guard lk(lib_mtx_);
         if (!pipeline_lib_ || !library_dirty_) return;
@@ -285,13 +317,18 @@ void Dx12PipelineManager::save_pipeline_library() {
             return;
         }
 
+        const auto ser_t0 = std::chrono::steady_clock::now();
         out.resize(needed);
         const HRESULT hr = pipeline_lib_->Serialize(out.data(), out.size());
+        const auto ser_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - ser_t0).count();
         if (FAILED(hr)) {
-            spdlog::warn("[Dx12Pipeline] ID3D12PipelineLibrary1::Serialize failed: 0x{:08X}",
-                         static_cast<uint32_t>(hr));
+            spdlog::warn("[Dx12Pipeline] ID3D12PipelineLibrary1::Serialize failed: 0x{:08X} ({} ms)",
+                         static_cast<uint32_t>(hr), ser_ms);
             return;
         }
+        spdlog::info("[Dx12Pipeline] Serialized ID3D12PipelineLibrary1 ({:.1f} MB) in {} ms",
+                     static_cast<double>(needed) / (1024.0 * 1024.0), ser_ms);
         library_dirty_ = false;
         dirty_stores_pending_.store(0, std::memory_order_relaxed);
         async_flush_requested_.store(false, std::memory_order_relaxed);
@@ -301,13 +338,61 @@ void Dx12PipelineManager::save_pipeline_library() {
         manifest_path = manifest_path_;
         variants_path = runtime_variants_path_;
         stores_snapshot = library_stores_.load(std::memory_order_relaxed);
+        if (library_map_view_) {
+            // Release mapped view and library object before MoveFileExW replaces lib_path on Windows.
+            pipeline_lib_->Release();
+            pipeline_lib_ = nullptr;
+            unmap_pipeline_library_locked();
+            released_for_replace = true;
+        }
     }
 
     const size_t saved_bytes = out.size();
     DWORD write_err = ERROR_SUCCESS;
+    const auto wr_t0 = std::chrono::steady_clock::now();
     const bool lib_saved = pso_shared::atomic_write_file_w(lib_path, out.data(), saved_bytes, &write_err);
+    const auto wr_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - wr_t0).count();
+    spdlog::info("[Dx12Pipeline] Atomic write ID3D12PipelineLibrary1 ({:.1f} MB, ok={}, err={}) in {} ms",
+                 static_cast<double>(saved_bytes) / (1024.0 * 1024.0), lib_saved ? 1 : 0, write_err, wr_ms);
     out.clear();
     out.shrink_to_fit();
+    if (released_for_replace && !fast_exit_after_shutdown_.load(std::memory_order_acquire) && ctx.device) {
+        std::lock_guard lk(lib_mtx_);
+        if (!pipeline_lib_) {
+            HANDLE hFile = CreateFileW(
+                lib_path.c_str(), GENERIC_READ,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (hFile != INVALID_HANDLE_VALUE) {
+                HANDLE hMap = CreateFileMappingW(hFile, nullptr, PAGE_READONLY, 0, 0, nullptr);
+                if (hMap) {
+                    const void* view = MapViewOfFile(hMap, FILE_MAP_READ, 0, 0, 0);
+                    if (view) {
+                        library_file_ = hFile;
+                        library_map_ = hMap;
+                        library_map_view_ = static_cast<const uint8_t*>(view);
+                        library_map_size_ = saved_bytes;
+                        if (FAILED(ctx.device->CreatePipelineLibrary(
+                                library_map_view_, library_map_size_, IID_PPV_ARGS(&pipeline_lib_)))) {
+                            pipeline_lib_ = nullptr;
+                            unmap_pipeline_library_locked();
+                        }
+                    } else {
+                        CloseHandle(hMap);
+                        CloseHandle(hFile);
+                    }
+                } else {
+                    CloseHandle(hFile);
+                }
+            }
+            if (!pipeline_lib_) {
+                if (FAILED(ctx.device->CreatePipelineLibrary(nullptr, 0, IID_PPV_ARGS(&pipeline_lib_)))) {
+                    pipeline_lib_ = nullptr;
+                }
+            }
+        }
+    }
     if (lib_saved) {
         char abuf[16]{};
         char abuf_ms[16]{};

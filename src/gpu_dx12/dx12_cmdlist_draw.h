@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <mutex>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace mendoza::gpu {
@@ -232,6 +233,7 @@ private:
         bool                      from_upload_ring = false;
         uint32_t                  first_dw         = 0;
         uint32_t                  mid_dw           = 0;
+        std::vector<uint64_t>     uav_vas;
     };
     struct FrameUploadedVbRange {
         uint64_t                  va            = 0;
@@ -292,6 +294,7 @@ private:
     std::array<ID3D12CommandAllocator*, kSlotsInFlight> allocators_{};
     std::array<uint64_t, kSlotsInFlight>                slot_fences_{};
     std::array<std::vector<ID3D12Resource*>, kSlotsInFlight> slot_refs_{};
+    std::array<std::unordered_set<ID3D12Resource*>, kSlotsInFlight> slot_ref_sets_{};
 
     ID3D12GraphicsCommandList*  cmd_list_       = nullptr;
     ID3D12GraphicsCommandList6* cmd_list6_      = nullptr;

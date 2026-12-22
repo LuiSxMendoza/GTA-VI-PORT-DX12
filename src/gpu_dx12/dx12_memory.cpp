@@ -22,7 +22,7 @@ namespace {
 
 constexpr uint64_t kDefaultSlabBytes     = 64ULL * 1024ULL * 1024ULL; // 64 MiB
 constexpr uint64_t kMaxSlabResourceBytes = 32ULL * 1024ULL * 1024ULL; // >32 MiB uses committed
-constexpr uint64_t kMaxDefaultSlabCount  = 8ULL;                      // up to 512 MiB pooled slabs (leaves headroom for RAM-reactive committed eviction)
+constexpr uint64_t kMaxDefaultSlabCount  = 4ULL;                      // up to 256 MiB pooled slabs (leaves headroom for RAM-reactive committed eviction)
 constexpr uint64_t kBudgetCheckInterval  = 15ULL;                     // check every 15 frames
 constexpr uint64_t kLruColdFrameAge      = 120ULL;                    // >120 frames without use
 

@@ -178,7 +178,7 @@ void Dx12ResourceTracker::unindex_pages_locked(uint64_t base_va, uint64_t size_b
 void Dx12ResourceTracker::sync_dirty_sets_locked(uint64_t va, const TrackedEntry& e) {
     const bool is_dirty_promoted =
         (e.native_res != nullptr) &&
-        ((e.state_flags & kDx12ResFlagDirtyCpuWrite) != 0u) &&
+        ((e.state_flags & (kDx12ResFlagDirtyCpuWrite | kDx12ResFlagDirtyCpuSubRanges)) != 0u) &&
         ((e.state_flags & (kDx12ResFlagRenderTarget | kDx12ResFlagDepthStencil)) == 0u);
     if (is_dirty_promoted) {
         dirty_promoted_vas_.insert(va);
@@ -589,7 +589,8 @@ void Dx12ResourceTracker::clear_dirty_flag(uint64_t base_va) {
     if (base_va == 0) return;
     std::unique_lock lk(map_mtx_);
     if (auto it = by_va_.find(base_va); it != by_va_.end()) {
-        it->second.state_flags &= ~kDx12ResFlagDirtyCpuWrite;
+        it->second.state_flags &= ~(kDx12ResFlagDirtyCpuWrite | kDx12ResFlagDirtyCpuSubRanges);
+        it->second.dirty_cpu_ranges.clear();
         it->second.last_used_frame = latest_frame_.load(std::memory_order_relaxed);
         sync_dirty_sets_locked(base_va, it->second);
     }
@@ -641,19 +642,115 @@ size_t Dx12ResourceTracker::collect_dirty_promoted_vas(std::vector<uint64_t>& ou
         if (it == by_va_.end()) continue;
         const auto& entry = it->second;
         if (!entry.native_res) continue;
-        if ((entry.state_flags & kDx12ResFlagDirtyCpuWrite) == 0) continue;
+        const bool has_full_dirty = (entry.state_flags & kDx12ResFlagDirtyCpuWrite) != 0;
+        const bool has_sub_dirty  = (entry.state_flags & kDx12ResFlagDirtyCpuSubRanges) != 0 &&
+                                    !entry.dirty_cpu_ranges.empty();
+        if (!has_full_dirty && !has_sub_dirty) continue;
         if ((entry.state_flags & (kDx12ResFlagRenderTarget | kDx12ResFlagDepthStencil)) != 0) continue;
         const bool is_buf = (entry.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER);
         if (is_buf != want_buffers) continue;
         if (is_buf &&
             (entry.desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0 &&
-            (entry.state_flags & kDx12ResFlagGpuWritten) != 0) {
+            (entry.state_flags & kDx12ResFlagGpuWritten) != 0 &&
+            !has_sub_dirty) {
             continue;
         }
         out_vas.push_back(va);
         if (out_vas.size() >= max_count) break;
     }
     return out_vas.size();
+}
+
+namespace {
+constexpr uint64_t kDirtySubRangeMergeGap = 4096ULL;
+constexpr size_t   kMaxDirtySubRanges     = 64u;
+
+void add_coalesced_dirty_range(std::vector<Dx12DirtyByteRange>& ranges, uint64_t off, uint64_t sz) {
+    if (sz == 0ULL) return;
+    const uint64_t start = off;
+    const uint64_t end   = (UINT64_MAX - off < sz) ? UINT64_MAX : (off + sz);
+
+    size_t i = 0;
+    while (i < ranges.size() &&
+           (ranges[i].offset + ranges[i].size + kDirtySubRangeMergeGap) < start) {
+        ++i;
+    }
+    uint64_t merged_start = start;
+    uint64_t merged_end   = end;
+    size_t j = i;
+    while (j < ranges.size() &&
+           ranges[j].offset <= ((UINT64_MAX - kDirtySubRangeMergeGap < merged_end) ? UINT64_MAX : (merged_end + kDirtySubRangeMergeGap))) {
+        const uint64_t r_start = ranges[j].offset;
+        const uint64_t r_end   = (UINT64_MAX - r_start < ranges[j].size) ? UINT64_MAX : (r_start + ranges[j].size);
+        if (r_start < merged_start) merged_start = r_start;
+        if (r_end > merged_end) merged_end = r_end;
+        ++j;
+    }
+    const Dx12DirtyByteRange merged{merged_start, merged_end - merged_start};
+    if (i == j) {
+        ranges.insert(ranges.begin() + static_cast<ptrdiff_t>(i), merged);
+    } else {
+        ranges[i] = merged;
+        if (j > i + 1u) {
+            ranges.erase(ranges.begin() + static_cast<ptrdiff_t>(i + 1u),
+                         ranges.begin() + static_cast<ptrdiff_t>(j));
+        }
+    }
+    while (ranges.size() > kMaxDirtySubRanges) {
+        // Merge the two ranges with the smallest gap to keep memory bounded without dropping CPU writes.
+        size_t best_idx = 0;
+        uint64_t best_gap = UINT64_MAX;
+        for (size_t k = 0; k + 1u < ranges.size(); ++k) {
+            const uint64_t a_end = ranges[k].offset + ranges[k].size;
+            const uint64_t b_st  = ranges[k + 1u].offset;
+            const uint64_t gap   = (b_st > a_end) ? (b_st - a_end) : 0ULL;
+            if (gap < best_gap) {
+                best_gap = gap;
+                best_idx = k;
+            }
+        }
+        const uint64_t a_st  = ranges[best_idx].offset;
+        const uint64_t b_end = ranges[best_idx + 1u].offset + ranges[best_idx + 1u].size;
+        const uint64_t a_end = a_st + ranges[best_idx].size;
+        const uint64_t new_end = (b_end > a_end) ? b_end : a_end;
+        ranges[best_idx].size = new_end - a_st;
+        ranges.erase(ranges.begin() + static_cast<ptrdiff_t>(best_idx + 1u));
+    }
+}
+} // namespace
+
+size_t Dx12ResourceTracker::take_dirty_cpu_ranges(uint64_t base_va,
+                                                  std::vector<Dx12DirtyByteRange>& out_ranges) {
+    out_ranges.clear();
+    if (base_va == 0) return 0;
+    std::unique_lock lk(map_mtx_);
+    if (auto it = by_va_.find(base_va); it != by_va_.end()) {
+        if (!it->second.dirty_cpu_ranges.empty()) {
+            out_ranges.swap(it->second.dirty_cpu_ranges);
+        }
+        it->second.state_flags &= ~kDx12ResFlagDirtyCpuSubRanges;
+        it->second.last_used_frame = latest_frame_.load(std::memory_order_relaxed);
+        sync_dirty_sets_locked(base_va, it->second);
+    }
+    return out_ranges.size();
+}
+
+void Dx12ResourceTracker::restore_dirty_cpu_ranges(uint64_t base_va,
+                                                   const std::vector<Dx12DirtyByteRange>& ranges) {
+    if (base_va == 0 || ranges.empty()) return;
+    std::unique_lock lk(map_mtx_);
+    if (auto it = by_va_.find(base_va); it != by_va_.end() && it->second.native_res) {
+        for (const auto& r : ranges) {
+            if (r.offset < it->second.size_bytes && r.size > 0ULL) {
+                const uint64_t clamped_sz = (std::min<uint64_t>)(r.size, it->second.size_bytes - r.offset);
+                add_coalesced_dirty_range(it->second.dirty_cpu_ranges, r.offset, clamped_sz);
+            }
+        }
+        if (!it->second.dirty_cpu_ranges.empty()) {
+            it->second.state_flags |= kDx12ResFlagDirtyCpuSubRanges;
+            sync_dirty_sets_locked(base_va, it->second);
+        }
+    }
 }
 
 void Dx12ResourceTracker::begin_host_unmap(uint64_t va, uint64_t size_bytes) {
@@ -697,8 +794,9 @@ void Dx12ResourceTracker::evict_host_imported_buffers_sync(uint64_t va, uint64_t
                     evicted_vram += e.native_vram_bytes;
                     e.native_res = nullptr;
                     e.native_vram_bytes = 0;
-                    e.state_flags &= ~(kDx12ResFlagPromotedDefault | kDx12ResFlagGpuWritten);
+                    e.state_flags &= ~(kDx12ResFlagPromotedDefault | kDx12ResFlagGpuWritten | kDx12ResFlagDirtyCpuSubRanges);
                     e.state_flags |= kDx12ResFlagEvicted;
+                    e.dirty_cpu_ranges.clear();
                     sync_dirty_sets_locked(e.base_va, e);
                 }
             }
@@ -819,15 +917,20 @@ void Dx12ResourceTracker::notify_range_cpu_write(uint64_t va, uint64_t size_byte
         while (it != by_va_.end() && it->first < end) {
             auto& e = it->second;
             if (ranges_overlap(e.base_va, e.base_va + e.size_bytes, r_va, end)) {
-                const bool skip_uav_gpu_buf =
+                const bool is_gpu_written_uav_buf =
                     (e.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) &&
                     ((e.desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0) &&
                     ((e.state_flags & kDx12ResFlagGpuWritten) != 0);
-                if (skip_uav_gpu_buf) {
-                    static std::atomic<uint32_t> s_tdi_skip_cpu_uav{0};
-                    if (s_tdi_skip_cpu_uav.fetch_add(1u, std::memory_order_relaxed) < 16u) {
-                        spdlog::info("[TEMP-DIAG-IND] CPU_WRITE_SKIP_GPU_UAV f={} base=0x{:X} sz={} w_va=0x{:X} w_sz={}",
-                                     cur_frame, e.base_va, e.size_bytes, r_va, r_size);
+                if (is_gpu_written_uav_buf) {
+                    const uint64_t e_end = e.base_va + e.size_bytes;
+                    const uint64_t ov_start = (r_va > e.base_va) ? r_va : e.base_va;
+                    const uint64_t ov_end = (end < e_end) ? end : e_end;
+                    if (ov_end > ov_start) {
+                        add_coalesced_dirty_range(e.dirty_cpu_ranges, ov_start - e.base_va, ov_end - ov_start);
+                        e.state_flags |= kDx12ResFlagDirtyCpuSubRanges;
+                        e.last_used_frame = cur_frame;
+                        sync_dirty_sets_locked(e.base_va, e);
+                        touched = true;
                     }
                     ++it;
                     continue;
@@ -917,8 +1020,9 @@ uint64_t Dx12ResourceTracker::evict_cold_resources_lru(uint64_t current_frame,
             reclaimed += it->second.native_vram_bytes;
             it->second.native_res = nullptr;
             it->second.native_vram_bytes = 0;
-            it->second.state_flags &= ~(kDx12ResFlagPromotedDefault | kDx12ResFlagGpuWritten);
+            it->second.state_flags &= ~(kDx12ResFlagPromotedDefault | kDx12ResFlagGpuWritten | kDx12ResFlagDirtyCpuSubRanges);
             it->second.state_flags |= kDx12ResFlagEvicted;
+            it->second.dirty_cpu_ranges.clear();
             sync_dirty_sets_locked(it->second.base_va, it->second);
         }
     }

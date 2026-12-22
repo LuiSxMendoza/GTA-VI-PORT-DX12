@@ -32,12 +32,13 @@ extern bool try_lookup_alias_gpu_buf_srv(uint64_t readable_va, ID3D12Resource** 
 namespace {
 
 struct CachedRawDescEntry {
-    uint32_t        slot    = 0u; // 0 => cached negative reject for this frame
-    GuestDescKind   kind    = GuestDescKind::Null;
-    uint32_t        w2      = 0u; // total_bytes (RawBuf)
-    uint32_t        w3      = 0u; // explicit stride tag (RawBuf)
-    bool            has_res = false;
-    ID3D12Resource* res     = nullptr; // AddRef owned ONLY in g_raw_desc_frame_cache; always nullptr in TLS
+    uint32_t        slot        = 0u; // 0 => cached negative reject for this frame
+    GuestDescKind   kind        = GuestDescKind::Null;
+    uint32_t        w2          = 0u; // total_bytes (RawBuf / Uav)
+    uint32_t        w3          = 0u; // explicit stride tag (RawBuf / Uav)
+    bool            has_res     = false;
+    ID3D12Resource* res         = nullptr; // AddRef owned ONLY in g_raw_desc_frame_cache; always nullptr in TLS
+    uint64_t        uav_base_va = 0ULL;    // base VA of resolved buffer UAV (for state transition on cache hits)
 };
 
 CachedRawDescEntry strip_raw_entry_for_tls(CachedRawDescEntry e) noexcept {
@@ -312,6 +313,7 @@ bool try_replace_incompatible_texture_va(uint64_t gpu_va, DXGI_FORMAT view_fmt,
 }
 
 constexpr uint64_t kSlot70MaxPromoteBytes     = 128ULL * 1024ULL * 1024ULL;
+constexpr uint64_t kSlot70MaxUavPromoteBytes  = 256ULL * 1024ULL * 1024ULL;
 constexpr uint64_t kSlot70SoftVramCapBytes    = 4096ULL * 1024ULL * 1024ULL;
 
 struct PersistTexCacheEntry {
@@ -421,7 +423,8 @@ GuestDescKind alloc_or_reuse_persist_tex_slot(Dx12DescriptorManager& dm,
 }
 
 ID3D12Resource* try_acquire_existing_native(uint64_t gpu_va, uint64_t* out_offset = nullptr,
-                                            bool allow_promote = true, uint64_t* out_base_va = nullptr) {
+                                            bool allow_promote = true, uint64_t* out_base_va = nullptr,
+                                            bool allow_uav_large_promote = false) {
     if (out_offset) *out_offset = 0;
     if (out_base_va) *out_base_va = 0;
     if (gpu_va == 0) return nullptr;
@@ -432,9 +435,14 @@ ID3D12Resource* try_acquire_existing_native(uint64_t gpu_va, uint64_t* out_offse
     }
     if (out_offset) *out_offset = resolved.offset;
     if (out_base_va) *out_base_va = resolved.base_va;
+    const bool is_uav_buf =
+        (resolved.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) &&
+        ((resolved.desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0);
+    const uint64_t max_promote_bytes =
+        (allow_uav_large_promote && is_uav_buf) ? kSlot70MaxUavPromoteBytes : kSlot70MaxPromoteBytes;
     bool can_promote = allow_promote &&
                        resolved.size_bytes > 0 &&
-                       resolved.size_bytes <= kSlot70MaxPromoteBytes;
+                       resolved.size_bytes <= max_promote_bytes;
     if (can_promote && !resolved.native_res) {
         {
             std::lock_guard lk(g_raw_cache_mtx);
@@ -1454,7 +1462,8 @@ uint32_t resolve_guest_desc32_to_heap_idx(const uint32_t raw_dwords[8], bool is_
 }
 
 bool resolve_guest_desc32_inplace(uint32_t dwords[8], bool is_sampler,
-                                  std::vector<ID3D12Resource*>* out_keep_refs) {
+                                  std::vector<ID3D12Resource*>* out_keep_refs,
+                                  std::vector<uint64_t>* out_uav_vas) {
     if (!dwords) return false;
     if (has_valid_guest_desc_magic(dwords[0])) {
         if (dwords[1] != 0u) {
@@ -1473,6 +1482,9 @@ bool resolve_guest_desc32_inplace(uint32_t dwords[8], bool is_sampler,
             if (g_tls_raw_cache.lookup(lazy_hash, tls_hit)) {
                 if (!out_keep_refs || !tls_hit.has_res || tls_hit.slot == 0u) {
                     if (tls_hit.slot == 0u) return false;
+                    if (out_uav_vas && tls_hit.uav_base_va != 0ULL) {
+                        out_uav_vas->push_back(tls_hit.uav_base_va);
+                    }
                     dwords[0] = make_guest_desc_magic(tls_hit.kind);
                     dwords[1] = tls_hit.slot;
                     dwords[2] = tls_hit.w2;
@@ -1487,6 +1499,9 @@ bool resolve_guest_desc32_inplace(uint32_t dwords[8], bool is_sampler,
                 if (out_keep_refs && it->second.res) {
                     it->second.res->AddRef();
                     out_keep_refs->push_back(it->second.res);
+                }
+                if (out_uav_vas && it->second.uav_base_va != 0ULL) {
+                    out_uav_vas->push_back(it->second.uav_base_va);
                 }
                 dwords[0] = make_guest_desc_magic(it->second.kind);
                 dwords[1] = it->second.slot;
@@ -1524,7 +1539,8 @@ bool resolve_guest_desc32_inplace(uint32_t dwords[8], bool is_sampler,
         const bool want_uav = (orig_kind == GuestDescKind::Uav || orig_kind == GuestDescKind::ImgUav);
 
         uint64_t off = 0;
-        ID3D12Resource* native_res = try_acquire_existing_native(gd.gpu_va, &off, true);
+        uint64_t resolved_base_va = 0;
+        ID3D12Resource* native_res = try_acquire_existing_native(gd.gpu_va, &off, true, &resolved_base_va, want_uav);
         if (!native_res && !want_uav && orig_kind == GuestDescKind::Slot70) {
             // Lazy untracked registration if memory was not yet readable or was skipped during Slot70.
             const uint32_t packed_lo = static_cast<uint32_t>(gd.aux_stride_fmt & 0xFFFFFFFFULL);
@@ -1570,7 +1586,15 @@ bool resolve_guest_desc32_inplace(uint32_t dwords[8], bool is_sampler,
                     const bool ok = want_uav
                         ? dm.write_raw_buffer_uav(dyn_slot, native_res, off, 0u)
                         : dm.write_raw_buffer_srv(dyn_slot, native_res, off, 0u);
-                    if (ok) written = want_uav ? GuestDescKind::Uav : GuestDescKind::RawBuf;
+                    if (ok) {
+                        written = want_uav ? GuestDescKind::Uav : GuestDescKind::RawBuf;
+                        if (want_uav && resolved_base_va != 0ULL) {
+                            Dx12ResourceTracker::instance().mark_gpu_written(resolved_base_va);
+                            if (out_uav_vas) {
+                                out_uav_vas->push_back(resolved_base_va);
+                            }
+                        }
+                    }
                     if (written != GuestDescKind::Null) {
                         // Fill w2/w3 exactly like the non-magic RawBuf path (resolve_raw_desc32_cached):
                         // the frozen HLSL emitter derives _bstride from _bdesc.w (bit 31 = explicit stride)
@@ -1639,10 +1663,12 @@ bool resolve_guest_desc32_inplace(uint32_t dwords[8], bool is_sampler,
                 }
             }
             if (written != GuestDescKind::Null) {
-                const uint32_t cache_w2 = (written == GuestDescKind::RawBuf) ? lazy_w2 : 0u;
-                const uint32_t cache_w3 = (written == GuestDescKind::RawBuf) ? lazy_w3 : 0u;
+                const bool is_buf_kind = (written == GuestDescKind::RawBuf || written == GuestDescKind::Uav);
+                const uint32_t cache_w2 = is_buf_kind ? lazy_w2 : 0u;
+                const uint32_t cache_w3 = is_buf_kind ? lazy_w3 : 0u;
+                const uint64_t uav_bva = (want_uav && written == GuestDescKind::Uav) ? resolved_base_va : 0ULL;
                 cache_store_lazy(CachedRawDescEntry{dyn_slot, written, cache_w2, cache_w3,
-                                                    native_res != nullptr, native_res});
+                                                    native_res != nullptr, native_res, uav_bva});
                 dwords[0] = make_guest_desc_magic(written);
                 dwords[1] = dyn_slot;
                 dwords[2] = cache_w2;

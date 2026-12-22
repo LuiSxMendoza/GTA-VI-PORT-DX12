@@ -251,7 +251,7 @@ struct AliasGpuBufEntry {
 constexpr size_t   kMaxAliasGpuBufEntries    = 256u;
 constexpr uint64_t kMinAliasGpuBufBytes      = 64ULL * 1024ULL;
 constexpr uint64_t kMaxAliasGpuBufBytes      = 4ULL * 1024ULL * 1024ULL;
-constexpr uint64_t kMaxAliasGpuTotalBytes    = 384ULL * 1024ULL * 1024ULL;
+constexpr uint64_t kMaxAliasGpuTotalBytes    = 192ULL * 1024ULL * 1024ULL;
 constexpr uint64_t kMaxAliasGpuUploadChunk   = 4ULL * 1024ULL * 1024ULL;
 constexpr uint64_t kMaxAliasGpuUploadFrame   = 256ULL * 1024ULL * 1024ULL;
 
@@ -1103,48 +1103,6 @@ void Dx12CommandExecutor::shutdown() {
     if (depth_copy_srv_heap_) { depth_copy_srv_heap_->Release(); depth_copy_srv_heap_ = nullptr; }
 }
 
-// [TEMP-DIAG-IND] Unique-VA logging and batch ring for DRED correlation
-namespace {
-struct TdiBatchOp {
-    uint32_t kind = 0;
-    uint64_t pso_key = 0;
-    uint32_t gx = 0, gy = 0, gz = 0;
-    uint64_t arg_va = 0;
-};
-struct TdiBatchInfo {
-    uint64_t batch_id = 0;
-    uint64_t fence = 0;
-    uint64_t frame = 0;
-    uint32_t batch_size = 0;
-    uint32_t disp = 0, ind = 0, draw = 0;
-    uint32_t op_count = 0;
-    TdiBatchOp ops[32]{};
-};
-std::mutex g_tdi_mtx;
-uint64_t g_tdi_batch_seq = 0;
-TdiBatchInfo g_tdi_cur_batch{};
-TdiBatchInfo g_tdi_batches[16]{};
-size_t g_tdi_batch_head = 0;
-size_t g_tdi_batch_count = 0;
-uint64_t g_tdi_seen_uav32[16]{}; size_t g_tdi_n_uav32 = 0;
-uint64_t g_tdi_seen_uav_unres[12]{}; size_t g_tdi_n_uav_unres = 0;
-uint64_t g_tdi_seen_uav_dim[8]{}; size_t g_tdi_n_uav_dim = 0;
-uint64_t g_tdi_seen_uav_slot[12]{}; size_t g_tdi_n_uav_slot = 0;
-uint64_t g_tdi_seen_srv32[8]{}; size_t g_tdi_n_srv32 = 0;
-uint64_t g_tdi_seen_srv_dirty[8]{}; size_t g_tdi_n_srv_dirty = 0;
-
-template <size_t N>
-bool tdi_mark_unique(uint64_t (&arr)[N], size_t& cnt, uint64_t key) {
-    std::lock_guard<std::mutex> lk(g_tdi_mtx);
-    for (size_t i = 0; i < cnt; ++i) {
-        if (arr[i] == key) return false;
-    }
-    if (cnt >= N) return false;
-    arr[cnt++] = key;
-    return true;
-}
-} // namespace
-
 void Dx12CommandExecutor::report_device_removed_locked(
     const char* trigger, uint64_t completed_val, uint64_t target_val, HRESULT fallback_hr) {
     static std::atomic<bool> s_exec_dred_dumped{false};
@@ -1178,25 +1136,6 @@ void Dx12CommandExecutor::report_device_removed_locked(
                 static_cast<unsigned long long>(r.cbv_vas[0]), static_cast<unsigned long long>(r.cbv_vas[1]),
                 static_cast<unsigned long long>(r.cbv_vas[2]), static_cast<unsigned long long>(r.cbv_vas[3]),
                 static_cast<unsigned long long>(r.root_srv_va), static_cast<unsigned long long>(r.root_uav_va));
-        }
-    }
-    // [TEMP-DIAG-IND] Dump submitted batch ring and first ops of large batches
-    {
-        std::lock_guard<std::mutex> lk(g_tdi_mtx);
-        const size_t start = (g_tdi_batch_head + 16u - g_tdi_batch_count) % 16u;
-        spdlog::error("[TEMP-DIAG-IND] RecentBatches (count={}):", g_tdi_batch_count);
-        for (size_t i = 0; i < g_tdi_batch_count; ++i) {
-            const auto& bi = g_tdi_batches[(start + i) % 16u];
-            spdlog::error("[TEMP-DIAG-IND]   b={} fence={} f={} sz={} disp={} ind={} draw={} ops_rec={}",
-                          bi.batch_id, bi.fence, bi.frame, bi.batch_size, bi.disp, bi.ind, bi.draw, bi.op_count);
-            if (bi.batch_size >= 500u) {
-                for (uint32_t oi = 0; oi < bi.op_count && oi < 28u; ++oi) {
-                    const auto& bo = bi.ops[oi];
-                    spdlog::error("[TEMP-DIAG-IND]     op[{}] kind={} pso=0x{:016X} g=({},{},{}) arg=0x{:X}",
-                                  oi, bo.kind, static_cast<unsigned long long>(bo.pso_key), bo.gx, bo.gy, bo.gz,
-                                  static_cast<unsigned long long>(bo.arg_va));
-                }
-            }
         }
     }
     Dx12ContextManager::instance().dump_dred_report(reason);
@@ -1240,6 +1179,7 @@ void Dx12CommandExecutor::release_slot_refs_locked(uint32_t slot) {
         if (r) r->Release();
     }
     slot_refs_[slot].clear();
+    slot_ref_sets_[slot].clear();
 }
 
 ID3D12CommandSignature* Dx12CommandExecutor::get_or_create_native_cmd_sig_locked(
@@ -1697,7 +1637,12 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
     };
 
     auto keep_ref = [&](ID3D12Resource* r) {
-        if (r) slot_refs_[slot].push_back(r);
+        if (!r) return;
+        if (slot_ref_sets_[slot].insert(r).second) {
+            slot_refs_[slot].push_back(r);
+        } else {
+            r->Release();
+        }
     };
 
     // Synchronize dirty promoted buffers (CPU -> GPU) via the persistent Upload Ring.
@@ -1726,12 +1671,112 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
                     tracker.clear_dirty_flag(bva);
                     continue;
                 }
-                if (rr.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
-                    (rr.desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0 &&
-                    (rr.state_flags & kDx12ResFlagGpuWritten) != 0) {
-                    std::lock_guard lk(g_dbuf_prog_mtx);
-                    g_dbuf_prog.erase(bva);
-                    tracker.clear_dirty_flag(bva);
+                const bool is_gpu_written_uav =
+                    (rr.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) &&
+                    ((rr.desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0) &&
+                    ((rr.state_flags & kDx12ResFlagGpuWritten) != 0);
+                if (is_gpu_written_uav) {
+                    if ((rr.state_flags & kDx12ResFlagDirtyCpuSubRanges) == 0u) {
+                        std::lock_guard lk(g_dbuf_prog_mtx);
+                        g_dbuf_prog.erase(bva);
+                        tracker.clear_dirty_flag(bva);
+                        continue;
+                    }
+                    std::vector<Dx12DirtyByteRange> sub_ranges;
+                    if (tracker.take_dirty_cpu_ranges(bva, sub_ranges) == 0u) {
+                        continue;
+                    }
+                    if (!rr.guest_res || !rr.guest_res->cpu_ptr) {
+                        tracker.restore_dirty_cpu_ranges(bva, sub_ranges);
+                        continue;
+                    }
+                    ID3D12Resource* nat = tracker.acquire_native_resource(bva, D3D12_RESOURCE_STATE_COMMON, false);
+                    if (!nat) {
+                        tracker.restore_dirty_cpu_ranges(bva, sub_ranges);
+                        continue;
+                    }
+                    const D3D12_RESOURCE_DESC nd = nat->GetDesc();
+                    if (nd.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || nd.Width == 0) {
+                        nat->Release();
+                        tracker.restore_dirty_cpu_ranges(bva, sub_ranges);
+                        continue;
+                    }
+                    bool any_copied = false;
+                    std::vector<Dx12DirtyByteRange> leftover;
+                    const auto prev_st = tracker.get_resource_state(bva);
+                    for (size_t ri = 0; ri < sub_ranges.size(); ++ri) {
+                        const auto& sr = sub_ranges[ri];
+                        if (sr.offset >= nd.Width || sr.size == 0u) continue;
+                        const uint64_t avail_w = nd.Width - sr.offset;
+                        const uint64_t full_sz = (std::min<uint64_t>)(sr.size, avail_w);
+                        const uint64_t rem_bytes = kMaxDirtyBufBytesPerFrame - frame_dbuf_bytes_used_;
+                        if (rem_bytes == 0u) {
+                            leftover.push_back({sr.offset, full_sz});
+                            for (size_t k = ri + 1u; k < sub_ranges.size(); ++k) {
+                                leftover.push_back(sub_ranges[k]);
+                            }
+                            break;
+                        }
+                        uint64_t piece_sz = (std::min<uint64_t>)(full_sz, rem_bytes);
+                        if (piece_sz < full_sz) {
+                            piece_sz &= ~255ULL;
+                            if (piece_sz == 0u) {
+                                leftover.push_back({sr.offset, full_sz});
+                                for (size_t k = ri + 1u; k < sub_ranges.size(); ++k) {
+                                    leftover.push_back(sub_ranges[k]);
+                                }
+                                break;
+                            }
+                        }
+                        const size_t aligned_sz = (static_cast<size_t>(piece_sz) + 255u) & ~size_t(255u);
+                        Dx12UploadSlice slice = mem_mgr.allocate_upload(aligned_sz, 256u);
+                        if (!slice.cpu_ptr || !slice.resource) {
+                            leftover.push_back({sr.offset, full_sz});
+                            for (size_t k = ri + 1u; k < sub_ranges.size(); ++k) {
+                                leftover.push_back(sub_ranges[k]);
+                            }
+                            break;
+                        }
+                        const uint8_t* src_ptr = static_cast<const uint8_t*>(rr.guest_res->cpu_ptr) + sr.offset;
+                        size_t valid_bytes = 0u;
+                        if (com_is_mem_readable(src_ptr, static_cast<size_t>(piece_sz))) {
+                            std::memcpy(slice.cpu_ptr, src_ptr, static_cast<size_t>(piece_sz));
+                            valid_bytes = static_cast<size_t>(piece_sz);
+                        } else {
+                            valid_bytes = com_safe_memcpy_from_guest(slice.cpu_ptr, src_ptr, static_cast<size_t>(piece_sz));
+                        }
+                        if (valid_bytes > 0u) {
+                            if (!any_copied) {
+                                emit_transition(cmd_list_, nat, prev_st, D3D12_RESOURCE_STATE_COPY_DEST);
+                                any_copied = true;
+                            }
+                            cmd_list_->CopyBufferRegion(nat, sr.offset, slice.resource, slice.offset, valid_bytes);
+                            used_upload_ring = true;
+                            frame_dbuf_bytes_used_ += static_cast<uint64_t>(valid_bytes);
+                            ++executed_ops;
+                        }
+                        if (piece_sz < full_sz) {
+                            leftover.push_back({sr.offset + piece_sz, full_sz - piece_sz});
+                            for (size_t k = ri + 1u; k < sub_ranges.size(); ++k) {
+                                leftover.push_back(sub_ranges[k]);
+                            }
+                            break;
+                        }
+                    }
+                    if (any_copied) {
+                        keep_ref(nat);
+                        emit_transition(cmd_list_, nat, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
+                        tracker.set_resource_state(bva, D3D12_RESOURCE_STATE_COMMON);
+                        ++submit_bufs_done;
+                        ++frame_dbufs_used_;
+                    } else {
+                        nat->Release();
+                    }
+                    if (!leftover.empty()) {
+                        tracker.restore_dirty_cpu_ranges(bva, leftover);
+                        break;
+                    }
+                    // Preserve kDx12ResFlagGpuWritten (do not call clear_dirty_flag).
                     continue;
                 }
                 ID3D12Resource* nat = tracker.acquire_native_resource(bva, D3D12_RESOURCE_STATE_COMMON, false);
@@ -1750,15 +1795,6 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
                     tracker.clear_dirty_flag(bva);
                     nat->Release();
                     continue;
-                }
-                if ((nd.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0) {
-                    static std::atomic<uint32_t> s_tdi_dbuf_uav{0};
-                    if (s_tdi_dbuf_uav.fetch_add(1u, std::memory_order_relaxed) < 16u) {
-                        spdlog::info("[TEMP-DIAG-IND] DBUF_UPLOAD_UAV f={} base=0x{:X} copy={} gpu_w={} flags=0x{:X}",
-                                     cur_frame, bva, copy_bytes,
-                                     (rr.state_flags & kDx12ResFlagGpuWritten) ? 1 : 0,
-                                     static_cast<uint32_t>(nd.Flags));
-                    }
                 }
                 const uint64_t rem_bytes = kMaxDirtyBufBytesPerFrame - frame_dbuf_bytes_used_;
                 const bool needs_chunking = (copy_bytes > kMaxDirtyBufPerBufFallback);
@@ -1859,18 +1895,6 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
     uint32_t diag_ind_why_sgpr8 = 0, diag_ind_why_oth = 0, diag_ind_why_nsig = 0;
     uint32_t diag_ind_why_narg = 0, diag_ind_why_ncnt = 0;
     uint32_t diag_ind_cpu_ok = 0, diag_ind_cpu_cnt0 = 0, diag_ind_cpu_unrd = 0, diag_ind_cpu_dim0 = 0;
-    // [TEMP-DIAG-IND] Granular read-only telemetry
-    uint32_t tdi_narg_unres = 0, tdi_narg_nonat = 0, tdi_narg_oob = 0;
-    uint32_t tdi_gpu_draw = 0, tdi_gpu_didx = 0, tdi_gpu_disp = 0, tdi_gpu_mesh = 0;
-    uint32_t tdi_uav_unres = 0, tdi_uav_dim = 0, tdi_uav_32mb = 0, tdi_uav_nonat = 0, tdi_uav_slot = 0;
-    uint32_t tdi_srv_new_prom = 0, tdi_srv_dirty_cpu = 0, tdi_srv_32mb = 0;
-    {
-        std::lock_guard<std::mutex> lk(g_tdi_mtx);
-        g_tdi_cur_batch = TdiBatchInfo{};
-        g_tdi_cur_batch.batch_id = ++g_tdi_batch_seq;
-        g_tdi_cur_batch.frame = cur_frame;
-        g_tdi_cur_batch.batch_size = static_cast<uint32_t>(batch.size());
-    }
     struct ScopedUsAcc {
         bool enabled;
         uint64_t& dst;
@@ -2177,34 +2201,6 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
                      rr.size_bytes <= kMaxPromotedBufferBytes &&
                      (rr.size_bytes <= (32ULL * 1024ULL * 1024ULL) || srv_gpu_written || readable_va != raw_va) &&
                      (rr.size_bytes > cap || readable_va != raw_va));
-                if (b.kind == RecordedRootKind::Srv && tracked && !rr.native_res &&
-                    rr.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
-                    rr.size_bytes > (32ULL * 1024ULL * 1024ULL) &&
-                    (rr.size_bytes > cap || readable_va != raw_va)) {
-                    ++tdi_srv_32mb; // [TEMP-DIAG-IND]
-                    if (tdi_mark_unique(g_tdi_seen_srv32, g_tdi_n_srv32, rr.base_va)) {
-                        spdlog::info("[TEMP-DIAG-IND] SRV_32MB f={} base=0x{:X} sz={} off={} desc_flags=0x{:X} allow_uav={} dirty={} state=0x{:X}",
-                                     cur_frame, rr.base_va, rr.size_bytes, rr.offset,
-                                     static_cast<uint32_t>(rr.desc.Flags),
-                                     (rr.desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) ? 1 : 0,
-                                     (rr.state_flags & kDx12ResFlagDirtyCpuWrite) ? 1 : 0, rr.state_flags);
-                        if (auto lg = spdlog::default_logger()) lg->flush();
-                    }
-                }
-                if (b.kind == RecordedRootKind::Srv && tracked &&
-                    (rr.native_res || want_promote_srv) &&
-                    rr.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
-                    (rr.state_flags & kDx12ResFlagDirtyCpuWrite) != 0) {
-                    ++tdi_srv_dirty_cpu; // [TEMP-DIAG-IND]
-                    if (tdi_mark_unique(g_tdi_seen_srv_dirty, g_tdi_n_srv_dirty, rr.base_va)) {
-                        spdlog::info("[TEMP-DIAG-IND] SRV_DIRTY f={} base=0x{:X} sz={} off={} desc_flags=0x{:X} allow_uav={} has_nat={}",
-                                     cur_frame, rr.base_va, rr.size_bytes, rr.offset,
-                                     static_cast<uint32_t>(rr.desc.Flags),
-                                     (rr.desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) ? 1 : 0,
-                                     rr.native_res ? 1 : 0);
-                        if (auto lg = spdlog::default_logger()) lg->flush();
-                    }
-                }
                 if (b.kind == RecordedRootKind::Srv && tracked &&
                     (rr.native_res || want_promote_srv) &&
                     rr.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
@@ -2236,7 +2232,6 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
                     } else if (nat) {
                         // Newly promoted this draw: dirty flag queued for GPU upload next pass;
                         // read CPU-readable bytes for this first draw so shader never reads zeros.
-                        ++tdi_srv_new_prom; // [TEMP-DIAG-IND]
                         nat->Release();
                     }
                 }
@@ -2463,37 +2458,18 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
                 ++diag_rb;
                 ScopedUsAcc uav_acc(want_diag, diag_uav_us);
                 Dx12ResolvedResource rr{};
-                const bool uav_res = tracker.resolve_va(b.va_or_handle, rr);
+                bool uav_res = tracker.resolve_va(b.va_or_handle, rr);
                 if (!uav_res) {
-                    ++tdi_uav_unres; // [TEMP-DIAG-IND]
-                    if (tdi_mark_unique(g_tdi_seen_uav_unres, g_tdi_n_uav_unres, b.va_or_handle)) {
-                        spdlog::info("[TEMP-DIAG-IND] UAV_UNRES f={} va=0x{:X} reg={} sgpr={}",
-                                     cur_frame, b.va_or_handle, b.shader_reg, b.sgpr_offset);
-                        if (auto lg = spdlog::default_logger()) lg->flush();
+                    const uint64_t uav_alias_va = mendoza::os::resolve_gpu_alias_readable_va(static_cast<uintptr_t>(b.va_or_handle));
+                    if (uav_alias_va != b.va_or_handle) {
+                        uav_res = tracker.resolve_va(uav_alias_va, rr);
                     }
-                } else if (rr.desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
-                    ++tdi_uav_dim; // [TEMP-DIAG-IND]
-                    if (tdi_mark_unique(g_tdi_seen_uav_dim, g_tdi_n_uav_dim, rr.base_va)) {
-                        spdlog::info("[TEMP-DIAG-IND] UAV_DIM f={} va=0x{:X} base=0x{:X} dim={} sz={} desc_flags=0x{:X}",
-                                     cur_frame, b.va_or_handle, rr.base_va, static_cast<int>(rr.desc.Dimension),
-                                     rr.size_bytes, static_cast<uint32_t>(rr.desc.Flags));
-                        if (auto lg = spdlog::default_logger()) lg->flush();
-                    }
-                } else if (rr.size_bytes > kMaxPromotedBufferBytes) {
-                    ++tdi_uav_32mb; // [TEMP-DIAG-IND]
-                    if (tdi_mark_unique(g_tdi_seen_uav32, g_tdi_n_uav32, rr.base_va)) {
-                        spdlog::info("[TEMP-DIAG-IND] UAV_32MB f={} va=0x{:X} base=0x{:X} off={} sz={} desc_flags=0x{:X} allow_uav={} has_cpu={} state=0x{:X}",
-                                     cur_frame, b.va_or_handle, rr.base_va, rr.offset, rr.size_bytes,
-                                     static_cast<uint32_t>(rr.desc.Flags),
-                                     (rr.desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) ? 1 : 0,
-                                     (rr.guest_res && rr.guest_res->cpu_ptr) ? 1 : 0, rr.state_flags);
-                        if (auto lg = spdlog::default_logger()) lg->flush();
-                    }
-                } else {
+                }
+                if (uav_res &&
+                    rr.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
+                    rr.size_bytes <= kMaxPromotedBufferBytes) {
                     ID3D12Resource* nat = tracker.acquire_native_resource(rr.base_va, D3D12_RESOURCE_STATE_COMMON, true);
-                    if (!nat) {
-                        ++tdi_uav_nonat; // [TEMP-DIAG-IND]
-                    } else {
+                    if (nat) {
                         const uint32_t dyn_slot = desc_mgr.alloc_dynamic_slot();
                         const uint64_t avail = (rr.size_bytes > rr.offset) ? (rr.size_bytes - rr.offset) : 0;
                         const uint32_t span = static_cast<uint32_t>((std::min<uint64_t>)(avail, 0x3FFFFFFFULL));
@@ -2513,15 +2489,6 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
                             resolved.heap_slot  = dyn_slot;
                             resolved.gpu_va     = nat->GetGPUVirtualAddress() + rr.offset;
                         } else {
-                            ++tdi_uav_slot; // [TEMP-DIAG-IND]
-                            if (tdi_mark_unique(g_tdi_seen_uav_slot, g_tdi_n_uav_slot, rr.base_va ^ (rr.offset << 1))) {
-                                const D3D12_RESOURCE_DESC nd = nat->GetDesc();
-                                spdlog::info("[TEMP-DIAG-IND] UAV_SLOT f={} va=0x{:X} base=0x{:X} off={} sz={} span={} slot={} nat_w={} nat_dim={} nat_flags=0x{:X} allow_uav={}",
-                                             cur_frame, b.va_or_handle, rr.base_va, rr.offset, rr.size_bytes, span, dyn_slot,
-                                             nd.Width, static_cast<int>(nd.Dimension), static_cast<uint32_t>(nd.Flags),
-                                             (nd.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) ? 1 : 0);
-                                if (auto lg = spdlog::default_logger()) lg->flush();
-                            }
                             nat->Release();
                         }
                     }
@@ -2545,6 +2512,30 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
                     const uint64_t content_key = raw_hash ^ (static_cast<uint64_t>(desc_bytes) * 0x9E3779B97F4A7C15ULL);
                     const uint32_t first_dw = entries[0];
                     const uint32_t mid_dw   = entries[num_dwords / 2u];
+
+                    auto transition_table_uavs = [&](const std::vector<uint64_t>& vas) {
+                        for (uint64_t uav_va : vas) {
+                            ID3D12Resource* unat = tracker.acquire_native_resource(
+                                uav_va, D3D12_RESOURCE_STATE_COMMON, false);
+                            if (unat) {
+                                keep_ref(unat);
+                                {
+                                    std::lock_guard lk(g_dbuf_prog_mtx);
+                                    g_dbuf_prog.erase(uav_va);
+                                }
+                                const auto st = tracker.get_resource_state(uav_va);
+                                if (st != D3D12_RESOURCE_STATE_UNORDERED_ACCESS) {
+                                    emit_transition(cmd_list_, unat, st, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                                    tracker.set_resource_state(uav_va, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                                } else {
+                                    D3D12_RESOURCE_BARRIER uav_b{};
+                                    uav_b.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+                                    uav_b.UAV.pResource = unat;
+                                    cmd_list_->ResourceBarrier(1, &uav_b);
+                                }
+                            }
+                        }
+                    };
 
                     // Fast intra-frame deduplication (by VA or by content hash, immune to +0x20000 ring rotation):
                     // if the exact same table bytes were already patched and uploaded in this frame, reuse slot & GPU VA.
@@ -2570,6 +2561,9 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
                         }
                         if (hit_slot) {
                             ++diag_tbl_hit;
+                            if (!hit_slot->uav_vas.empty()) {
+                                transition_table_uavs(hit_slot->uav_vas);
+                            }
                             resolved.magic_kind = hit_slot->magic_kind;
                             resolved.heap_slot  = hit_slot->heap_slot;
                             resolved.gpu_va     = hit_slot->gpu_va;
@@ -2581,6 +2575,14 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
                     if (!reused_frame_table) {
                         uint32_t cnt_mg = 0, cnt_lazy = 0, cnt_img = 0, cnt_buf = 0;
                         const uint32_t* upload_src = entries;
+                        std::vector<uint64_t> table_uav_vas;
+                        std::vector<ID3D12Resource*> pending_desc_refs;
+                        auto drain_pending_desc_refs = [&]() {
+                            for (ID3D12Resource* r : pending_desc_refs) {
+                                keep_ref(r);
+                            }
+                            pending_desc_refs.clear();
+                        };
 
                         auto patch_table_entry = [&](uint32_t* w, bool& out_active, bool& out_dynamic) {
                             out_active = false;
@@ -2611,9 +2613,10 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
                                     // Keep lazy-repair entries with plausible VA in active_indices so late promotion is picked up
                                     out_active = true;
                                     out_dynamic = true;
-                                    if (resolve_guest_desc32_inplace(w, false, &slot_refs_[slot])) {
+                                    if (resolve_guest_desc32_inplace(w, false, &pending_desc_refs, &table_uav_vas)) {
                                         ++cnt_lazy;
                                     }
+                                    drain_pending_desc_refs();
                                 }
                                 return;
                             }
@@ -2640,8 +2643,11 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
                                        (((q[1] >> 20) & 0x1FFu) != 0u);
                             };
                             bool lo_is_img = false;
-                            if ((maybe_raw_buf4(w) || maybe_raw_img8(w)) &&
-                                resolve_guest_desc32_inplace(w, false, &slot_refs_[slot])) {
+                            const bool lo_resolved =
+                                (maybe_raw_buf4(w) || maybe_raw_img8(w)) &&
+                                resolve_guest_desc32_inplace(w, false, &pending_desc_refs, &table_uav_vas);
+                            drain_pending_desc_refs();
+                            if (lo_resolved) {
                                 out_active = true;
                                 if (w[1] < Dx12DescriptorManager::kPersistentSlotStart) {
                                     out_dynamic = true;
@@ -2676,7 +2682,10 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
                             if (!lo_is_img && !has_valid_guest_desc_magic(w[4])) {
                                 if (maybe_raw_buf4(w + 4)) {
                                     uint32_t tmp[8]{w[4], w[5], w[6], w[7], 0u, 0u, 0u, 0u};
-                                    if (resolve_guest_desc32_inplace(tmp, false, &slot_refs_[slot]) &&
+                                    const bool hi_resolved =
+                                        resolve_guest_desc32_inplace(tmp, false, &pending_desc_refs, &table_uav_vas);
+                                    drain_pending_desc_refs();
+                                    if (hi_resolved &&
                                         ((tmp[0] & 0xFu) == static_cast<uint32_t>(GuestDescKind::RawBuf))) {
                                         w[4] = tmp[0];
                                         w[5] = tmp[1];
@@ -2821,6 +2830,13 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
                             std::memcpy(ne.patched_dwords, entries, desc_bytes);
                         }
 
+                        if (!table_uav_vas.empty()) {
+                            std::sort(table_uav_vas.begin(), table_uav_vas.end());
+                            table_uav_vas.erase(std::unique(table_uav_vas.begin(), table_uav_vas.end()),
+                                                table_uav_vas.end());
+                            transition_table_uavs(table_uav_vas);
+                        }
+
                         static std::atomic<uint32_t> s_tbl_diag_logs{0};
                         if (s_tbl_diag_logs.fetch_add(1, std::memory_order_relaxed) < 6u) {
                             spdlog::info("[Dx12RootTbl] va=0x{:X} bytes={} mg={} lazy={} raw_img={} raw_buf={}",
@@ -2853,7 +2869,7 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
                                     const FrameCachedRootSlot fentry{
                                         raw_hash, desc_bytes, resolved.magic_kind,
                                         resolved.heap_slot, resolved.gpu_va, true,
-                                        first_dw, mid_dw
+                                        first_dw, mid_dw, table_uav_vas
                                     };
                                     frame_root_cache_[ckey] = fentry;
                                     frame_table_by_hash_[content_key] = fentry;
@@ -2927,20 +2943,6 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
                              diag_buf4_oob0_trk, diag_buf4_oob0_alias, diag_buf4_oob0,
                              diag_buf4_hi_oob0_trk, diag_buf4_hi_oob0_alias, diag_buf4_hi_oob0,
                              ms.upload_overflow_count, ms.upload_fence_stalls, ms.upload_wrap_count);
-                spdlog::info("[TEMP-DIAG-IND] f={} narg(unres={} nonat={} oob={}) gpu(draw={} didx={} disp={} mesh={}) uav_skip(unres={} dim={} 32mb={} nonat={} slot={}) srv_fb(new_prom={} dirty_cpu={} 32mb={})",
-                             cur_frame, tdi_narg_unres, tdi_narg_nonat, tdi_narg_oob,
-                             tdi_gpu_draw, tdi_gpu_didx, tdi_gpu_disp, tdi_gpu_mesh,
-                             tdi_uav_unres, tdi_uav_dim, tdi_uav_32mb, tdi_uav_nonat, tdi_uav_slot,
-                             tdi_srv_new_prom, tdi_srv_dirty_cpu, tdi_srv_32mb);
-                if (auto lg = spdlog::default_logger()) lg->flush();
-                // [TEMP-DIAG-IND] Emit DONE marker after 6 batches with ind > 0
-                if (diag_ind > 0u) {
-                    static std::atomic<uint32_t> s_tdi_batches{0};
-                    if (s_tdi_batches.fetch_add(1u, std::memory_order_relaxed) == 5u) {
-                        spdlog::info("[TEMP-DIAG-IND] DONE");
-                        if (auto lg = spdlog::default_logger()) lg->flush();
-                    }
-                }
                 if (us > 1000000u) {
                     if (auto lg = spdlog::default_logger()) lg->flush();
                 }
@@ -3085,16 +3087,6 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
                 ctx.direct_queue->ExecuteCommandLists(1, lists);
                 mem_mgr.signal_upload_fence(ctx.direct_queue);
                 const uint64_t fv = next_fence_val_++;
-                { // [TEMP-DIAG-IND]
-                    std::lock_guard<std::mutex> lk(g_tdi_mtx);
-                    g_tdi_cur_batch.fence = fv;
-                    g_tdi_cur_batch.disp = diag_disp;
-                    g_tdi_cur_batch.ind = diag_ind;
-                    g_tdi_cur_batch.draw = diag_draw;
-                    g_tdi_batches[g_tdi_batch_head] = g_tdi_cur_batch;
-                    g_tdi_batch_head = (g_tdi_batch_head + 1u) % 16u;
-                    if (g_tdi_batch_count < 16u) ++g_tdi_batch_count;
-                }
                 const HRESULT sig_hr = ctx.direct_queue->Signal(fence_, fv);
                 if (FAILED(sig_hr) &&
                     (sig_hr == DXGI_ERROR_DEVICE_REMOVED || sig_hr == DXGI_ERROR_DEVICE_RESET)) {
@@ -4224,16 +4216,6 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
             const UINT gy = (std::clamp<UINT>)(op.gy, 1u, kMaxDispatchGroupsAxis);
             const UINT gz = (std::clamp<UINT>)(op.gz, 1u, kMaxDispatchGroupsAxis);
             cmd_list_->Dispatch(gx, gy, gz);
-            { // [TEMP-DIAG-IND]
-                std::lock_guard<std::mutex> lk(g_tdi_mtx);
-                if (g_tdi_cur_batch.op_count < 32u) {
-                    auto& bo = g_tdi_cur_batch.ops[g_tdi_cur_batch.op_count++];
-                    bo.kind = static_cast<uint32_t>(op.kind);
-                    bo.pso_key = op.pso_key;
-                    bo.gx = gx; bo.gy = gy; bo.gz = gz;
-                    bo.arg_va = 0;
-                }
-            }
             if (rpg_capturing_now) {
                 RpgOpRecord rec{};
                 rec.pso_key = op.pso_key;
@@ -4958,14 +4940,6 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
                 }
                 if (!arg_resolved) {
                     ++diag_ind_why_narg;
-                    ++tdi_narg_unres; // [TEMP-DIAG-IND]
-                    static std::atomic<uint32_t> s_tdi_unres{0};
-                    if (s_tdi_unres.fetch_add(1u, std::memory_order_relaxed) < 8u) {
-                        spdlog::info("[TEMP-DIAG-IND] NARG_UNRES f={} ik={} arg_va=0x{:X} arg_off={} exec_off={} stride={} max={} cnt_va=0x{:X}",
-                                     cur_frame, static_cast<int>(ik), op.indirect_arg_va, op.indirect_arg_off,
-                                     op.indirect_exec_off, stride, op.indirect_max_count, op.indirect_cnt_va);
-                        if (auto lg = spdlog::default_logger()) lg->flush();
-                    }
                 }
                 if (arg_resolved) {
                     ID3D12Resource* nat_arg = nullptr;
@@ -4976,19 +4950,6 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
                     }
                     if (!nat_arg) {
                         ++diag_ind_why_narg;
-                        ++tdi_narg_nonat; // [TEMP-DIAG-IND]
-                        static std::atomic<uint32_t> s_tdi_nonat{0};
-                        if (s_tdi_nonat.fetch_add(1u, std::memory_order_relaxed) < 12u) {
-                            spdlog::info("[TEMP-DIAG-IND] NARG_NONAT f={} ik={} arg_va=0x{:X} base=0x{:X} sz={} dim={} state_flags=0x{:X} desc_flags=0x{:X} allow_uav={} has_cpu={} evict={} cnt_va=0x{:X}",
-                                         cur_frame, static_cast<int>(ik), op.indirect_arg_va, arg_rr.base_va,
-                                         arg_rr.size_bytes, static_cast<int>(arg_rr.desc.Dimension),
-                                         arg_rr.state_flags, static_cast<uint32_t>(arg_rr.desc.Flags),
-                                         (arg_rr.desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) ? 1 : 0,
-                                         (arg_rr.guest_res && arg_rr.guest_res->cpu_ptr) ? 1 : 0,
-                                         (arg_rr.state_flags & kDx12ResFlagEvicted) ? 1 : 0,
-                                         op.indirect_cnt_va);
-                            if (auto lg = spdlog::default_logger()) lg->flush();
-                        }
                     }
                     if (nat_arg) {
                         keep_ref(nat_arg);
@@ -4997,14 +4958,6 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
                         if (ad.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER ||
                             arg_off + entry_min_bytes > ad.Width) {
                             ++diag_ind_why_narg;
-                            ++tdi_narg_oob; // [TEMP-DIAG-IND]
-                            static std::atomic<uint32_t> s_tdi_oob{0};
-                            if (s_tdi_oob.fetch_add(1u, std::memory_order_relaxed) < 8u) {
-                                spdlog::info("[TEMP-DIAG-IND] NARG_OOB f={} ik={} arg_va=0x{:X} arg_off={} min_b={} width={} dim={}",
-                                             cur_frame, static_cast<int>(ik), op.indirect_arg_va, arg_off,
-                                             entry_min_bytes, ad.Width, static_cast<int>(ad.Dimension));
-                                if (auto lg = spdlog::default_logger()) lg->flush();
-                            }
                         } else {
                             const uint64_t fit_cnt = 1ULL + ((ad.Width - arg_off - entry_min_bytes) / stride);
                             const UINT safe_max = static_cast<UINT>((std::min<uint64_t>)(
@@ -5170,11 +5123,6 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
                                 cmd_list_->ExecuteIndirect(nat_sig, safe_max, exec_arg_buf, exec_arg_off, exec_cnt_buf, exec_cnt_off);
                                 did_exec = true;
                                 ++diag_ind_gpu;
-                                // [TEMP-DIAG-IND] Breakdown by IndirectExecKind
-                                if (ik == IndirectExecKind::Draw) ++tdi_gpu_draw;
-                                else if (ik == IndirectExecKind::DrawIndexed) ++tdi_gpu_didx;
-                                else if (ik == IndirectExecKind::Dispatch) ++tdi_gpu_disp;
-                                else if (ik == IndirectExecKind::DispatchMesh) ++tdi_gpu_mesh;
                                 if (rpg_capturing_now && ik != IndirectExecKind::Dispatch) {
                                     const char* ik_name = (ik == IndirectExecKind::DispatchMesh)
                                         ? "DISPATCH_MESH" : (ik == IndirectExecKind::DrawIndexed ? "DRAW_INDEXED" : "DRAW");
@@ -5333,16 +5281,6 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
                     if (cpu_first_unrd) ++diag_ind_cpu_unrd;
                     else {
                         ++diag_ind_cpu_dim0;
-                        // [TEMP-DIAG-IND] Sample first 10 dim0 entries
-                        static std::atomic<uint32_t> s_tdi_dim0{0};
-                        if (s_tdi_dim0.fetch_add(1u, std::memory_order_relaxed) < 10u) {
-                            spdlog::info("[TEMP-DIAG-IND] DIM0 f={} ik={} arg_va=0x{:X} arg_off={} exec_off={} stride={} cnt_va=0x{:X} cnt_off={} act_cnt={} max={} dw=[{:08X} {:08X} {:08X} {:08X}]",
-                                         cur_frame, static_cast<int>(ik), op.indirect_arg_va, op.indirect_arg_off,
-                                         op.indirect_exec_off, stride, op.indirect_cnt_va, op.indirect_cnt_off,
-                                         actual_cnt, op.indirect_max_count,
-                                         cpu_first_args[0], cpu_first_args[1], cpu_first_args[2], cpu_first_args[3]);
-                            if (auto lg = spdlog::default_logger()) lg->flush();
-                        }
                     }
                 }
                 if (rpg_capturing_now && ik != IndirectExecKind::Dispatch) {

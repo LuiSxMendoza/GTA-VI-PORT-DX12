@@ -1023,13 +1023,17 @@ void Dx12PipelineManager::shutdown() {
     }
 
     // Flush runtime variants + pipeline library atomically under lib_mtx_ right away.
+    // Set fast_exit_after_shutdown_ beforehand so save_pipeline_library() skips
+    // remapping the serialized library right before TerminateProcess(0).
+    if (!debug_layer_on) {
+        fast_exit_after_shutdown_.store(true, std::memory_order_release);
+    }
     save_pipeline_library();
     mendoza::shader::IsaCache::instance().shutdown();
 
     if (!debug_layer_on) {
         // Fast exit: avoid multi-second NVIDIA driver COM teardown of thousands of PSOs
         // and DXC worker destruction. DebugLayer=ON still performs full teardown below.
-        fast_exit_after_shutdown_.store(true, std::memory_order_release);
         const auto st = stats();
         spdlog::info("[Dx12Pipeline] Fast shutdown complete (joined={}, registered={}, gfx_ready={}, cs_ready={}, mesh_ready={}, lib_hits={}, lib_stores={}, fallbacks={})",
                      all_workers_joined, st.pso_registered, st.pso_gfx_ready, st.pso_cs_ready,
@@ -1105,7 +1109,7 @@ void Dx12PipelineManager::shutdown() {
             pipeline_lib_->Release();
             pipeline_lib_ = nullptr;
         }
-        library_blob_.clear();
+        unmap_pipeline_library_locked();
         library_loaded_ = false;
         library_dirty_ = false;
     }
@@ -1812,8 +1816,8 @@ void Dx12PipelineManager::worker_loop(uint32_t worker_idx) {
             // during 3D while PrivateUsage sat at 15.3-15.6 GB.
             //  - Fast-Path (workers 0..1) and any cost==0 work: ALWAYS allowed to run, so
             //    variant_jobs_ and Load*Pipeline drains continuously in [EN VIVO].
-            //  - Cold DXC (cost > 0): >14500 MB -> only 1 light worker at a time (no mega);
-            //    >15600 MB -> pause new cold DXC jobs entirely (still honoring stop_workers_).
+            //  - Cold DXC (cost > 0): >13600 MB -> only 1 light worker at a time (no mega);
+            //    >14600 MB -> pause new cold DXC jobs entirely (still honoring stop_workers_).
             const bool ram_hard_now = (proc_priv_mb >= 13312u) || (avail_phys_mb < 3072u);
             const bool cold_dxc_paused = (proc_priv_mb > 14600u);
             const bool cold_dxc_light_only = (proc_priv_mb > 13600u);
@@ -1825,8 +1829,8 @@ void Dx12PipelineManager::worker_loop(uint32_t worker_idx) {
             }
             const bool ram_soft_now = (proc_priv_mb < 11264u) && (avail_phys_mb >= 4096u);
             // Cold DXC gates (cost > 0): never block Fast-Path or cost == 0 work.
-            //  - > 15600 MB: pause NEW cold DXC jobs (only_zero_cost selection).
-            //  - > 14500 MB: at most ONE light cold worker (worker_idx == 2), no mega/giant shaders.
+            //  - > 14600 MB: pause NEW cold DXC jobs (only_zero_cost selection).
+            //  - > 13600 MB: at most ONE light cold worker (worker_idx == 2), no mega/giant shaders.
             const bool cold_blocked = cold_blocked_for(proc_priv_mb);
             cold_throttled_now = cold_blocked;
             const bool cold_allow_mega = !cold_dxc_paused && !cold_dxc_light_only;
@@ -2162,6 +2166,12 @@ void Dx12PipelineManager::worker_loop(uint32_t worker_idx) {
                         cs_copy = it->second.cs_dxil;
                         cs_hash_copy = it->second.cs_hash;
                         body_ready = !cs_copy.empty();
+                    }
+                }
+                if (!body_ready && cs_hash_copy != 0u) {
+                    auto& comp = mendoza::shader::DxilCompiler::instance();
+                    if (comp.try_load_cached("cs_6_6", cs_hash_copy, cs_copy) && !cs_copy.empty()) {
+                        body_ready = true;
                     }
                 }
                 if (body_ready) {
@@ -2673,6 +2683,22 @@ Dx12PipelineManager::CompileOutcome Dx12PipelineManager::process_job(const Compi
                     it->second.vs_dxil.clear(); it->second.vs_dxil.shrink_to_fit();
                     it->second.ms_dxil.clear(); it->second.ms_dxil.shrink_to_fit();
                     it->second.ps_dxil.clear(); it->second.ps_dxil.shrink_to_fit();
+                }
+                if (!used_fallback_dxil) {
+                    // Release DXIL bytecode unconditionally once persisted in shader_cache/;
+                    // compute, graphics, and mesh resolvers/workers reload via try_load_cached().
+                    if (it->second.vs_hash != 0u && !it->second.vs_dxil.empty()) {
+                        it->second.vs_dxil.clear(); it->second.vs_dxil.shrink_to_fit();
+                    }
+                    if (it->second.ms_hash != 0u && !it->second.ms_dxil.empty()) {
+                        it->second.ms_dxil.clear(); it->second.ms_dxil.shrink_to_fit();
+                    }
+                    if (it->second.ps_hash != 0u && !it->second.ps_dxil.empty()) {
+                        it->second.ps_dxil.clear(); it->second.ps_dxil.shrink_to_fit();
+                    }
+                    if (it->second.cs_hash != 0u && !it->second.cs_dxil.empty()) {
+                        it->second.cs_dxil.clear(); it->second.cs_dxil.shrink_to_fit();
+                    }
                 }
                 if (job.is_compute) {
                     pso_cs_ready_.fetch_add(1, std::memory_order_relaxed);
@@ -3416,6 +3442,9 @@ ID3D12PipelineState* Dx12PipelineManager::resolve_compute_pso(uint64_t pso_key,
     uint64_t promoted_vs_hash = 0;
     std::vector<uint8_t> promoted_raw;
 
+    uint64_t missing_vs_hash = 0u;
+    uint64_t reload_cs_hash = 0u;
+    bool need_cs_dxil_reload = false;
     if (pso_key != 0) {
         std::lock_guard lk(pso_mtx_);
         auto it = records_.find(pso_key);
@@ -3459,6 +3488,8 @@ ID3D12PipelineState* Dx12PipelineManager::resolve_compute_pso(uint64_t pso_key,
                                          pso_key, old_vs_hash, new_cs_hash, raw.size());
                         }
                     }
+                } else {
+                    missing_vs_hash = it->second.vs_hash;
                 }
             }
             if (it->second.is_compute) {
@@ -3469,7 +3500,11 @@ ID3D12PipelineState* Dx12PipelineManager::resolve_compute_pso(uint64_t pso_key,
                     }
                     if (!it->second.compute_pso_inflight) {
                         cs_copy = it->second.cs_dxil;
+                        reload_cs_hash = it->second.cs_hash;
                         ready = !cs_copy.empty();
+                        if (!ready && reload_cs_hash != 0u) {
+                            need_cs_dxil_reload = true;
+                        }
                     }
                 } else if (!it->second.dxil_failed) {
                     if (it->second.enqueued) {
@@ -3478,6 +3513,65 @@ ID3D12PipelineState* Dx12PipelineManager::resolve_compute_pso(uint64_t pso_key,
                         need_on_demand = true;
                     }
                 }
+            }
+        }
+    }
+    if (missing_vs_hash != 0u) {
+        auto& isa_cache = mendoza::shader::IsaCache::instance();
+        std::vector<uint8_t> loaded_raw;
+        bool loaded_ok = false;
+        if (isa_cache.is_initialized()) {
+            char fname[64];
+            std::snprintf(fname, sizeof(fname), "isa_%s_%016llx.bin",
+                          mendoza::shader::isa_stage_prefix(mendoza::shader::IsaStageKind::Vertex),
+                          static_cast<unsigned long long>(missing_vs_hash));
+            loaded_ok = mendoza::shader::IsaCache::load_stage_blob(isa_cache.root_dir() / fname, loaded_raw) &&
+                        !loaded_raw.empty();
+        }
+        uint64_t new_cs_hash = 0u;
+        if (loaded_ok) {
+            XboxShaderStageInfo si{};
+            si.stage          = ShaderStage::Compute;
+            si.code_ptr       = loaded_raw.data();
+            si.code_size      = loaded_raw.size();
+            si.prologue_bytes = detect_xbox_shader_prologue(loaded_raw.data(), loaded_raw.size());
+            new_cs_hash = compute_rdna2_shader_hash(si);
+        }
+        if (loaded_ok && new_cs_hash != 0u) {
+            bool did_promote = false;
+            {
+                std::lock_guard lk(pso_mtx_);
+                auto it = records_.find(pso_key);
+                if (it != records_.end() &&
+                    !it->second.is_compute &&
+                    it->second.cs_hash == 0u &&
+                    it->second.ms_hash == 0u &&
+                    it->second.ps_hash == 0u &&
+                    it->second.vs_hash == missing_vs_hash) {
+                    raw_stage_code_.try_emplace(new_cs_hash, loaded_raw);
+                    it->second.is_compute           = true;
+                    it->second.cs_hash              = new_cs_hash;
+                    it->second.cs_bytes             = static_cast<uint32_t>(loaded_raw.size());
+                    it->second.dxil_ready           = false;
+                    it->second.dxil_failed          = false;
+                    it->second.enqueued             = false;
+                    it->second.priority_boosted     = false;
+                    it->second.compute_pso_inflight = false;
+                    it->second.cs_dxil.clear();
+                    it->second.cs_dxil.shrink_to_fit();
+                    did_promote = true;
+                }
+            }
+            if (did_promote) {
+                promoted_cs_hash = new_cs_hash;
+                promoted_vs_hash = missing_vs_hash;
+                const uint64_t n_prom = promoted_compute_psos_.fetch_add(1, std::memory_order_relaxed) + 1u;
+                if (n_prom <= 32u) {
+                    spdlog::info("[Dx12Pipeline] Promoted single-stage VS PSO 0x{:016X} -> Compute via IsaCache (vs=0x{:016X} -> cs=0x{:016X}, {}B)",
+                                 pso_key, missing_vs_hash, new_cs_hash, loaded_raw.size());
+                }
+                promoted_raw   = std::move(loaded_raw);
+                need_on_demand = true;
             }
         }
     }
@@ -3498,6 +3592,12 @@ ID3D12PipelineState* Dx12PipelineManager::resolve_compute_pso(uint64_t pso_key,
         enqueue_record_on_demand(pso_key, nullptr);
     } else if (need_boost) {
         note_pso_demand(pso_key, 1u);
+    }
+    if (need_cs_dxil_reload && reload_cs_hash != 0u) {
+        auto& comp = mendoza::shader::DxilCompiler::instance();
+        if (comp.try_load_cached("cs_6_6", reload_cs_hash, cs_copy) && !cs_copy.empty()) {
+            ready = true;
+        }
     }
 
     if (ready) {
@@ -3894,16 +3994,22 @@ uint64_t Dx12PipelineManager::trigger_proactive_prewarm_from_manifest() {
     size_t stat_already_done = 0u;
     size_t stat_empty_code = 0u;
     size_t stat_prepromoted_cs = 0u;
+    struct PrepromoteMiss {
+        uint64_t pso_key;
+        uint64_t vs_hash;
+        uint64_t new_cs_hash;
+    };
+    std::vector<PrepromoteMiss> prepromote_misses;
     constexpr size_t kMaxProactiveBatch = 4096u;
     constexpr size_t kMaxProactiveVariants = 4096u;
+    auto stage_cached = [&](uint32_t kind, uint64_t h) -> bool {
+        if (h == 0u) return true;
+        return completed_snap.find(stage_cache_key(kind, h)) != completed_snap.end();
+    };
     {
         std::lock_guard lk(pso_mtx_);
         stat_records = records_.size();
         to_push.reserve((std::min)(records_.size(), kMaxProactiveBatch));
-        auto stage_cached = [&](uint32_t kind, uint64_t h) -> bool {
-            if (h == 0u) return true;
-            return completed_snap.find(stage_cache_key(kind, h)) != completed_snap.end();
-        };
         for (auto& [key, rec] : records_) {
             // R3c.1: Pre-promote known VS->CS manifest PSOs BEFORE entering 3D so they
             // load from PipelineLibrary during ModeA instead of compiling online in 3D.
@@ -3929,6 +4035,9 @@ uint64_t Dx12PipelineManager::trigger_proactive_prewarm_from_manifest() {
                         rec.compute_pso_inflight = false;
                         rec.cs_dxil.clear();
                         ++stat_prepromoted_cs;
+                    } else {
+                        prepromote_misses.push_back({key, rec.vs_hash, new_cs_hash});
+                        continue;
                     }
                 }
             }
@@ -4022,6 +4131,63 @@ uint64_t Dx12PipelineManager::trigger_proactive_prewarm_from_manifest() {
             rec.enqueued = true;
             keys_marked.push_back(key);
             to_push.push_back(std::move(job));
+        }
+    }
+    if (!prepromote_misses.empty()) {
+        auto& isa_cache = mendoza::shader::IsaCache::instance();
+        std::unordered_map<uint64_t, std::vector<uint8_t>> loaded_vs_blobs;
+        if (isa_cache.is_initialized()) {
+            const auto root = isa_cache.root_dir();
+            for (const auto& pm : prepromote_misses) {
+                if (loaded_vs_blobs.find(pm.vs_hash) != loaded_vs_blobs.end()) continue;
+                char fname[64];
+                std::snprintf(fname, sizeof(fname), "isa_%s_%016llx.bin",
+                              mendoza::shader::isa_stage_prefix(mendoza::shader::IsaStageKind::Vertex),
+                              static_cast<unsigned long long>(pm.vs_hash));
+                std::vector<uint8_t> bytes;
+                if (mendoza::shader::IsaCache::load_stage_blob(root / fname, bytes) && !bytes.empty()) {
+                    loaded_vs_blobs.emplace(pm.vs_hash, std::move(bytes));
+                } else {
+                    loaded_vs_blobs.emplace(pm.vs_hash, std::vector<uint8_t>{});
+                }
+            }
+        }
+        std::lock_guard lk(pso_mtx_);
+        for (const auto& pm : prepromote_misses) {
+            auto bit = loaded_vs_blobs.find(pm.vs_hash);
+            if (bit == loaded_vs_blobs.end() || bit->second.empty()) continue;
+            auto rit = records_.find(pm.pso_key);
+            if (rit == records_.end()) continue;
+            auto& rec = rit->second;
+            if (rec.is_compute || rec.cs_hash != 0u || rec.ms_hash != 0u ||
+                rec.ps_hash != 0u || rec.vs_hash != pm.vs_hash) {
+                continue;
+            }
+            raw_stage_code_.try_emplace(pm.new_cs_hash, bit->second);
+            rec.is_compute           = true;
+            rec.cs_hash              = pm.new_cs_hash;
+            rec.cs_bytes             = static_cast<uint32_t>(bit->second.size());
+            rec.dxil_ready           = false;
+            rec.dxil_failed          = false;
+            rec.enqueued             = false;
+            rec.priority_boosted     = false;
+            rec.compute_pso_inflight = false;
+            rec.cs_dxil.clear();
+            rec.cs_dxil.shrink_to_fit();
+            ++stat_prepromoted_cs;
+            if (to_push.size() < kMaxProactiveBatch) {
+                CompileJob job{};
+                job.pso_key        = pm.pso_key;
+                job.is_compute     = true;
+                job.is_mesh        = false;
+                job.is_cold_job    = !stage_cached(3u, pm.new_cs_hash);
+                job.cs.hash        = pm.new_cs_hash;
+                job.cs.stage_kind  = 3u;
+                job.cs.rdna2_code  = bit->second;
+                rec.enqueued = true;
+                keys_marked.push_back(pm.pso_key);
+                to_push.push_back(std::move(job));
+            }
         }
     }
 

@@ -58,7 +58,7 @@ inline bool atomic_write_file_w(const std::filesystem::path& dst,
     tmp += suffix;
 
     HANDLE hFile = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr,
-                               CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+                               CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
     if (hFile == INVALID_HANDLE_VALUE) {
         if (out_last_err) *out_last_err = GetLastError();
         return false;

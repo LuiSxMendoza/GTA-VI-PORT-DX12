@@ -38,6 +38,12 @@ enum Dx12ResStateFlags : uint32_t {
     kDx12ResFlagRenderTarget    = 1u << 5,
     kDx12ResFlagDepthStencil    = 1u << 6,
     kDx12ResFlagGpuWritten      = 1u << 7,
+    kDx12ResFlagDirtyCpuSubRanges = 1u << 8,
+};
+
+struct Dx12DirtyByteRange {
+    uint64_t offset = 0;
+    uint64_t size   = 0;
 };
 
 struct Dx12ResolvedResource {
@@ -123,6 +129,12 @@ public:
     /// needing CPU -> GPU synchronization.
     size_t collect_dirty_promoted_vas(std::vector<uint64_t>& out_vas, bool want_buffers, size_t max_count = 16);
 
+    /// Drain coalesced CPU-written sub-ranges queued on a GPU-written UAV buffer.
+    size_t take_dirty_cpu_ranges(uint64_t base_va, std::vector<Dx12DirtyByteRange>& out_ranges);
+
+    /// Re-queue coalesced CPU-written sub-ranges that could not fit in the current frame budget.
+    void restore_dirty_cpu_ranges(uint64_t base_va, const std::vector<Dx12DirtyByteRange>& ranges);
+
     /// Called by memory_emulation.cpp around placeholder/view unmaps to prevent
     /// concurrent GPU import/read races on reclaimed unified memory ranges.
     void begin_host_unmap(uint64_t va, uint64_t size_bytes);
@@ -181,6 +193,7 @@ private:
         uint32_t              state_flags        = kDx12ResFlagNone;
         uint32_t              last_cpu_row_pitch = 0;
         uint64_t              last_used_frame    = 0;
+        std::vector<Dx12DirtyByteRange> dirty_cpu_ranges;
     };
 
     struct PageShard {

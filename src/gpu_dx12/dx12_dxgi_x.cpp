@@ -831,8 +831,12 @@ void com_destroy_object(MendozaComObject* obj) {
         case ComObjKind::CommandAllocator: {
             auto* a = static_cast<MendozaCommandAllocatorX*>(obj);
             bool freed = false;
-            for (void* p : a->upload_pages) {
-                if (p) { VirtualFree(p, 0, MEM_RELEASE); freed = true; }
+            for (size_t i = 0; i < a->upload_pages.size(); ++i) {
+                void* p = a->upload_pages[i];
+                if (p) {
+                    VirtualFree(p, 0, MEM_RELEASE);
+                    freed = true;
+                }
             }
             if (freed) com_invalidate_mem_probe_cache();
             a->upload_pages.clear();

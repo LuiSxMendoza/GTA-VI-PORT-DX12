@@ -390,9 +390,13 @@ private:
 
     mutable std::shared_mutex lib_mtx_;
     ID3D12PipelineLibrary1* pipeline_lib_ = nullptr;
-    std::vector<uint8_t>   library_blob_; // Must stay alive while pipeline_lib_ exists
+    HANDLE                 library_file_ = INVALID_HANDLE_VALUE;
+    HANDLE                 library_map_  = nullptr;
+    const uint8_t*         library_map_view_ = nullptr;
+    size_t                 library_map_size_ = 0;
     bool                   library_loaded_ = false;
     bool                   library_dirty_  = false;
+    void unmap_pipeline_library_locked();
     std::atomic<uint64_t>  dirty_stores_pending_{0};
     std::atomic<bool>      async_flush_requested_{false};
     std::atomic<bool>      last_present_bink_{false};
