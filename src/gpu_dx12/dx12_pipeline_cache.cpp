@@ -85,7 +85,7 @@ bool Dx12PipelineManager::load_pipeline_library() {
 
     std::lock_guard lk(lib_mtx_);
     std::error_code ec;
-    const uint32_t expected_abi = mendoza::shader::current_lifter_abi_hash();
+    const uint32_t expected_abi = mendoza::shader::current_lifter_abi_hash_for_profile("vs_6_6");
     bool abi_matches = false;
     if (!library_abi_path_.empty() && std::filesystem::exists(library_abi_path_, ec)) {
         std::ifstream aifs(library_abi_path_);
@@ -310,7 +310,12 @@ void Dx12PipelineManager::save_pipeline_library() {
     out.shrink_to_fit();
     if (lib_saved) {
         char abuf[16]{};
-        const int alen = std::snprintf(abuf, sizeof(abuf), "%08x", mendoza::shader::current_lifter_abi_hash());
+        char abuf_ms[16]{};
+        char abuf_cs[16]{};
+        const int alen    = std::snprintf(abuf,    sizeof(abuf),    "%08x", mendoza::shader::current_lifter_abi_hash_for_profile("vs_6_6"));
+        const int alen_ms = std::snprintf(abuf_ms, sizeof(abuf_ms), "%08x", mendoza::shader::current_lifter_abi_hash_for_profile("ms_6_6"));
+        const int alen_cs = std::snprintf(abuf_cs, sizeof(abuf_cs), "%08x", mendoza::shader::current_lifter_abi_hash_for_profile("cs_6_6"));
+        (void)alen_ms; (void)alen_cs;
         if (!abi_path.empty() && alen > 0) {
             char abuf_nl[18]{};
             const int alen_nl = std::snprintf(abuf_nl, sizeof(abuf_nl), "%s\n", abuf);
@@ -335,7 +340,7 @@ void Dx12PipelineManager::save_pipeline_library() {
             }
             const uint64_t eligible_out = prev_eligible > 0u ? prev_eligible : (stores_snapshot > 0u ? stores_snapshot : 1u);
             const std::string stamp_txt =
-                pso_shared::compute_pipeline_library_stamp(manifest_path, variants_path, lib_path, abuf) +
+                pso_shared::compute_pipeline_library_stamp(manifest_path, variants_path, lib_path, abuf, abuf_ms, abuf_cs) +
                 std::to_string(eligible_out) + "\n";
             DWORD stamp_err = ERROR_SUCCESS;
             if (!pso_shared::atomic_write_file_w(stamp_path, stamp_txt.data(), stamp_txt.size(), &stamp_err)) {
@@ -422,7 +427,7 @@ ID3D12PipelineState* Dx12PipelineManager::create_native_graphics_pso(
 
     ID3D12PipelineState* pso = nullptr;
     {
-        std::unique_lock lk(lib_mtx_, std::defer_lock);
+        std::shared_lock lk(lib_mtx_, std::defer_lock);
         const bool locked = allow_cold_compile ? (lk.lock(), true) : lk.try_lock();
         if (locked && pipeline_lib_ && !effective_lib_name.empty()) {
             if (SUCCEEDED(pipeline_lib_->LoadGraphicsPipeline(effective_lib_name.c_str(), &desc,
@@ -555,7 +560,7 @@ ID3D12PipelineState* Dx12PipelineManager::create_native_mesh_pso(
 
     ID3D12PipelineState* pso = nullptr;
     {
-        std::unique_lock lk(lib_mtx_, std::defer_lock);
+        std::shared_lock lk(lib_mtx_, std::defer_lock);
         const bool locked = allow_cold_compile ? (lk.lock(), true) : lk.try_lock();
         if (locked && pipeline_lib_ && !effective_lib_name.empty()) {
             if (SUCCEEDED(pipeline_lib_->LoadPipeline(effective_lib_name.c_str(), &sdesc,
@@ -637,7 +642,7 @@ ID3D12PipelineState* Dx12PipelineManager::create_native_compute_pso(
 
     ID3D12PipelineState* pso = nullptr;
     {
-        std::unique_lock lk(lib_mtx_, std::defer_lock);
+        std::shared_lock lk(lib_mtx_, std::defer_lock);
         const bool locked = allow_cold_compile ? (lk.lock(), true) : lk.try_lock();
         if (locked && pipeline_lib_ && !lib_name.empty()) {
             if (SUCCEEDED(pipeline_lib_->LoadComputePipeline(lib_name.c_str(), &desc,

@@ -310,9 +310,11 @@ const char* lookup_sopk(uint32_t op) {
 }
 
 const char* lookup_vopc(uint32_t op) {
-    // Pure GFX10 / RDNA2 VOPC table (0x00..0xFF)
-    const uint32_t cond = op & 0xFu;
-    const uint32_t hi   = op & 0xF0u;
+    // Pure GFX10 / RDNA2 VOPC table (0x00..0xFF).
+    // Bit 4 (0x10) distinguishes V_CMPX_* (writes EXEC) from V_CMP_* (writes VCC/sdst).
+    const uint32_t cond   = op & 0xFu;
+    const uint32_t hi     = op & 0xF0u;
+    const bool     is_cmpx = (op & 0x10u) != 0u;
     if (hi == 0x00u || hi == 0x10u) {
         static constexpr const char* kF32[16] = {
             "V_CMP_F_F32", "V_CMP_LT_F32", "V_CMP_EQ_F32", "V_CMP_LE_F32",
@@ -320,7 +322,13 @@ const char* lookup_vopc(uint32_t op) {
             "V_CMP_U_F32", "V_CMP_NGE_F32", "V_CMP_NLG_F32", "V_CMP_NGT_F32",
             "V_CMP_NLE_F32", "V_CMP_NEQ_F32", "V_CMP_NLT_F32", "V_CMP_TRU_F32"
         };
-        return kF32[cond];
+        static constexpr const char* kF32X[16] = {
+            "V_CMPX_F_F32", "V_CMPX_LT_F32", "V_CMPX_EQ_F32", "V_CMPX_LE_F32",
+            "V_CMPX_GT_F32", "V_CMPX_LG_F32", "V_CMPX_GE_F32", "V_CMPX_O_F32",
+            "V_CMPX_U_F32", "V_CMPX_NGE_F32", "V_CMPX_NLG_F32", "V_CMPX_NGT_F32",
+            "V_CMPX_NLE_F32", "V_CMPX_NEQ_F32", "V_CMPX_NLT_F32", "V_CMPX_TRU_F32"
+        };
+        return is_cmpx ? kF32X[cond] : kF32[cond];
     }
     if (hi == 0x20u || hi == 0x30u) {
         static constexpr const char* kF64[16] = {
@@ -329,39 +337,61 @@ const char* lookup_vopc(uint32_t op) {
             "V_CMP_U_F64", "V_CMP_NGE_F64", "V_CMP_NLG_F64", "V_CMP_NGT_F64",
             "V_CMP_NLE_F64", "V_CMP_NEQ_F64", "V_CMP_NLT_F64", "V_CMP_TRU_F64"
         };
-        return kF64[cond];
+        static constexpr const char* kF64X[16] = {
+            "V_CMPX_F_F64", "V_CMPX_LT_F64", "V_CMPX_EQ_F64", "V_CMPX_LE_F64",
+            "V_CMPX_GT_F64", "V_CMPX_LG_F64", "V_CMPX_GE_F64", "V_CMPX_O_F64",
+            "V_CMPX_U_F64", "V_CMPX_NGE_F64", "V_CMPX_NLG_F64", "V_CMPX_NGT_F64",
+            "V_CMPX_NLE_F64", "V_CMPX_NEQ_F64", "V_CMPX_NLT_F64", "V_CMPX_TRU_F64"
+        };
+        return is_cmpx ? kF64X[cond] : kF64[cond];
     }
     if (hi == 0x80u || hi == 0x90u) {
-        if (cond == 8u) return "V_CMP_CLASS_F32";
+        if (cond == 8u) return is_cmpx ? "V_CMPX_CLASS_F32" : "V_CMP_CLASS_F32";
         if (cond < 8u) {
             static constexpr const char* kI32[8] = {
                 "V_CMP_F_I32", "V_CMP_LT_I32", "V_CMP_EQ_I32", "V_CMP_LE_I32",
                 "V_CMP_GT_I32", "V_CMP_NE_I32", "V_CMP_GE_I32", "V_CMP_T_I32"
             };
-            return kI32[cond];
+            static constexpr const char* kI32X[8] = {
+                "V_CMPX_F_I32", "V_CMPX_LT_I32", "V_CMPX_EQ_I32", "V_CMPX_LE_I32",
+                "V_CMPX_GT_I32", "V_CMPX_NE_I32", "V_CMPX_GE_I32", "V_CMPX_T_I32"
+            };
+            return is_cmpx ? kI32X[cond] : kI32[cond];
         }
-        if (cond == 15u) return "V_CMP_CLASS_F16";
+        if (cond == 15u) return is_cmpx ? "V_CMPX_CLASS_F16" : "V_CMP_CLASS_F16";
         static constexpr const char* kI16[6] = {
             "V_CMP_LT_I16", "V_CMP_EQ_I16", "V_CMP_LE_I16",
             "V_CMP_GT_I16", "V_CMP_NE_I16", "V_CMP_GE_I16"
         };
-        return kI16[cond - 9u];
+        static constexpr const char* kI16X[6] = {
+            "V_CMPX_LT_I16", "V_CMPX_EQ_I16", "V_CMPX_LE_I16",
+            "V_CMPX_GT_I16", "V_CMPX_NE_I16", "V_CMPX_GE_I16"
+        };
+        return is_cmpx ? kI16X[cond - 9u] : kI16[cond - 9u];
     }
     if (hi == 0xA0u || hi == 0xB0u) {
-        if (cond == 8u) return "V_CMP_CLASS_F64";
+        if (cond == 8u) return is_cmpx ? "V_CMPX_CLASS_F64" : "V_CMP_CLASS_F64";
         if (cond < 8u) {
             static constexpr const char* kI64[8] = {
                 "V_CMP_F_I64", "V_CMP_LT_I64", "V_CMP_EQ_I64", "V_CMP_LE_I64",
                 "V_CMP_GT_I64", "V_CMP_NE_I64", "V_CMP_GE_I64", "V_CMP_T_I64"
             };
-            return kI64[cond];
+            static constexpr const char* kI64X[8] = {
+                "V_CMPX_F_I64", "V_CMPX_LT_I64", "V_CMPX_EQ_I64", "V_CMPX_LE_I64",
+                "V_CMPX_GT_I64", "V_CMPX_NE_I64", "V_CMPX_GE_I64", "V_CMPX_T_I64"
+            };
+            return is_cmpx ? kI64X[cond] : kI64[cond];
         }
         if (cond >= 9u && cond <= 14u) {
             static constexpr const char* kU16[6] = {
                 "V_CMP_LT_U16", "V_CMP_EQ_U16", "V_CMP_LE_U16",
                 "V_CMP_GT_U16", "V_CMP_NE_U16", "V_CMP_GE_U16"
             };
-            return kU16[cond - 9u];
+            static constexpr const char* kU16X[6] = {
+                "V_CMPX_LT_U16", "V_CMPX_EQ_U16", "V_CMPX_LE_U16",
+                "V_CMPX_GT_U16", "V_CMPX_NE_U16", "V_CMPX_GE_U16"
+            };
+            return is_cmpx ? kU16X[cond - 9u] : kU16[cond - 9u];
         }
     }
     if (hi == 0xC0u || hi == 0xD0u) {
@@ -370,13 +400,21 @@ const char* lookup_vopc(uint32_t op) {
                 "V_CMP_F_U32", "V_CMP_LT_U32", "V_CMP_EQ_U32", "V_CMP_LE_U32",
                 "V_CMP_GT_U32", "V_CMP_NE_U32", "V_CMP_GE_U32", "V_CMP_T_U32"
             };
-            return kU32[cond];
+            static constexpr const char* kU32X[8] = {
+                "V_CMPX_F_U32", "V_CMPX_LT_U32", "V_CMPX_EQ_U32", "V_CMPX_LE_U32",
+                "V_CMPX_GT_U32", "V_CMPX_NE_U32", "V_CMPX_GE_U32", "V_CMPX_T_U32"
+            };
+            return is_cmpx ? kU32X[cond] : kU32[cond];
         }
         static constexpr const char* kF16Lo[8] = {
             "V_CMP_F_F16", "V_CMP_LT_F16", "V_CMP_EQ_F16", "V_CMP_LE_F16",
             "V_CMP_GT_F16", "V_CMP_LG_F16", "V_CMP_GE_F16", "V_CMP_O_F16"
         };
-        return kF16Lo[cond - 8u];
+        static constexpr const char* kF16LoX[8] = {
+            "V_CMPX_F_F16", "V_CMPX_LT_F16", "V_CMPX_EQ_F16", "V_CMPX_LE_F16",
+            "V_CMPX_GT_F16", "V_CMPX_LG_F16", "V_CMPX_GE_F16", "V_CMPX_O_F16"
+        };
+        return is_cmpx ? kF16LoX[cond - 8u] : kF16Lo[cond - 8u];
     }
     if (hi == 0xE0u || hi == 0xF0u) {
         if (cond < 8u) {
@@ -384,15 +422,23 @@ const char* lookup_vopc(uint32_t op) {
                 "V_CMP_F_U64", "V_CMP_LT_U64", "V_CMP_EQ_U64", "V_CMP_LE_U64",
                 "V_CMP_GT_U64", "V_CMP_NE_U64", "V_CMP_GE_U64", "V_CMP_T_U64"
             };
-            return kU64[cond];
+            static constexpr const char* kU64X[8] = {
+                "V_CMPX_F_U64", "V_CMPX_LT_U64", "V_CMPX_EQ_U64", "V_CMPX_LE_U64",
+                "V_CMPX_GT_U64", "V_CMPX_NE_U64", "V_CMPX_GE_U64", "V_CMPX_T_U64"
+            };
+            return is_cmpx ? kU64X[cond] : kU64[cond];
         }
         static constexpr const char* kF16Hi[8] = {
             "V_CMP_U_F16", "V_CMP_NGE_F16", "V_CMP_NLG_F16", "V_CMP_NGT_F16",
             "V_CMP_NLE_F16", "V_CMP_NEQ_F16", "V_CMP_NLT_F16", "V_CMP_TRU_F16"
         };
-        return kF16Hi[cond - 8u];
+        static constexpr const char* kF16HiX[8] = {
+            "V_CMPX_U_F16", "V_CMPX_NGE_F16", "V_CMPX_NLG_F16", "V_CMPX_NGT_F16",
+            "V_CMPX_NLE_F16", "V_CMPX_NEQ_F16", "V_CMPX_NLT_F16", "V_CMPX_TRU_F16"
+        };
+        return is_cmpx ? kF16HiX[cond - 8u] : kF16Hi[cond - 8u];
     }
-    return "V_CMP_OTHER";
+    return is_cmpx ? "V_CMPX_OTHER" : "V_CMP_OTHER";
 }
 
 const char* lookup_vop1(uint32_t op) {
@@ -1241,6 +1287,10 @@ bool decode_rdna2_shader(const XboxShaderStageInfo& stage_info, Rdna2DecodedProg
                 inst.extra0 = 1u;
                 inst.extra1 = w1;
                 inst.is_sdwa = true;
+                if (((w1 >> 15) & 1u) != 0u) { // SD=1: explicit scalar dst (SDST = w1[14:8])
+                    const uint32_t sdst = (w1 >> 8) & 0x7Fu;
+                    inst.dst = make_sgpr(sdst, out.max_sgpr);
+                }
             } else if (s0 == 0xFAu || s0 == 0xE9u || s0 == 0xEAu) {
                 inst.dword_count = 2;
                 inst.src[0] = make_vgpr(w1 & 0xFFu, out.max_vgpr);

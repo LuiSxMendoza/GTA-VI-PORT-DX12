@@ -95,6 +95,7 @@ public:
     [[nodiscard]] bool is_recording_active() const noexcept {
         return recording_active_.load(std::memory_order_acquire);
     }
+    [[nodiscard]] bool has_any_stage_content() const noexcept;
 
     /// PresentX lifecycle hooks.
     void on_frame_begin(uint64_t frame, uint32_t prev_dx12_draws, bool bink_active);
@@ -190,13 +191,17 @@ private:
     std::atomic<bool>     probe_completed_{false};
     std::atomic<bool>     manual_probe_pending_{false};
     std::atomic<bool>     probe_capturing_{false};
+    std::atomic<bool>     any_non_clear_content_{false};
     std::atomic<bool>     recording_active_{false};
     std::atomic<uint64_t> probe_target_frame_{0};
-    uint64_t              forced_probe_frame_ = 0;
-    uint64_t              current_frame_      = 0;
-    uint64_t              last_present_va_    = 0;
-    uint32_t              frame_op_seq_       = 0;
-    uint32_t              compute_dirty_gen_  = 0;
+    uint64_t              forced_probe_frame_    = 0;
+    uint64_t              current_frame_         = 0;
+    uint64_t              last_present_va_       = 0;
+    uint32_t              frame_op_seq_          = 0;
+    uint32_t              compute_dirty_gen_     = 0;
+    uint32_t              sustained_3d_frames_   = 0;
+    uint32_t              probe_auto_retries_    = 0;
+    uint64_t              next_auto_probe_frame_ = 0;
     bool                  initialized_        = false;
     bool                  pipeline_ready_     = false;
     bool                  pipeline_failed_    = false;

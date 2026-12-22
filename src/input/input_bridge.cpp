@@ -515,7 +515,8 @@ void InputBridge::poll_kbm_locked(bool allow_keys, bool allow_mouse, uint64_t pr
 
     // Optional full-Onboarding autonomous sequence (`MENDOZA_TEST_ONBOARDING=1`):
     // Traverses profile select -> 4K Bink2 -> 5 setup screens -> AVISOS LEGALES (7s wait) ->
-    // TERMINOS LEGALES (both checkboxes + Continuar >) anchored to real wall time (`steady_clock`).
+    // TERMINOS LEGALES (both checkboxes + Continuar >) using stall-clamped elapsed time
+    // so PSO compilation hitches never skip a button window.
     static const bool test_onboarding = []() {
         const char* env = std::getenv("MENDOZA_TEST_ONBOARDING");
         return env && (env[0] == '1' || env[0] == 't' || env[0] == 'T');
@@ -529,7 +530,9 @@ void InputBridge::poll_kbm_locked(bool allow_keys, bool allow_mouse, uint64_t pr
         static uint64_t bink_max_seq = 0;
         static uint64_t bink_last_change_frame = 0;
         static uint64_t bink_end_frame = 0;
-        static std::chrono::steady_clock::time_point bink_end_tp{};
+        static uint64_t last_onb_frame = 0;
+        static std::chrono::steady_clock::time_point last_onb_tp{};
+        static double onb_elapsed_sec = 0.0;
         static bool onboarding_idle_logged = false;
 
         if (bink_end_frame == 0) {
@@ -540,8 +543,10 @@ void InputBridge::poll_kbm_locked(bool allow_keys, bool allow_mouse, uint64_t pr
             }
             if (bink_max_seq >= 440 && present_frame >= bink_last_change_frame + 35) {
                 bink_end_frame = present_frame;
-                bink_end_tp = std::chrono::steady_clock::now();
-                spdlog::info("[OnboardingAuto] Bink2 finished (seq={}) -> starting timed setup sequence at frame={}",
+                last_onb_frame = present_frame;
+                last_onb_tp = std::chrono::steady_clock::now();
+                onb_elapsed_sec = 0.0;
+                spdlog::info("[OnboardingAuto] Bink2 finished (seq={}) -> starting stall-clamped setup sequence at frame={}",
                              bink_max_seq, bink_end_frame);
             }
         }
@@ -555,8 +560,16 @@ void InputBridge::poll_kbm_locked(bool allow_keys, bool allow_mouse, uint64_t pr
                 }
             }
         } else if (bink_end_frame != 0) {
-            const double sec = std::chrono::duration<double>(
-                std::chrono::steady_clock::now() - bink_end_tp).count();
+            if (present_frame != last_onb_frame) {
+                const auto now = std::chrono::steady_clock::now();
+                double dt = std::chrono::duration<double>(now - last_onb_tp).count();
+                last_onb_tp = now;
+                last_onb_frame = present_frame;
+                // Clamp dt per frame transition so PSO compilation stalls never jump over steps.
+                if (dt > 0.05) dt = 0.05;
+                if (dt > 0.0) onb_elapsed_sec += dt;
+            }
+            const double sec = onb_elapsed_sec;
             if (sec <= 35.0) {
                 struct OnbStep { double t0; double t1; uint16_t btn; const char* name; };
                 static const OnbStep kSteps[] = {

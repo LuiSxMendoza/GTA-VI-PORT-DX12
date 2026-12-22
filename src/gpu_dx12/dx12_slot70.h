@@ -13,6 +13,7 @@
 #include <d3d12.h>
 
 #include <cstdint>
+#include <vector>
 
 namespace mendoza::gpu {
 
@@ -96,9 +97,21 @@ DecodedRawImgRsrc decode_raw_sq_img_rsrc(const uint32_t words[8]);
 /// and increment Dx12DescriptorManager::invalid_guest_desc_count().
 uint32_t resolve_guest_desc32_to_heap_idx(const uint32_t raw_dwords[8], bool is_sampler);
 
+/// Invalidate persistent and dynamic descriptor caches referencing an evicted/retired resource.
+void dx12_slot70_on_resource_evicted(uint64_t base_va, ID3D12Resource* res);
+
+/// Fast lock-free check whether a persistent descriptor slot is still valid (not evicted).
+bool dx12_slot70_is_persist_slot_valid(uint32_t slot);
+
+/// Monotonic epoch incremented whenever any persistent slot is invalidated by eviction.
+uint64_t dx12_slot70_persist_evict_epoch();
+
 /// In-place rewrite of a 32-byte guest descriptor slot inside an uploaded descriptor table.
 /// If already a valid MendozaGuestDesc, leaves untouched and returns true.
 /// If a raw AMD GFX10 T#/V# descriptor, resolves it to a dynamic slot and writes magic_kind + heap_idx.
-bool resolve_guest_desc32_inplace(uint32_t dwords[8], bool is_sampler);
+/// If out_keep_refs is provided, appends AddRef'd backing ID3D12Resource* pointers to keep them alive
+/// until the command list fence completes.
+bool resolve_guest_desc32_inplace(uint32_t dwords[8], bool is_sampler,
+                                  std::vector<ID3D12Resource*>* out_keep_refs = nullptr);
 
 } // namespace mendoza::gpu

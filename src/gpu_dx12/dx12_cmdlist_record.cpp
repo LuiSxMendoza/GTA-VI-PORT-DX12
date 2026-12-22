@@ -5,6 +5,8 @@
 #include "dx12_cmdlist_record.h"
 #include "dx12_pipeline.h"
 
+#include <spdlog/spdlog.h>
+
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
@@ -619,6 +621,14 @@ void cmd_record_dispatch(MendozaCommandListX* cl, UINT gx, UINT gy, UINT gz) {
 void cmd_record_dispatch_mesh(MendozaCommandListX* cl, UINT gx, UINT gy, UINT gz) {
     if (!cl || !cl->rec_buf || gx == 0 || gy == 0 || gz == 0) return;
     std::lock_guard lk(cl->rec_buf->mtx);
+    if (cl->rec_buf->current_is_compute && !cl->rec_buf->current_is_mesh) {
+        static std::atomic<uint32_t> s_drop_dm_on_cs{0};
+        if (s_drop_dm_on_cs.fetch_add(1u, std::memory_order_relaxed) < 8u) {
+            spdlog::warn("[Dx12CmdRec] Dropping illegal DispatchMesh on compute-only PSO pso=0x{:016X} g=({},{},{})",
+                         cl->rec_buf->current_pso_key, gx, gy, gz);
+        }
+        return;
+    }
     if (cl->rec_buf->ops.size() >= kMaxOpsPerCmdList) { g_ops_truncated.fetch_add(1, std::memory_order_relaxed); return; }
 
     RecordedOp op{};
@@ -698,6 +708,14 @@ void cmd_record_execute_indirect(MendozaCommandListX* cl,
             op.indirect_ngg_draw_compat = true;
         }
         else kind = IndirectExecKind::Draw;
+    } else if (op.is_compute && !op.is_mesh && kind == IndirectExecKind::DispatchMesh) {
+        // Compute-only PSO invoked via a DispatchMesh command signature: reclassify as CS Dispatch.
+        static std::atomic<uint32_t> s_reclass_ind_dm_to_cs{0};
+        if (s_reclass_ind_dm_to_cs.fetch_add(1u, std::memory_order_relaxed) < 8u) {
+            spdlog::warn("[Dx12CmdRec] Reclassifying ExecuteIndirect DispatchMesh->Dispatch on compute PSO pso=0x{:016X} arg=0x{:X}",
+                         op.pso_key, static_cast<unsigned long long>(arg_va));
+        }
+        kind = IndirectExecKind::Dispatch;
     } else if (op.is_mesh && (kind == IndirectExecKind::Draw || kind == IndirectExecKind::DispatchMesh)) {
         // Xbox Scarlett NGG Draw-compat indirect args ({total_threads, gy, 0}) may arrive typed as Draw or DispatchMesh.
         // kIndirectSanitizerHlsl (g_mode == 2) leaves gz > 0 untouched and only rescues gz == 0 && gx > 0.

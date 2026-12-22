@@ -658,11 +658,17 @@ void run_offline_pso_bake(const std::filesystem::path& isa_dir,
     const std::filesystem::path runtime_variants_path = eff_lib_dir / "runtime_pso_variants.bin";
     const std::filesystem::path manifest_path = isa_dir / "pso_manifest.bin";
     const uint32_t expected_abi = current_lifter_abi_hash();
+    char abuf_vs[16]{};
+    char abuf_ms[16]{};
+    char abuf_cs[16]{};
+    std::snprintf(abuf_vs, sizeof(abuf_vs), "%08x", current_lifter_abi_hash_for_profile("vs_6_6"));
+    std::snprintf(abuf_ms, sizeof(abuf_ms), "%08x", current_lifter_abi_hash_for_profile("ms_6_6"));
+    std::snprintf(abuf_cs, sizeof(abuf_cs), "%08x", current_lifter_abi_hash_for_profile("cs_6_6"));
 
-    // Shared stamp (v=2) synchronized with runtime Dx12PipelineManager::save_pipeline_library().
+    // Shared stamp (v=3) synchronized with runtime Dx12PipelineManager::save_pipeline_library().
     auto compute_bake_stamp = [&]() -> std::string {
         return mendoza::gpu::pso_shared::compute_pipeline_library_stamp(
-            manifest_path, runtime_variants_path, lib_path, abi_buf);
+            manifest_path, runtime_variants_path, lib_path, abuf_vs, abuf_ms, abuf_cs);
     };
     {
         std::error_code sec;

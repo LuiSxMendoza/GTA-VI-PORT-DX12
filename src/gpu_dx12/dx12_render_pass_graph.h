@@ -134,6 +134,14 @@ struct RpgIndirectProbeEntry {
     uint32_t rb_slot          = 0xFFFFFFFFu; // indice en indirect_rb_buf_ (20 bytes/slot)
     uint32_t gpu_count        = 0;
     uint32_t arg_dwords[4]    = {};
+    uint64_t arg_va           = 0;
+    uint64_t arg_base_va      = 0;
+    uint64_t arg_off          = 0;
+    uint64_t cnt_va           = 0;
+    bool     allow_uav        = false;
+    bool     dirty_flag       = false;
+    bool     gpu_written      = false;
+    bool     in_dbuf_prog     = false;
     std::string exec_kind;
 };
 
@@ -190,7 +198,10 @@ public:
                             uint64_t pso_key, bool is_fallback, const char* exec_kind,
                             uint32_t max_count,
                             ID3D12Resource* nat_arg, uint64_t arg_off, bool arg_is_default,
-                            ID3D12Resource* nat_cnt, uint64_t cnt_off, bool cnt_is_default);
+                            ID3D12Resource* nat_cnt, uint64_t cnt_off, bool cnt_is_default,
+                            uint64_t arg_va = 0, uint64_t arg_base_va = 0, uint64_t cnt_va = 0,
+                            bool allow_uav = false, bool dirty_flag = false,
+                            bool gpu_written = false, bool in_dbuf_prog = false);
 
     /// Registro cuando ExecuteIndirect tomo ruta CPU-decode fallback.
     void probe_indirect_cpu(uint64_t rt0_va, uint32_t rt0_w, uint32_t rt0_h, uint8_t num_rtvs,

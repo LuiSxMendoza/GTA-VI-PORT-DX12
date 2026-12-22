@@ -939,42 +939,33 @@ MENDOZA_API BOOL __stdcall Mendoza_XMemAllocatePhysicalPages(
             return FALSE;
         }
         SIZE_T out_idx = 0;
-        if (g_pfn_bump + count <= kMaxPhysPages) {
-            const size_t base = g_pfn_bump;
-            g_pfn_bump += count;
-            for (SIZE_T i = 0; i < count; ++i) {
-                page_numbers[i] = kPfnBase + (base + i) * kPfnStep;
-            }
-            out_idx = count;
-        } else {
-            for (size_t r = 0; r < g_free_pfn_ranges.size() && out_idx < count; ) {
-                auto& [r_start, r_cnt] = g_free_pfn_ranges[r];
-                const SIZE_T take = (std::min)(count - out_idx, static_cast<SIZE_T>(r_cnt));
-                for (SIZE_T k = 0; k < take; ++k) {
-                    const size_t idx = r_start + k;
-                    if (g_pfn_was_freed[idx]) {
-                        if (g_pfn_committed[idx].load(std::memory_order_relaxed) != 0) {
-                            std::memset(g_phys_canon_base + idx * kPhysPageSize, 0, kPhysPageSize);
-                        }
-                        g_pfn_was_freed[idx] = 0;
+        for (size_t r = 0; r < g_free_pfn_ranges.size() && out_idx < count; ) {
+            auto& [r_start, r_cnt] = g_free_pfn_ranges[r];
+            const SIZE_T take = (std::min)(count - out_idx, static_cast<SIZE_T>(r_cnt));
+            for (SIZE_T k = 0; k < take; ++k) {
+                const size_t idx = r_start + k;
+                if (g_pfn_was_freed[idx]) {
+                    if (g_pfn_committed[idx].load(std::memory_order_relaxed) != 0) {
+                        std::memset(g_phys_canon_base + idx * kPhysPageSize, 0, kPhysPageSize);
                     }
-                    page_numbers[out_idx++] = kPfnBase + idx * kPfnStep;
+                    g_pfn_was_freed[idx] = 0;
                 }
-                r_start += take;
-                r_cnt   -= take;
-                if (r_cnt == 0) {
-                    g_free_pfn_ranges.erase(g_free_pfn_ranges.begin() + static_cast<ptrdiff_t>(r));
-                } else {
-                    ++r;
-                }
+                page_numbers[out_idx++] = kPfnBase + idx * kPfnStep;
             }
-            const SIZE_T rem_bump = (g_pfn_bump < kMaxPhysPages) ? (kMaxPhysPages - g_pfn_bump) : 0;
-            const SIZE_T take_bump = (std::min)(count - out_idx, rem_bump);
-            for (SIZE_T k = 0; k < take_bump; ++k) {
-                page_numbers[out_idx++] = kPfnBase + (g_pfn_bump + k) * kPfnStep;
+            r_start += take;
+            r_cnt   -= take;
+            if (r_cnt == 0) {
+                g_free_pfn_ranges.erase(g_free_pfn_ranges.begin() + static_cast<ptrdiff_t>(r));
+            } else {
+                ++r;
             }
-            g_pfn_bump += take_bump;
         }
+        const SIZE_T rem_bump = (g_pfn_bump < kMaxPhysPages) ? (kMaxPhysPages - g_pfn_bump) : 0;
+        const SIZE_T take_bump = (std::min)(count - out_idx, rem_bump);
+        for (SIZE_T k = 0; k < take_bump; ++k) {
+            page_numbers[out_idx++] = kPfnBase + (g_pfn_bump + k) * kPfnStep;
+        }
+        g_pfn_bump += take_bump;
         if (out_idx < count) {
             spdlog::error("[xmem.dll] XMemAllocatePhysicalPages exhausted 16 GiB physical pool (req={}, got={})",
                           count, out_idx);

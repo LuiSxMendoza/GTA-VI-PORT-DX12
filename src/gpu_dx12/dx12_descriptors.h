@@ -140,6 +140,9 @@ public:
     bool          write_raw_buffer_srv(uint32_t slot, ID3D12Resource* native_res, uint64_t byte_offset, uint32_t size_bytes);
     bool          write_raw_buffer_uav(uint32_t slot, ID3D12Resource* native_res, uint64_t byte_offset, uint32_t size_bytes);
 
+    /// Write a safe null view (SRV or UAV) into an arbitrary slot (e.g., on LRU eviction).
+    void          write_null_slot(uint32_t slot, bool is_uav) const;
+
     /// Validate a 32-byte MendozaGuestDesc before indexing ResourceDescriptorHeap / SamplerDescriptorHeap.
     /// Returns a safe slot index (redirects corrupt/OOB descriptors to null slot 0 and increments counter).
     uint32_t validate_guest_desc(const MendozaGuestDesc& desc, bool is_sampler);

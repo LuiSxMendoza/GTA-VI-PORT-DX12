@@ -258,6 +258,7 @@ private:
     std::vector<uint64_t>                                   frame_stencil_cleared_dsvs_;
     uint64_t          budget_frame_           = UINT64_MAX;
     uint64_t          frame_upload_wrap_epoch_ = 0;
+    uint64_t          persist_evict_epoch_     = 0;
     uint32_t          frame_detiles_used_     = 0;
     uint32_t          frame_dbufs_used_       = 0;
     uint64_t          frame_dbuf_bytes_used_  = 0;

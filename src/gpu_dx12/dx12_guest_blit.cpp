@@ -391,11 +391,14 @@ void Dx12BinkOverlay::draw_imgui_hud(const PresentOverlayStats& st,
         // gray (#20202C) — even when Mode A did not need to block yet due to warm cache —
         // disappearing as soon as 3D starts. Once shown and no longer wanted (subtitles, fade,
         // ROCKSTAR GAMES PRESENTS, 21..499 draws), retire it permanently so it can never reappear.
-        if (!st.bink_active && !st.in_3d_world && !loading_backdrop_retired_ && loading_screen_frames_seen_ >= 3u && st.dx12_draws <= 20u) {
+        // BUG 2 fix: Keep the Vice City loading backdrop + animated spinner continuously
+        // over post-Terms flat gray (#20202C) and any transient non-3D frames until the
+        // first real in-game/3D frame arrives; then retire it irreversibly.
+        if (!st.bink_active && !st.in_3d_world && !loading_backdrop_retired_ && loading_screen_frames_seen_ >= 3u) {
             loading_backdrop_shown_ = true;
             Dx12PrecompileUI::instance().draw_loading_backdrop_and_spinner(
                 1.0f, ImGui::GetTime(), "CARGANDO MUNDO 3D  -  PREPARANDO RECURSOS");
-        } else if (loading_backdrop_shown_) {
+        } else if (loading_backdrop_shown_ && st.in_3d_world) {
             loading_backdrop_retired_ = true;
         }
         // R3c.1: NEVER show the precompile popup during Bink2 or Onboarding/Terms.

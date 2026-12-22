@@ -885,6 +885,10 @@ void Dx12StageInspector::on_frame_begin(uint64_t frame, uint32_t prev_dx12_draws
         retire_deferred_releases_locked(frame);
     }
 
+    if (!bink_active && prev_dx12_draws >= 500u) {
+        ++sustained_3d_frames_;
+    }
+
     if (manual_probe_pending_.exchange(false, std::memory_order_acq_rel)) {
         probe_target_frame_.store(frame, std::memory_order_release);
         probe_capturing_.store(true, std::memory_order_release);
@@ -897,16 +901,22 @@ void Dx12StageInspector::on_frame_begin(uint64_t frame, uint32_t prev_dx12_draws
             spdlog::info("[StageInspector] Probe armado por MENDOZA_STAGE_PROBE_FRAME={}",
                          static_cast<unsigned long long>(frame));
         } else if (forced_probe_frame_ == 0 && !bink_active && prev_dx12_draws > 0 &&
-                   view_mode() != StageViewMode::Normal && frame >= 45u) {
+                   view_mode() != StageViewMode::Normal && frame >= 45u &&
+                   frame >= next_auto_probe_frame_) {
             // Short DEBUG=1 Stage Inspector validation mode (without RenderPassGraph):
-            // capture once after initial frames so F3+PROBE can be validated in Gate 1 too.
+            // when MENDOZA_FORCE_3D_VIS is active, wait for sustained 3D draws so we do
+            // not fire on the very first transition frame with all targets still at clear.
             const char* rpg_env = std::getenv("MENDOZA_RENDERPASS_GRAPH");
             const bool rpg_on = rpg_env && (rpg_env[0] == '1' || rpg_env[0] == 't' || rpg_env[0] == 'T');
-            if (!rpg_on) {
+            const bool force_3d_ready = (force_3d_vis_mode_ == StageViewMode::Normal) ||
+                                        (sustained_3d_frames_ >= 12u && prev_dx12_draws >= 500u);
+            if (!rpg_on && force_3d_ready) {
                 probe_target_frame_.store(frame, std::memory_order_release);
                 probe_capturing_.store(true, std::memory_order_release);
-                spdlog::info("[StageInspector] Probe automatico armado frame={} (sin RPG)",
-                             static_cast<unsigned long long>(frame));
+                spdlog::info("[StageInspector] Probe automatico armado frame={} (sin RPG, sustained_3d={} prev_draws={})",
+                             static_cast<unsigned long long>(frame),
+                             sustained_3d_frames_,
+                             prev_dx12_draws);
             }
         }
     }
@@ -1745,7 +1755,29 @@ void Dx12StageInspector::run_probe_export(uint64_t frame, uint64_t present_va) {
         j.flush();
     }
 
-    probe_completed_.store(true, std::memory_order_release);
+    bool any_non_clear = false;
+    for (size_t i = 0; i < kStageSlotCount; ++i) {
+        if (tasks[i].metrics.non_clear_pct > 0.0) {
+            any_non_clear = true;
+            break;
+        }
+    }
+    any_non_clear_content_.store(any_non_clear, std::memory_order_release);
+    const char* rpg_env_end = std::getenv("MENDOZA_RENDERPASS_GRAPH");
+    const bool rpg_on_end = rpg_env_end && (rpg_env_end[0] == '1' || rpg_env_end[0] == 't' || rpg_env_end[0] == 'T');
+    const bool allow_auto_retry = (!any_non_clear && forced_probe_frame_ == 0 && !rpg_on_end &&
+                                   force_3d_vis_mode_ != StageViewMode::Normal &&
+                                   probe_auto_retries_ < 2u);
+    if (allow_auto_retry) {
+        ++probe_auto_retries_;
+        next_auto_probe_frame_ = frame + 25u;
+        spdlog::info("[StageInspector] Probe frame={} todo en clear (0.00%); reintento {}/2 en frame>={}",
+                     static_cast<unsigned long long>(frame),
+                     probe_auto_retries_,
+                     static_cast<unsigned long long>(next_auto_probe_frame_));
+    } else {
+        probe_completed_.store(true, std::memory_order_release);
+    }
     spdlog::info("[StageInspector] PROBE DONE frame={} json={} depth(nz={:.2f}%,nan={}) gbuf0(nz={:.2f}%,nan={}) gbuf1(nz={:.2f}%,nan={}) scenecolor(nz={:.2f}%,nan={}) post0(nz={:.2f}%,nan={})",
                  static_cast<unsigned long long>(frame), json_path.string(),
                  tasks[0].metrics.non_clear_pct, static_cast<unsigned long long>(tasks[0].metrics.nan_count),
@@ -1754,6 +1786,17 @@ void Dx12StageInspector::run_probe_export(uint64_t frame, uint64_t present_va) {
                  tasks[3].metrics.non_clear_pct, static_cast<unsigned long long>(tasks[3].metrics.nan_count),
                  tasks[4].metrics.non_clear_pct, static_cast<unsigned long long>(tasks[4].metrics.nan_count));
     if (auto lg = spdlog::default_logger()) lg->flush();
+}
+
+bool Dx12StageInspector::has_any_stage_content() const noexcept {
+    if (!any_non_clear_content_.load(std::memory_order_acquire)) {
+        return false;
+    }
+    std::lock_guard lk(mtx_);
+    for (const auto& st : stages_) {
+        if (st.tex && st.has_content) return true;
+    }
+    return false;
 }
 
 bool Dx12StageInspector::render_view(ID3D12GraphicsCommandList* cmd, uint32_t win_w, uint32_t win_h) {

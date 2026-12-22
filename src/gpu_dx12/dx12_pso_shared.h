@@ -193,18 +193,26 @@ inline uint64_t hash_ds_desc(const D3D12_DEPTH_STENCIL_DESC& d) noexcept {
 }
 
 inline std::wstring make_lib_key_w(const char* prefix, uint64_t a, uint64_t b, uint64_t c = 0u) {
+    uint32_t stage_abi = mendoza::shader::current_lifter_abi_hash();
+    if (prefix && prefix[0] == 'M') {
+        stage_abi = mendoza::shader::current_lifter_abi_hash_for_profile("ms_6_6");
+    } else if (prefix && prefix[0] == 'C') {
+        stage_abi = mendoza::shader::current_lifter_abi_hash_for_profile("cs_6_6");
+    } else if (prefix && (prefix[0] == 'G' || prefix[0] == 'V' || prefix[0] == 'P')) {
+        stage_abi = mendoza::shader::current_lifter_abi_hash_for_profile("vs_6_6");
+    }
     wchar_t buf[144]{};
     if (c != 0u) {
         swprintf_s(buf, L"%hs_%08X_%016llX_%016llX_%016llX",
                    prefix,
-                   mendoza::shader::current_lifter_abi_hash(),
+                   stage_abi,
                    static_cast<unsigned long long>(a),
                    static_cast<unsigned long long>(b),
                    static_cast<unsigned long long>(c));
     } else {
         swprintf_s(buf, L"%hs_%08X_%016llX_%016llX",
                    prefix,
-                   mendoza::shader::current_lifter_abi_hash(),
+                   stage_abi,
                    static_cast<unsigned long long>(a),
                    static_cast<unsigned long long>(b));
     }
@@ -948,10 +956,17 @@ inline void append_file_stamp_stat(std::ostringstream& os,
 inline std::string compute_pipeline_library_stamp(const std::filesystem::path& manifest_path,
                                                   const std::filesystem::path& runtime_variants_path,
                                                   const std::filesystem::path& lib_path,
-                                                  const char* abi_hex) {
+                                                  const char* abi_vs_hex,
+                                                  const char* abi_ms_hex = nullptr,
+                                                  const char* abi_cs_hex = nullptr) {
+    const char* vs_h = abi_vs_hex ? abi_vs_hex : "00000000";
+    const char* ms_h = abi_ms_hex ? abi_ms_hex : vs_h;
+    const char* cs_h = abi_cs_hex ? abi_cs_hex : vs_h;
     std::ostringstream os;
-    os << "v=2\n";
-    os << "abi=" << (abi_hex ? abi_hex : "00000000") << "\n";
+    os << "v=3\n";
+    os << "abi_vs=" << vs_h << "\n";
+    os << "abi_ms=" << ms_h << "\n";
+    os << "abi_cs=" << cs_h << "\n";
     append_file_stamp_stat(os, "manifest", manifest_path);
     append_file_stamp_stat(os, "variants", runtime_variants_path);
     append_file_stamp_stat(os, "library", lib_path);

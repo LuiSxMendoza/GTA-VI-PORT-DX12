@@ -922,12 +922,10 @@ bool Dx12BinkOverlay::render_and_present(uint64_t present_frame,
     if (bink_drawn) {
         last_bink_w_ = bink.y_w;
         post_bink4k_black_hold_frames_ = 0u;
-        if (bink.y_w >= 2560u && bink.y_w < 3840u && loading_screen_frames_seen_ > 0u) {
-            loading_backdrop_retired_ = true;
-        }
     }
 
     bool guest_blitted = false;
+    bool stage_vis_drawn = false;
     if (!bink_drawn) {
         auto& si = Dx12StageInspector::instance();
         if (world3d_frames_seen_ > 0u || dx12_draws >= 500u) {
@@ -938,14 +936,23 @@ bool Dx12BinkOverlay::render_and_present(uint64_t present_frame,
             --post_bink4k_black_hold_frames_;
             const float pure_black[4] = {0.0f, 0.0f, 0.0f, 1.0f};
             cmd->ClearRenderTargetView(rtv, pure_black, 0, nullptr);
-        } else if (si.view_mode() != StageViewMode::Normal) {
-            guest_blitted = si.render_view(cmd, sc.width(), sc.height());
-        } else if (guest_present_va != 0) {
-            guest_blitted = try_blit_guest_present(cmd, frame_idx, guest_present_va, sc.width(), sc.height(), dx12_draws);
-            // R3c.1 Bloque 2: NEVER overwrite loading backdrop reference with black fade (dx12_draws <= 2)
-            // or a 3D frame (dx12_draws >= 500).
-            if (guest_blitted && world3d_frames_seen_ == 0u && dx12_draws > 2u && dx12_draws < 500u) {
-                last_valid_loading_guest_va_ = guest_present_va;
+        } else {
+            // BUG 1 fix: Always blit the full game frame first (never replace it with an empty
+            // QUAD 2x2 under the [EN VIVO] toast). Overlay StageInspector only when no live toast
+            // is active and at least one stage target has captured content.
+            if (guest_present_va != 0) {
+                guest_blitted = try_blit_guest_present(cmd, frame_idx, guest_present_va, sc.width(), sc.height(), dx12_draws);
+                // R3c.1 Bloque 2: NEVER overwrite loading backdrop reference with black fade (dx12_draws <= 2)
+                // or a 3D frame (dx12_draws >= 500).
+                if (guest_blitted && world3d_frames_seen_ == 0u && dx12_draws > 2u && dx12_draws < 500u) {
+                    last_valid_loading_guest_va_ = guest_present_va;
+                }
+            }
+            const auto snap_now = Dx12PipelineManager::instance().precompile_progress();
+            const bool toast_now = Dx12PrecompileUI::instance().is_toast_active() ||
+                                   (mode_a_completed_ && snap_now.pending_total > 0u);
+            if (!toast_now && si.view_mode() != StageViewMode::Normal && si.has_any_stage_content()) {
+                stage_vis_drawn = si.render_view(cmd, sc.width(), sc.height());
             }
         }
     }
@@ -1005,7 +1012,7 @@ bool Dx12BinkOverlay::render_and_present(uint64_t present_frame,
     std::string witness_png_path;
     const bool do_witness = consume_watchdog_capture_request(present_frame, witness_png_path);
     const bool do_verify = do_witness || should_capture_verify(present_frame, bink_drawn, bink_just_changed, st.dx12_draws);
-    const char* tag = do_witness ? "watchdog_witness" : (bink_drawn ? "bink2_4k" : (guest_blitted ? "guest_blit" : "imgui_hud"));
+    const char* tag = do_witness ? "watchdog_witness" : (bink_drawn ? "bink2_4k" : (stage_vis_drawn ? "stage_vis" : (guest_blitted ? "guest_blit" : "imgui_hud")));
     const auto pr_t0 = std::chrono::steady_clock::now();
     const bool presented = sc.end_frame_and_present(
         frame_idx, sync_interval_, do_verify, present_frame, tag,

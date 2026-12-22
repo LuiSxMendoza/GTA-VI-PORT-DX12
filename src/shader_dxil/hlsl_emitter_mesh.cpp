@@ -48,7 +48,11 @@ bool emit_hlsl_mesh_sm66(const IrProgram& ir, uint64_t shader_hash, HlslEmitResu
     emit_common_preamble(os, ir, shader_hash);
 
     os << "groupshared uint _g_ms_vcnt;\n"
-       << "groupshared uint _g_ms_pcnt;\n\n"
+       << "groupshared uint _g_ms_pcnt;\n"
+       << "groupshared uint _g_w64_bcast[2];\n"
+       << "groupshared uint _g_w64_lane[2];\n"
+       << "groupshared uint _g_w64_any[2];\n"
+       << "groupshared uint _g_ms_need_sync;\n\n"
        << "struct MSOut {\n"
        << "    float4 pos : SV_Position;\n";
     for (uint32_t i = 0; i < max_params; ++i) {
@@ -86,7 +90,7 @@ bool emit_hlsl_mesh_sm66(const IrProgram& ir, uint64_t shader_hash, HlslEmitResu
        << "    }\n"
        << "    for (uint _i = 32u; _i < " << ir.num_sgprs << "u; ++_i) { s[_i] = 0u; }\n"
        << "    for (uint _i = 0u; _i < " << ir.num_vgprs << "u; ++_i) { v[_i] = 0u; }\n"
-       << "    uint _scc = 0u, _vcc = 0u, _exec = 0xFFFFFFFFu, _m0 = 0u;\n"
+       << "    uint _scc = 0u, _vcc = 0u, _exec = 1u, _m0 = 0u;\n"
        << "    v[0] = sv_gidx;\n"
        << "    v[1] = sv_gtid.x;\n"
        << "    v[2] = sv_gtid.y;\n"
@@ -103,20 +107,97 @@ bool emit_hlsl_mesh_sm66(const IrProgram& ir, uint64_t shader_hash, HlslEmitResu
             emit_ir_inst(os, inst, ir, max_params, 0u, "    ");
         }
     } else {
+        // Uniform top-level lockstep loop (Candado 1: ZERO GroupMemoryBarrierWithGroupSync
+        // inside divergent switch(_pc) / if(_exec) branches). Supports exact Wave64
+        // WaveReadFirstLane broadcast, Wave64 s_cbranch_execz/vccz reduction, and
+        // s_barrier sync across all 128 threads.
         os << "    uint _pc = 0u;\n"
-           << "    [loop] for (uint _iter = 0u; _iter < 1024u; ++_iter) {\n"
-           << "        if (_pc == 0xFFFFFFFFu) break;\n"
-           << "        switch (_pc) {\n";
+           << "    uint _bcast_phase = 0u;\n"
+           << "    uint _bcast_val = 0u;\n"
+           << "    uint _bcast_res = 0u;\n"
+           << "    uint _bcond_phase = 0u;\n"
+           << "    uint _bcond_val = 0u;\n"
+           << "    uint _bcond_any = 0u;\n"
+           << "    bool _held_bar = false;\n"
+           << "    uint _w64 = (sv_gidx >> 6u) & 1u;\n"
+           << "    uint _l64 = sv_gidx & 63u;\n"
+           << "    [loop] for (uint _iter = 0u; _iter < 4096u; ++_iter) {\n"
+           << "        bool _done = (_pc == 0xFFFFFFFFu);\n"
+           << "        bool _want_bar = false;\n"
+           << "        bool _want_bcast = false;\n"
+           << "        bool _want_bcond = false;\n"
+           << "        if (!_done && !_held_bar) {\n"
+           << "            switch (_pc) {\n";
         for (const auto& blk : ir.blocks) {
-            os << "            case " << blk.id << "u: {\n";
-            for (const auto& inst : blk.insts) {
-                emit_ir_inst(os, inst, ir, max_params, 0u, "                ");
+            os << "                case " << blk.id << "u: {\n";
+            const bool is_w64_bcond = !blk.ends_with_endpgm &&
+                (blk.branch_cond == CfgBranchCond::ExecZ ||
+                 blk.branch_cond == CfgBranchCond::ExecNZ ||
+                 blk.branch_cond == CfgBranchCond::VccZ ||
+                 blk.branch_cond == CfgBranchCond::VccNZ);
+            if (is_w64_bcond) {
+                const bool is_exec = (blk.branch_cond == CfgBranchCond::ExecZ ||
+                                      blk.branch_cond == CfgBranchCond::ExecNZ);
+                const bool is_zero = (blk.branch_cond == CfgBranchCond::ExecZ ||
+                                      blk.branch_cond == CfgBranchCond::VccZ);
+                const char* creg = is_exec ? "_exec" : "_vcc";
+                const std::string ft = (blk.succ_fallthrough >= 0)
+                    ? (std::to_string(blk.succ_fallthrough) + "u") : "0xFFFFFFFFu";
+                const std::string br = (blk.succ_branch >= 0)
+                    ? (std::to_string(blk.succ_branch) + "u") : "0xFFFFFFFFu";
+                os << "                    if (_bcond_phase == 0u) {\n";
+                for (const auto& inst : blk.insts) {
+                    emit_ir_inst(os, inst, ir, max_params, 0u, "                        ");
+                }
+                os << "                        _bcond_val = select(" << creg << " != 0u, 1u, 0u);\n"
+                   << "                        _bcond_phase = 1u; _want_bcond = true; break;\n"
+                   << "                    }\n"
+                   << "                    _bcond_phase = 0u;\n"
+                   << "                    _pc = select(_bcond_any " << (is_zero ? "== 0u" : "!= 0u")
+                   << ", " << br << ", " << ft << "); break;\n";
+            } else {
+                for (const auto& inst : blk.insts) {
+                    emit_ir_inst(os, inst, ir, max_params, 0u, "                    ");
+                }
+                emit_block_branch(os, blk, "                    ");
             }
-            emit_block_branch(os, blk, "                ");
-            os << "            }\n";
+            os << "                }\n";
         }
-        os << "            default: _pc = 0xFFFFFFFFu; break;\n"
+        os << "                default: _pc = 0xFFFFFFFFu; break;\n"
+           << "            }\n"
            << "        }\n"
+           << "        bool _at_bar = _held_bar || _want_bar;\n"
+           << "        bool _still_alive = (_pc != 0xFFFFFFFFu);\n"
+           << "        if (sv_gidx == 0u) { _g_ms_need_sync = 0u; }\n"
+           << "        GroupMemoryBarrierWithGroupSync();\n"
+           << "        if (_want_bcast) { InterlockedOr(_g_ms_need_sync, 2u); }\n"
+           << "        if (_want_bcond) { InterlockedOr(_g_ms_need_sync, 4u); }\n"
+           << "        if (_still_alive) { InterlockedOr(_g_ms_need_sync, 8u); }\n"
+           << "        if (_still_alive && !_at_bar) { InterlockedOr(_g_ms_need_sync, 16u); }\n"
+           << "        GroupMemoryBarrierWithGroupSync();\n"
+           << "        uint _sync_flags = _g_ms_need_sync;\n"
+           << "        GroupMemoryBarrierWithGroupSync();\n"
+           << "        if ((_sync_flags & 2u) != 0u) {\n"
+           << "            if (_l64 == 0u) { _g_w64_lane[_w64] = 64u; _g_w64_bcast[_w64] = 0u; }\n"
+           << "            GroupMemoryBarrierWithGroupSync();\n"
+           << "            if (_want_bcast && _exec != 0u) { InterlockedMin(_g_w64_lane[_w64], _l64); }\n"
+           << "            GroupMemoryBarrierWithGroupSync();\n"
+           << "            if (_want_bcast && _exec != 0u && _l64 == _g_w64_lane[_w64]) { _g_w64_bcast[_w64] = _bcast_val; }\n"
+           << "            GroupMemoryBarrierWithGroupSync();\n"
+           << "            if (_want_bcast) { _bcast_res = _g_w64_bcast[_w64]; }\n"
+           << "            GroupMemoryBarrierWithGroupSync();\n"
+           << "        }\n"
+           << "        if ((_sync_flags & 4u) != 0u) {\n"
+           << "            if (_l64 == 0u) { _g_w64_any[_w64] = 0u; }\n"
+           << "            GroupMemoryBarrierWithGroupSync();\n"
+           << "            if (_want_bcond && _bcond_val != 0u) { InterlockedOr(_g_w64_any[_w64], 1u); }\n"
+           << "            GroupMemoryBarrierWithGroupSync();\n"
+           << "            if (_want_bcond) { _bcond_any = _g_w64_any[_w64]; }\n"
+           << "            GroupMemoryBarrierWithGroupSync();\n"
+           << "        }\n"
+           << "        if ((_sync_flags & 8u) == 0u) break;\n"
+           << "        if ((_sync_flags & 16u) == 0u) { _held_bar = false; }\n"
+           << "        else if (_at_bar) { _held_bar = true; }\n"
            << "    }\n";
     }
 

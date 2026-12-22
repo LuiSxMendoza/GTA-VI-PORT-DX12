@@ -8,16 +8,18 @@
 #include "../os_vfs/memory_emulation.h"
 #include "dx12_context.h"
 #include "dx12_memory.h"
+#include "dx12_slot70.h"
 
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <atomic>
 
 namespace mendoza::gpu {
 
 namespace {
 
-constexpr uint64_t kDeferredRetireLatencyFrames = 4ULL;
+constexpr uint64_t kDeferredRetireLatencyFrames = 6ULL;
 constexpr size_t   kMaxDeferredHostFreeBytes    = 128ULL * 1024ULL * 1024ULL; // protect 24 GB host RAM
 
 bool is_scarlett_tiled_layout(D3D12_TEXTURE_LAYOUT layout) {
@@ -271,6 +273,7 @@ void Dx12ResourceTracker::register_resource(MendozaResourceX* res) {
     }
 
     if (replaced_native) {
+        dx12_slot70_on_resource_evicted(entry.base_va, replaced_native);
         promoted_native_count_.fetch_sub(1, std::memory_order_relaxed);
         promoted_vram_bytes_.fetch_sub(replaced_vram, std::memory_order_relaxed);
         enqueue_deferred_native_release(replaced_native, latest_frame_.load(std::memory_order_relaxed));
@@ -301,6 +304,7 @@ bool Dx12ResourceTracker::register_untracked_texture(uint64_t base_va,
     entry.state_flags = flags;
 
     struct RetiredNative {
+        uint64_t        base_va = 0;
         ID3D12Resource* res = nullptr;
         uint64_t        vram_bytes = 0;
     };
@@ -341,7 +345,7 @@ bool Dx12ResourceTracker::register_untracked_texture(uint64_t base_va,
             unindex_pages_locked(oit->second.base_va, oit->second.size_bytes);
             erase_from_dirty_sets_locked(oit->second.base_va);
             if (oit->second.native_res) {
-                retired_natives.push_back({oit->second.native_res, oit->second.native_vram_bytes});
+                retired_natives.push_back({oit->second.base_va, oit->second.native_res, oit->second.native_vram_bytes});
                 oit->second.native_res = nullptr;
             }
             by_va_.erase(oit);
@@ -358,6 +362,7 @@ bool Dx12ResourceTracker::register_untracked_texture(uint64_t base_va,
 
     const uint64_t retire_frame = latest_frame_.load(std::memory_order_relaxed);
     for (const auto& rn : retired_natives) {
+        dx12_slot70_on_resource_evicted(rn.base_va, rn.res);
         promoted_native_count_.fetch_sub(1, std::memory_order_relaxed);
         promoted_vram_bytes_.fetch_sub(rn.vram_bytes, std::memory_order_relaxed);
         enqueue_deferred_native_release(rn.res, retire_frame);
@@ -370,11 +375,13 @@ void Dx12ResourceTracker::unregister_resource(MendozaResourceX* res) {
 
     ID3D12Resource* to_retire = nullptr;
     uint64_t retired_vram = 0;
+    uint64_t retired_va = 0;
     {
         std::unique_lock lk(map_mtx_);
         auto it = by_va_.find(res->gpu_va);
         if (it != by_va_.end() && it->second.guest_res == res) {
             unindex_pages_locked(it->second.base_va, it->second.size_bytes);
+            retired_va = it->second.base_va;
             to_retire = it->second.native_res;
             retired_vram = it->second.native_vram_bytes;
             erase_from_dirty_sets_locked(it->second.base_va);
@@ -383,6 +390,7 @@ void Dx12ResourceTracker::unregister_resource(MendozaResourceX* res) {
     }
 
     if (to_retire) {
+        dx12_slot70_on_resource_evicted(retired_va, to_retire);
         promoted_native_count_.fetch_sub(1, std::memory_order_relaxed);
         promoted_vram_bytes_.fetch_sub(retired_vram, std::memory_order_relaxed);
         enqueue_deferred_native_release(to_retire, latest_frame_.load(std::memory_order_relaxed));
@@ -447,17 +455,31 @@ ID3D12Resource* Dx12ResourceTracker::acquire_native_resource(uint64_t base_va,
     uint64_t res_size = 0;
     const uint64_t cur_frame = latest_frame_.load(std::memory_order_relaxed);
 
+    ID3D12Resource* hit_res = nullptr;
+    bool need_touch_lru = false;
     {
         std::shared_lock lk(map_mtx_);
         auto it = by_va_.find(base_va);
         if (it == by_va_.end()) return nullptr;
         if (it->second.native_res) {
-            it->second.native_res->AddRef();
-            return it->second.native_res;
+            hit_res = it->second.native_res;
+            hit_res->AddRef();
+            need_touch_lru = (it->second.last_used_frame < cur_frame);
+        } else {
+            if (!allow_promote) return nullptr;
+            desc_copy = it->second.desc;
+            res_size = it->second.size_bytes;
         }
-        if (!allow_promote) return nullptr;
-        desc_copy = it->second.desc;
-        res_size = it->second.size_bytes;
+    }
+    if (hit_res) {
+        if (need_touch_lru) {
+            std::unique_lock lk(map_mtx_);
+            if (auto it = by_va_.find(base_va);
+                it != by_va_.end() && it->second.last_used_frame < cur_frame) {
+                it->second.last_used_frame = cur_frame;
+            }
+        }
+        return hit_res;
     }
 
     // Refuse promotion while an active host unmap covers this VA range
@@ -466,6 +488,11 @@ ID3D12Resource* Dx12ResourceTracker::acquire_native_resource(uint64_t base_va,
         if (overlaps_active_unmap_locked(base_va, base_va + res_size)) {
             return nullptr;
         }
+    }
+
+    // Match native buffer size to tracker allocation size (Scarlett Width=0/small -> 64 KiB backing)
+    if (desc_copy.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && desc_copy.Width < res_size) {
+        desc_copy.Width = res_size;
     }
 
     uint64_t alloc_bytes = 0;
@@ -510,6 +537,36 @@ ID3D12Resource* Dx12ResourceTracker::acquire_native_resource(uint64_t base_va,
     return result;
 }
 
+void Dx12ResourceTracker::touch_va_lru(uint64_t gpu_va) {
+    if (gpu_va == 0 || !initialized_.load(std::memory_order_acquire)) return;
+    const uint64_t cur_frame = latest_frame_.load(std::memory_order_relaxed);
+    uint64_t base_va = 0;
+    {
+        std::shared_lock lk(map_mtx_);
+        auto it = by_va_.find(gpu_va);
+        if (it == by_va_.end()) {
+            const uint64_t page = gpu_va >> kPageShift;
+            const auto& shard = shards_[shard_for_page(page)];
+            auto pit = shard.page_to_base_va.find(page);
+            if (pit == shard.page_to_base_va.end()) return;
+            it = by_va_.find(pit->second);
+            if (it == by_va_.end() || gpu_va < it->second.base_va ||
+                gpu_va >= it->second.base_va + it->second.size_bytes) {
+                return;
+            }
+        }
+        if (!it->second.native_res || it->second.last_used_frame >= cur_frame) return;
+        base_va = it->second.base_va;
+    }
+    if (base_va != 0) {
+        std::unique_lock lk(map_mtx_);
+        if (auto it = by_va_.find(base_va);
+            it != by_va_.end() && it->second.native_res && it->second.last_used_frame < cur_frame) {
+            it->second.last_used_frame = cur_frame;
+        }
+    }
+}
+
 void Dx12ResourceTracker::set_resource_state(uint64_t base_va, D3D12_RESOURCE_STATES new_state) {
     if (base_va == 0) return;
     std::unique_lock lk(map_mtx_);
@@ -533,6 +590,20 @@ void Dx12ResourceTracker::clear_dirty_flag(uint64_t base_va) {
     std::unique_lock lk(map_mtx_);
     if (auto it = by_va_.find(base_va); it != by_va_.end()) {
         it->second.state_flags &= ~kDx12ResFlagDirtyCpuWrite;
+        it->second.last_used_frame = latest_frame_.load(std::memory_order_relaxed);
+        sync_dirty_sets_locked(base_va, it->second);
+    }
+}
+
+void Dx12ResourceTracker::mark_gpu_written(uint64_t base_va) {
+    if (base_va == 0) return;
+    std::unique_lock lk(map_mtx_);
+    if (auto it = by_va_.find(base_va); it != by_va_.end()) {
+        it->second.state_flags |= kDx12ResFlagGpuWritten;
+        if (it->second.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
+            (it->second.desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0) {
+            it->second.state_flags &= ~kDx12ResFlagDirtyCpuWrite;
+        }
         it->second.last_used_frame = latest_frame_.load(std::memory_order_relaxed);
         sync_dirty_sets_locked(base_va, it->second);
     }
@@ -574,6 +645,11 @@ size_t Dx12ResourceTracker::collect_dirty_promoted_vas(std::vector<uint64_t>& ou
         if ((entry.state_flags & (kDx12ResFlagRenderTarget | kDx12ResFlagDepthStencil)) != 0) continue;
         const bool is_buf = (entry.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER);
         if (is_buf != want_buffers) continue;
+        if (is_buf &&
+            (entry.desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0 &&
+            (entry.state_flags & kDx12ResFlagGpuWritten) != 0) {
+            continue;
+        }
         out_vas.push_back(va);
         if (out_vas.size() >= max_count) break;
     }
@@ -606,7 +682,7 @@ void Dx12ResourceTracker::evict_host_imported_buffers_sync(uint64_t va, uint64_t
     if (va == 0 || size_bytes == 0 || !initialized_.load(std::memory_order_acquire)) return;
 
     const uint64_t end = va + size_bytes;
-    std::vector<ID3D12Resource*> evicted;
+    std::vector<std::pair<uint64_t, ID3D12Resource*>> evicted;
     uint64_t evicted_vram = 0;
 
     {
@@ -617,11 +693,11 @@ void Dx12ResourceTracker::evict_host_imported_buffers_sync(uint64_t va, uint64_t
             auto& e = it->second;
             if (ranges_overlap(e.base_va, e.base_va + e.size_bytes, va, end)) {
                 if (e.native_res) {
-                    evicted.push_back(e.native_res);
+                    evicted.emplace_back(e.base_va, e.native_res);
                     evicted_vram += e.native_vram_bytes;
                     e.native_res = nullptr;
                     e.native_vram_bytes = 0;
-                    e.state_flags &= ~kDx12ResFlagPromotedDefault;
+                    e.state_flags &= ~(kDx12ResFlagPromotedDefault | kDx12ResFlagGpuWritten);
                     e.state_flags |= kDx12ResFlagEvicted;
                     sync_dirty_sets_locked(e.base_va, e);
                 }
@@ -631,18 +707,23 @@ void Dx12ResourceTracker::evict_host_imported_buffers_sync(uint64_t va, uint64_t
     }
 
     if (!evicted.empty()) {
+        for (const auto& [bva, r] : evicted) {
+            dx12_slot70_on_resource_evicted(bva, r);
+        }
         if (Dx12MemoryManager::instance().zero_copy_section_enabled()) {
             // Drain GPU before releasing native copies covering unmapped host memory
             Dx12MemoryManager::instance().flush_uploads_sync();
             Dx12ContextManager::instance().wait_for_gpu_idle();
-            for (ID3D12Resource* r : evicted) {
+            for (const auto& [bva, r] : evicted) {
+                (void)bva;
                 if (r) r->Release();
             }
         } else {
             // DEFAULT-heap copies do not alias host memory; retire them safely after in-flight frames
             // instead of stalling every streaming unmap on wait_for_gpu_idle().
             const uint64_t cur_frame = latest_frame_.load(std::memory_order_relaxed);
-            for (ID3D12Resource* r : evicted) {
+            for (const auto& [bva, r] : evicted) {
+                (void)bva;
                 if (r) enqueue_deferred_native_release(r, cur_frame);
             }
         }
@@ -738,6 +819,19 @@ void Dx12ResourceTracker::notify_range_cpu_write(uint64_t va, uint64_t size_byte
         while (it != by_va_.end() && it->first < end) {
             auto& e = it->second;
             if (ranges_overlap(e.base_va, e.base_va + e.size_bytes, r_va, end)) {
+                const bool skip_uav_gpu_buf =
+                    (e.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) &&
+                    ((e.desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0) &&
+                    ((e.state_flags & kDx12ResFlagGpuWritten) != 0);
+                if (skip_uav_gpu_buf) {
+                    static std::atomic<uint32_t> s_tdi_skip_cpu_uav{0};
+                    if (s_tdi_skip_cpu_uav.fetch_add(1u, std::memory_order_relaxed) < 16u) {
+                        spdlog::info("[TEMP-DIAG-IND] CPU_WRITE_SKIP_GPU_UAV f={} base=0x{:X} sz={} w_va=0x{:X} w_sz={}",
+                                     cur_frame, e.base_va, e.size_bytes, r_va, r_size);
+                    }
+                    ++it;
+                    continue;
+                }
                 e.state_flags |= kDx12ResFlagDirtyCpuWrite;
                 if (clear_sw4kbs) {
                     e.state_flags &= ~kDx12ResFlagTiledSw4kbS;
@@ -810,7 +904,7 @@ uint64_t Dx12ResourceTracker::evict_cold_resources_lru(uint64_t current_frame,
     std::sort(candidates.begin(), candidates.end(),
               [](const Candidate& a, const Candidate& b) { return a.last_frame < b.last_frame; });
 
-    std::vector<ID3D12Resource*> to_release;
+    std::vector<std::pair<uint64_t, ID3D12Resource*>> to_release;
     uint64_t reclaimed = 0;
 
     {
@@ -819,20 +913,27 @@ uint64_t Dx12ResourceTracker::evict_cold_resources_lru(uint64_t current_frame,
             if (reclaimed >= target_reclaim_bytes) break;
             auto it = by_va_.find(c.base_va);
             if (it == by_va_.end() || !it->second.native_res) continue;
-            to_release.push_back(it->second.native_res);
+            to_release.emplace_back(it->second.base_va, it->second.native_res);
             reclaimed += it->second.native_vram_bytes;
             it->second.native_res = nullptr;
             it->second.native_vram_bytes = 0;
-            it->second.state_flags &= ~kDx12ResFlagPromotedDefault;
+            it->second.state_flags &= ~(kDx12ResFlagPromotedDefault | kDx12ResFlagGpuWritten);
             it->second.state_flags |= kDx12ResFlagEvicted;
             sync_dirty_sets_locked(it->second.base_va, it->second);
         }
     }
 
     if (!to_release.empty()) {
-        Dx12ContextManager::instance().wait_for_gpu_idle();
-        for (ID3D12Resource* r : to_release) {
-            if (r) r->Release();
+        // Invalidate persistent & frame descriptor caches BEFORE retiring evicted resources (prevents LRU UAF).
+        for (const auto& [bva, r] : to_release) {
+            dx12_slot70_on_resource_evicted(bva, r);
+        }
+        // Retire evicted DEFAULT-heap resources cleanly after in-flight frames instead of
+        // calling synchronous wait_for_gpu_idle() inside streaming loops (avoids stalls & 0x887A0005).
+        const uint64_t cur_frame = latest_frame_.load(std::memory_order_relaxed);
+        for (const auto& [bva, r] : to_release) {
+            (void)bva;
+            if (r) enqueue_deferred_native_release(r, cur_frame);
         }
         promoted_native_count_.fetch_sub(to_release.size(), std::memory_order_relaxed);
         promoted_vram_bytes_.fetch_sub(reclaimed, std::memory_order_relaxed);

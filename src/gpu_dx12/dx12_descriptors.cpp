@@ -618,6 +618,17 @@ void Dx12DescriptorManager::write_null_cbv_at(ID3D12Device10* dev, uint32_t slot
     dev->CreateShaderResourceView(nullptr, &null_raw, cbv_srv_uav_cpu(slot));
 }
 
+void Dx12DescriptorManager::write_null_slot(uint32_t slot, bool is_uav) const {
+    if (!initialized_.load(std::memory_order_acquire) || slot == 0u || slot >= kCbvSrvUavTotalSlots) return;
+    const auto& ctx = Dx12ContextManager::instance().ctx();
+    if (!ctx.device) return;
+    if (is_uav) {
+        write_null_uav_at(ctx.device, slot);
+    } else {
+        write_null_srv_at(ctx.device, slot);
+    }
+}
+
 bool Dx12DescriptorManager::write_raw_buffer_srv(uint32_t slot, ID3D12Resource* native_res,
                                                  uint64_t byte_offset, uint32_t size_bytes) {
     if (slot == 0u || slot >= kCbvSrvUavTotalSlots) return false;

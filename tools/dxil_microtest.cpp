@@ -271,6 +271,155 @@ int main() {
         ok = false;
     }
 
+    // 9. FASE 4: V_CMPX_* (bit 4 = 0x10) must decode as V_CMPX_* and update _exec.
+    const std::vector<uint32_t> ms_vcmpx_isa = {
+        0x7DA20300u,              // V_CMPX_LT_U32_E32 v0, v1 (VOPC op=0xD1 -> is_cmpx=true)
+        0xF80000CFu, 0x03020100u, // EXP_POS0 v0, v1, v2, v3
+        0xF8000941u, 0x00000000u, // EXP_PRIM v0 (done=1)
+        0xBF810000u,              // S_ENDPGM
+    };
+    {
+        XboxShaderStageInfo info{};
+        info.stage = ShaderStage::Mesh;
+        info.code_ptr = ms_vcmpx_isa.data();
+        info.code_size = ms_vcmpx_isa.size() * sizeof(uint32_t);
+        Rdna2DecodedProgram dec{};
+        bool vcmpx_ok = decode_rdna2_shader(info, dec) && dec.unknown_opcodes == 0u &&
+                        !dec.instructions.empty() && dec.instructions[0].mnemonic &&
+                        std::string(dec.instructions[0].mnemonic).find("V_CMPX_") == 0u;
+        std::string hlsl_vcmpx;
+        vcmpx_ok &= run_stage_test_hlsl("MS V_CMPX_LT_U32 (ms_6_6)", ShaderStage::Mesh, ms_vcmpx_isa, hlsl_vcmpx);
+        if (!vcmpx_ok || hlsl_vcmpx.find("_exec =") == std::string::npos) {
+            std::fprintf(stderr, "[FAIL] MS V_CMPX_* check failed (must decode V_CMPX_* and update _exec)\n");
+            ok = false;
+        }
+    }
+
+    // 10. FASE 4: S_AND_SAVEEXEC_B64 + S_AND_B64 exec + S_MOV_B64 exec, 1
+    const std::vector<uint32_t> ms_saveexec_isa = {
+        0xBE802402u,              // S_AND_SAVEEXEC_B64 s[0:1], s[2:3]
+        0x87FE007Eu,              // S_AND_B64 exec, exec, s[0:1]
+        0xBEFE0481u,              // S_MOV_B64 exec, 1
+        0xF80000CFu, 0x03020100u, // EXP_POS0 v0, v1, v2, v3
+        0xF8000941u, 0x00000000u, // EXP_PRIM v0 (done=1)
+        0xBF810000u,              // S_ENDPGM
+    };
+    {
+        std::string hlsl_se;
+        bool se_ok = run_stage_test_hlsl("MS S_AND_SAVEEXEC_B64 (ms_6_6)", ShaderStage::Mesh, ms_saveexec_isa, hlsl_se);
+        if (!se_ok || hlsl_se.find("_exec =") == std::string::npos || hlsl_se.find("_scc =") == std::string::npos) {
+            std::fprintf(stderr, "[FAIL] MS S_AND_SAVEEXEC_B64 check failed\n");
+            ok = false;
+        }
+    }
+
+    // 11. FASE 4: Mesh multi-block lockstep S_BARRIER + V_READFIRSTLANE_B32 + Wave64 (Candado 1)
+    const std::vector<uint32_t> ms_lockstep_isa = {
+        0x8704FF03u, 0x0F000000u, // S_AND_B32 s4, s3, 0x0F000000 (triggers 128 threads)
+        0xD7650002u, 0x00020004u, // V_MBCNT_LO_U32_B32 v2, s4, v0
+        0xBEFC03FFu, 0x00040080u, // S_MOV_B32 m0, 0x00040080 (128 threads/verts)
+        0xBF900009u,              // S_SENDMSG(MSG_GS_ALLOC_REQ)
+        0xD8340000u, 0x00000100u, // DS_WRITE_B32 v0, v1
+        0xBF8A0000u,              // S_BARRIER
+        0x7E080500u,              // V_READFIRSTLANE_B32 s4, v0
+        0xF80000CFu, 0x03020100u, // EXP_POS0 v0, v1, v2, v3
+        0xF8000941u, 0x00000000u, // EXP_PRIM v0 (done=1)
+        0xBF810000u,              // S_ENDPGM
+    };
+    {
+        std::string hlsl_ls;
+        bool ls_ok = run_stage_test_hlsl("MS Lockstep S_BARRIER + Wave64 (ms_6_6)", ShaderStage::Mesh, ms_lockstep_isa, hlsl_ls);
+        const size_t sw_pos = hlsl_ls.find("switch (_pc)");
+        const size_t sw_end = (sw_pos != std::string::npos) ? hlsl_ls.find("_at_bar", sw_pos) : std::string::npos;
+        const bool sync_inside_switch =
+            (sw_pos != std::string::npos && sw_end != std::string::npos &&
+             hlsl_ls.find("GroupMemoryBarrierWithGroupSync", sw_pos) < sw_end);
+        const bool has_nt = hlsl_ls.find("[numthreads(128, 1, 1)]") != std::string::npos;
+        const bool has_w64 = hlsl_ls.find("_g_w64_bcast[2]") != std::string::npos;
+        const bool has_wbar = hlsl_ls.find("_want_bar = true") != std::string::npos;
+        const bool has_wbcast = hlsl_ls.find("_want_bcast = true") != std::string::npos;
+        const bool has_exec = hlsl_ls.find("if (_exec != 0u)") != std::string::npos;
+        const size_t sync_rd = hlsl_ls.find("uint _sync_flags = _g_ms_need_sync;");
+        const size_t sync_if = (sync_rd != std::string::npos) ? hlsl_ls.find("if ((_sync_flags & 2u)", sync_rd) : std::string::npos;
+        const bool has_sync_post_bar =
+            (sync_rd != std::string::npos && sync_if != std::string::npos &&
+             hlsl_ls.find("GroupMemoryBarrierWithGroupSync", sync_rd) < sync_if);
+        if (!ls_ok || !has_nt || !has_w64 || !has_wbar || !has_wbcast || !has_exec || sync_inside_switch || !has_sync_post_bar) {
+            std::fprintf(stderr,
+                         "[FAIL] MS lockstep/Wave64 uniform barrier check failed (ls_ok=%d nt=%d w64=%d wbar=%d wbcast=%d exec=%d sync_inside_switch=%d sync_post_bar=%d)\n",
+                         ls_ok ? 1 : 0, has_nt ? 1 : 0, has_w64 ? 1 : 0, has_wbar ? 1 : 0,
+                         has_wbcast ? 1 : 0, has_exec ? 1 : 0, sync_inside_switch ? 1 : 0, has_sync_post_bar ? 1 : 0);
+            ok = false;
+        }
+    }
+
+    // 12. FASE 4: Wave64-uniform S_CBRANCH_EXECZ + S_MOV_B64 exec, s[8:9] + V_READFIRSTLANE_B32
+    // Ensures lanes 1..63 never diverge past a lane-0-only broadcast block (root cause of 0% MS output).
+    const std::vector<uint32_t> ms_w64_execz_isa = {
+        0xBEFE0481u,              // S_MOV_B64 exec, 1
+        0xBE88047Eu,              // S_MOV_B64 s[8:9], exec
+        0xBEFE04C1u,              // S_MOV_B64 exec, -1
+        0xBEFE0408u,              // S_MOV_B64 exec, s[8:9]
+        0xBF880001u,              // S_CBRANCH_EXECZ +1 (skip broadcast)
+        0x7E66050Au,              // V_READFIRSTLANE_B32 s51, v10
+        0xBEFE04C1u,              // S_MOV_B64 exec, -1
+        0xF80000CFu, 0x03020100u, // EXP_POS0 v0, v1, v2, v3
+        0xF8000941u, 0x00000000u, // EXP_PRIM v0 (done=1)
+        0xBF810000u,              // S_ENDPGM
+    };
+    {
+        std::string hlsl_ez;
+        bool ez_ok = run_stage_test_hlsl("MS Wave64 S_CBRANCH_EXECZ + V_READFIRSTLANE (ms_6_6)", ShaderStage::Mesh, ms_w64_execz_isa, hlsl_ez);
+        const bool has_any = hlsl_ez.find("_g_w64_any[2]") != std::string::npos;
+        const bool has_wbcond = hlsl_ez.find("_want_bcond = true") != std::string::npos;
+        const bool has_bcond_any = hlsl_ez.find("_bcond_any == 0u") != std::string::npos;
+        const bool no_per_lane_execz = hlsl_ez.find("select(_exec == 0u") == std::string::npos;
+        const bool init_exec_one = hlsl_ez.find("_exec = 1u") != std::string::npos;
+        const size_t sw_pos = hlsl_ez.find("switch (_pc)");
+        const size_t sw_end = (sw_pos != std::string::npos) ? hlsl_ez.find("_at_bar", sw_pos) : std::string::npos;
+        const bool sync_inside_switch =
+            (sw_pos != std::string::npos && sw_end != std::string::npos &&
+             hlsl_ez.find("GroupMemoryBarrierWithGroupSync", sw_pos) < sw_end);
+        if (!ez_ok || !has_any || !has_wbcond || !has_bcond_any || !no_per_lane_execz || !init_exec_one || sync_inside_switch) {
+            std::fprintf(stderr,
+                         "[FAIL] MS Wave64 S_CBRANCH_EXECZ check failed (ez_ok=%d any=%d wbcond=%d bcond_any=%d no_per_lane=%d init1=%d sync_in_sw=%d)\n",
+                         ez_ok ? 1 : 0, has_any ? 1 : 0, has_wbcond ? 1 : 0, has_bcond_any ? 1 : 0,
+                         no_per_lane_execz ? 1 : 0, init_exec_one ? 1 : 0, sync_inside_switch ? 1 : 0);
+            ok = false;
+        }
+    }
+
+    // 13. FASE 4: V_CMP_CLASS_F32 (e32 + SDWA neg(0)), S_NOT_B64, and S_NOR_B64 -> EXEC normalization
+    const std::vector<uint32_t> cs_nor_class_isa = {
+        0x7D0404C0u,              // V_CMP_EQ_I32 vcc_lo, 64, v2
+        0xD4820008u, 0x000206C0u, // V_CMP_EQ_I32_E64 s8, 64, v3
+        0x8DFE086Au,              // S_NOR_B64 exec, vcc, s[8:9]
+        0x7D1002C1u,              // V_CMP_CLASS_F32_E32 vcc_lo, -1, v1 (qNaN -> bit 1 = 0x2)
+        0x7D1000F9u, 0x0196C280u, // V_CMP_CLASS_F32_SDWA s66, neg(0), v0 src0:DWORD src1:BYTE_1 (-0.0 -> bit 5 = 0x20)
+        0xBEC20842u,              // S_NOT_B64 s[66:67], s[66:67]
+        0xBEC22442u,              // S_AND_SAVEEXEC_B64 s[66:67], s[66:67]
+        0xBF810000u,              // S_ENDPGM
+    };
+    {
+        std::string hlsl_nc;
+        bool nc_ok = run_stage_test_hlsl("CS S_NOR_B64->EXEC + V_CMP_CLASS_F32 + S_NOT_B64 (cs_6_6)",
+                                         ShaderStage::Compute, cs_nor_class_isa, hlsl_nc);
+        const bool has_bit1 = (hlsl_nc.find("0x00000002u") != std::string::npos || hlsl_nc.find("& 2u") != std::string::npos);
+        const bool has_bit5 = (hlsl_nc.find("0x00000020u") != std::string::npos || hlsl_nc.find("& 32u") != std::string::npos);
+        const bool has_s66_dst = (hlsl_nc.find("s[66] =") != std::string::npos || hlsl_nc.find("s66 =") != std::string::npos);
+        const bool has_nor_exec = (hlsl_nc.find("^ 1u") != std::string::npos || hlsl_nc.find("0x00000001u") != std::string::npos);
+        const bool no_raw_not_exec = (hlsl_nc.find("_exec = ~") == std::string::npos);
+        const bool no_fcmp_class = (hlsl_nc.find("asfloat(0xFFFFFFFFu)") == std::string::npos &&
+                                    hlsl_nc.find("asfloat(-1)") == std::string::npos);
+        if (!nc_ok || !has_bit1 || !has_bit5 || !has_s66_dst || !has_nor_exec || !no_raw_not_exec || !no_fcmp_class) {
+            std::fprintf(stderr,
+                         "[FAIL] CS S_NOR_B64/V_CMP_CLASS_F32 check failed (ok=%d bit1=%d bit5=%d s66=%d nor=%d no_raw=%d no_fcmp=%d)\n--- HLSL ---\n%s\n------------\n",
+                         nc_ok ? 1 : 0, has_bit1 ? 1 : 0, has_bit5 ? 1 : 0, has_s66_dst ? 1 : 0,
+                         has_nor_exec ? 1 : 0, no_raw_not_exec ? 1 : 0, no_fcmp_class ? 1 : 0, hlsl_nc.c_str());
+            ok = false;
+        }
+    }
+
     // Also validate all 4 async fallback shaders compile and sign cleanly.
     std::vector<uint8_t> fb_vs, fb_ps, fb_cs, fb_ms;
     ok &= DxilTranslator::instance().get_fallback_stage(ShaderStage::Vertex,  fb_vs) && DxilCompiler::verify_signed_dxil(fb_vs);

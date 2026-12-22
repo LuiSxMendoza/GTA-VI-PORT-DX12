@@ -457,7 +457,9 @@ void Dx12RenderPassGraph::probe_indirect_gpu(
     uint64_t pso_key, bool is_fallback, const char* exec_kind,
     uint32_t max_count,
     ID3D12Resource* nat_arg, uint64_t arg_off, bool arg_is_default,
-    ID3D12Resource* nat_cnt, uint64_t cnt_off, bool cnt_is_default) {
+    ID3D12Resource* nat_cnt, uint64_t cnt_off, bool cnt_is_default,
+    uint64_t arg_va, uint64_t arg_base_va, uint64_t cnt_va,
+    bool allow_uav, bool dirty_flag, bool gpu_written, bool in_dbuf_prog) {
     if (!capturing_.load(std::memory_order_relaxed) || !cmd || !nat_arg) return;
     std::lock_guard lk(mtx_);
     if (!capturing_.load(std::memory_order_relaxed)) return;
@@ -524,6 +526,14 @@ void Dx12RenderPassGraph::probe_indirect_gpu(
     e.has_cnt_buf   = (nat_cnt != nullptr);
     e.max_count     = max_count;
     e.rb_slot       = slot;
+    e.arg_va        = arg_va;
+    e.arg_base_va   = arg_base_va;
+    e.arg_off       = arg_off;
+    e.cnt_va        = cnt_va;
+    e.allow_uav     = allow_uav;
+    e.dirty_flag    = dirty_flag;
+    e.gpu_written   = gpu_written;
+    e.in_dbuf_prog  = in_dbuf_prog;
     e.exec_kind     = exec_kind ? exec_kind : "UNKNOWN";
     indirect_probes_.push_back(std::move(e));
 }
@@ -1213,6 +1223,14 @@ void Dx12RenderPassGraph::on_frame_end(uint64_t frame, uint64_t present_va_arg) 
                   << ",\"has_cnt_buf\":" << (e.has_cnt_buf ? "true" : "false")
                   << ",\"max_count\":" << e.max_count
                   << ",\"gpu_count\":" << e.gpu_count
+                  << ",\"arg_va\":\"0x" << std::hex << e.arg_va << std::dec << "\""
+                  << ",\"arg_base_va\":\"0x" << std::hex << e.arg_base_va << std::dec << "\""
+                  << ",\"arg_off\":" << e.arg_off
+                  << ",\"cnt_va\":\"0x" << std::hex << e.cnt_va << std::dec << "\""
+                  << ",\"allow_uav\":" << (e.allow_uav ? "true" : "false")
+                  << ",\"dirty_flag\":" << (e.dirty_flag ? "true" : "false")
+                  << ",\"gpu_written\":" << (e.gpu_written ? "true" : "false")
+                  << ",\"in_dbuf_prog\":" << (e.in_dbuf_prog ? "true" : "false")
                   << ",\"arg_dwords\":[" << e.arg_dwords[0] << "," << e.arg_dwords[1]
                   << "," << e.arg_dwords[2] << "," << e.arg_dwords[3] << "]}";
                 if (i + 1 < indirect_probes.size()) j << ",";

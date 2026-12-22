@@ -367,7 +367,34 @@ void emit_ir_inst(std::ostringstream& os, const IrInst& inst, const IrProgram& i
 
         // Wave ops & Wave64 lane bitmask ops (never use WaveGetLaneIndex on NVIDIA Wave32)
         case IrOp::WaveReadFirstLane:
-            os << ind << "uint " << dst << " = WaveReadLaneFirst(" << s(0) << ");\n";
+            if (ir.stage == ShaderStage::Mesh) {
+                if (ir.blocks.size() > 1u) {
+                    // Multi-block Mesh lockstep: defer broadcast to uniform top-level sync loop
+                    // (Candado 1: zero GroupMemoryBarrierWithGroupSync inside divergent switch/if).
+                    // rdna2_cfg splits V_READFIRSTLANE_B32 into its own dedicated basic block.
+                    os << ind << "if (_bcast_phase == 0u) { _bcast_val = " << s(0)
+                       << "; _bcast_phase = 1u; _want_bcast = true; break; }\n"
+                       << ind << "uint " << dst << " = _bcast_res;\n"
+                       << ind << "_bcast_phase = 0u;\n";
+                } else {
+                    // Single-block Mesh: uniform barriers strictly outside any _exec branch.
+                    os << ind << "uint " << dst << " = 0u;\n"
+                       << ind << "{\n"
+                       << ind << "    uint _w64 = (sv_gidx >> 6u) & 1u;\n"
+                       << ind << "    uint _l64 = sv_gidx & 63u;\n"
+                       << ind << "    if (_l64 == 0u) { _g_w64_lane[_w64] = 64u; _g_w64_bcast[_w64] = 0u; }\n"
+                       << ind << "    GroupMemoryBarrierWithGroupSync();\n"
+                       << ind << "    if (_exec != 0u) { InterlockedMin(_g_w64_lane[_w64], _l64); }\n"
+                       << ind << "    GroupMemoryBarrierWithGroupSync();\n"
+                       << ind << "    if (_exec != 0u && _l64 == _g_w64_lane[_w64]) { _g_w64_bcast[_w64] = " << s(0) << "; }\n"
+                       << ind << "    GroupMemoryBarrierWithGroupSync();\n"
+                       << ind << "    " << dst << " = _g_w64_bcast[_w64];\n"
+                       << ind << "    GroupMemoryBarrierWithGroupSync();\n"
+                       << ind << "}\n";
+                }
+            } else {
+                os << ind << "uint " << dst << " = WaveReadLaneFirst(" << s(0) << ");\n";
+            }
             break;
         case IrOp::WaveBallot:
             os << ind << "uint " << dst << " = WaveActiveBallot(" << s(0) << " != 0u).x;\n";
@@ -393,7 +420,8 @@ void emit_ir_inst(std::ostringstream& os, const IrInst& inst, const IrProgram& i
         case IrOp::ExecFromMask64:
             if (ir.stage == ShaderStage::Compute || ir.stage == ShaderStage::Mesh) {
                 os << ind << "uint " << dst << " = select((sv_gidx & 63u) < 32u, (" << s(0)
-                   << " >> (sv_gidx & 31u)) & 1u, 0u);\n";
+                   << " >> (sv_gidx & 31u)) & 1u, select((" << s(0)
+                   << " & 0x80000000u) != 0u, 1u, 0u));\n";
             } else {
                 os << ind << "uint " << dst << " = " << s(0) << ";\n";
             }
@@ -845,8 +873,12 @@ void emit_ir_inst(std::ostringstream& os, const IrInst& inst, const IrProgram& i
             const uint32_t count = (vreg < ir.num_vgprs) ? std::min(comps, ir.num_vgprs - vreg) : 0u;
             if (count == 0u) break;
             const std::string desc = sgpr_desc4(srsrc);
-            os << ind << "{\n"
-               << ind << "    uint4 _bdesc = " << desc << ";\n";
+            if (ir.stage == ShaderStage::Mesh) {
+                os << ind << "if (_exec != 0u) {\n";
+            } else {
+                os << ind << "{\n";
+            }
+            os << ind << "    uint4 _bdesc = " << desc << ";\n";
             if (idxen) {
                 os << ind << "    uint _bstride = select((_bdesc.w & 0x80000000u) != 0u, _bdesc.w & 0x3FFFu, 0u);\n"
                    << ind << "    uint _baddr = select(_bstride > 0u, (" << s(0) << ") * _bstride, " << s(0) << ");\n";
@@ -879,8 +911,13 @@ void emit_ir_inst(std::ostringstream& os, const IrInst& inst, const IrProgram& i
             const uint32_t kind  = inst.imm1;
             const uint32_t boff  = inst.imm2;
             const uint32_t vdst  = std::min(inst.imm3, ir.num_vgprs - 1u);
-            os << ind << "v[" << vdst << "] = mendoza_buf_atomic(" << sgpr_desc4(srsrc)
-               << ", " << s(0) << " + " << boff << "u, " << s(1) << ", " << kind << "u);\n";
+            if (ir.stage == ShaderStage::Mesh) {
+                os << ind << "if (_exec != 0u) { v[" << vdst << "] = mendoza_buf_atomic(" << sgpr_desc4(srsrc)
+                   << ", " << s(0) << " + " << boff << "u, " << s(1) << ", " << kind << "u); }\n";
+            } else {
+                os << ind << "v[" << vdst << "] = mendoza_buf_atomic(" << sgpr_desc4(srsrc)
+                   << ", " << s(0) << " + " << boff << "u, " << s(1) << ", " << kind << "u);\n";
+            }
             break;
         }
         case IrOp::ImageSample: {
@@ -1005,9 +1042,11 @@ void emit_ir_inst(std::ostringstream& os, const IrInst& inst, const IrProgram& i
         case IrOp::LdsStore:
             if ((ir.stage == ShaderStage::Compute || ir.stage == ShaderStage::Mesh) && ir.uses_lds) {
                 const uint32_t lds_mask = (ir.stage == ShaderStage::Mesh) ? 4095u : 8191u;
-                os << ind << "g_lds[((" << s(0) << " + " << inst.imm0 << "u) >> 2u) & " << lds_mask << "u] = " << s(1) << ";\n";
+                const char* eg = (ir.stage == ShaderStage::Mesh) ? "if (_exec != 0u) { " : "";
+                const char* ec = (ir.stage == ShaderStage::Mesh) ? " }" : "";
+                os << ind << eg << "g_lds[((" << s(0) << " + " << inst.imm0 << "u) >> 2u) & " << lds_mask << "u] = " << s(1) << ";" << ec << "\n";
                 if (inst.imm1 >= 2u && inst.src[2] != kInvalidIrValue) {
-                    os << ind << "g_lds[((" << s(0) << " + " << (inst.imm0 + 4u) << "u) >> 2u) & " << lds_mask << "u] = " << s(2) << ";\n";
+                    os << ind << eg << "g_lds[((" << s(0) << " + " << (inst.imm0 + 4u) << "u) >> 2u) & " << lds_mask << "u] = " << s(2) << ";" << ec << "\n";
                 }
             }
             break;
@@ -1022,12 +1061,17 @@ void emit_ir_inst(std::ostringstream& os, const IrInst& inst, const IrProgram& i
                 else if (inst.imm1 == 4u) fn = "InterlockedOr";
                 else if (inst.imm1 == 5u) fn = "InterlockedXor";
                 else if (inst.imm1 == 6u) fn = "InterlockedExchange";
-                os << ind << "{ uint _prev = 0u; " << fn << "(g_lds[((" << s(0) << " + " << inst.imm0
+                const char* eg = (ir.stage == ShaderStage::Mesh) ? "if (_exec != 0u) " : "";
+                os << ind << eg << "{ uint _prev = 0u; " << fn << "(g_lds[((" << s(0) << " + " << inst.imm0
                    << "u) >> 2u) & " << lds_mask << "u], " << s(1) << ", _prev); v[" << vdst << "] = _prev; }\n";
             }
             break;
         case IrOp::GroupBarrier:
-            if (ir.stage == ShaderStage::Compute || ir.stage == ShaderStage::Mesh) {
+            if (ir.stage == ShaderStage::Mesh && ir.blocks.size() > 1u) {
+                // Multi-block Mesh lockstep: actual GroupMemoryBarrierWithGroupSync() executes
+                // uniformly at top-level of the dispatch loop (Candado 1).
+                os << ind << "_want_bar = true;\n";
+            } else if (ir.stage == ShaderStage::Compute || ir.stage == ShaderStage::Mesh) {
                 // GroupMemoryBarrierWithGroupSync() inside a divergent switch(_pc) CFG loop
                 // causes an immediate GPU threadgroup deadlock (DXGI_ERROR_DEVICE_HUNG) when
                 // lanes take different branches or exit early. Keep full GroupSync for

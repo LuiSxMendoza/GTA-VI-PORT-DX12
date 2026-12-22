@@ -19,7 +19,7 @@ namespace mendoza::shader {
 inline constexpr uint32_t kLifterAbiHash       = 0x4D33000Bu;
 /// Per-stage ABI hashes so unchanged stages reuse warm disk DXIL caches.
 inline constexpr uint32_t kLifterAbiHashVsPsGs = 0x4D33000Bu;
-inline constexpr uint32_t kLifterAbiHashMs     = 0x4D33000Bu;
+inline constexpr uint32_t kLifterAbiHashMs     = 0x4D33000Cu;
 inline constexpr uint32_t kLifterAbiHashCs     = 0x4D33000Bu;
 
 /// Returns true only when MENDOZA_DX12_DESC_DIAG=1 is set in the environment.

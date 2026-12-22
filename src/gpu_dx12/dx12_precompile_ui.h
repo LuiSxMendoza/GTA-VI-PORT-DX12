@@ -51,6 +51,8 @@ public:
     void draw_live_toast_if_needed(bool in_3d_world, bool bink_active, bool allow_pre_3d_toast,
                                    const PrecompileProgressSnapshot& snap);
 
+    bool is_toast_active() const noexcept { return toast_active_; }
+
     /// Direct draw helper used by both Mode A (blocking gate) and Mode B (toast).
     void draw_popup(const PrecompileUiRenderState& state);
 

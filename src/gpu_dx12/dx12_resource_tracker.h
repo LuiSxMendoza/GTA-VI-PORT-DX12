@@ -37,6 +37,7 @@ enum Dx12ResStateFlags : uint32_t {
     kDx12ResFlagBuffer          = 1u << 4,
     kDx12ResFlagRenderTarget    = 1u << 5,
     kDx12ResFlagDepthStencil    = 1u << 6,
+    kDx12ResFlagGpuWritten      = 1u << 7,
 };
 
 struct Dx12ResolvedResource {
@@ -101,12 +102,19 @@ public:
                                             D3D12_RESOURCE_STATES initial_state = D3D12_RESOURCE_STATE_COMMON,
                                             bool allow_promote = true);
 
+    /// Lightweight LRU touch for persistent descriptors already bound without acquire_native_resource().
+    void touch_va_lru(uint64_t gpu_va);
+
     /// Track logical D3D12 resource state transitions for barriers & clears.
     void set_resource_state(uint64_t base_va, D3D12_RESOURCE_STATES new_state);
     [[nodiscard]] D3D12_RESOURCE_STATES get_resource_state(uint64_t base_va) const;
 
     /// Clear dirty flag after GPU upload / SW_4KB_S detile completes.
     void clear_dirty_flag(uint64_t base_va);
+
+    /// Mark a promoted resource as written by the GPU (e.g. bound as UAV) so CPU->GPU
+    /// dirty_bufs sync will not overwrite GPU-produced contents with stale host RAM.
+    void mark_gpu_written(uint64_t base_va);
 
     /// Snapshot pending dirty SW_4KB_S textures for GPU detiling (returns up to max_count base VAs).
     size_t collect_dirty_tiled_vas(std::vector<uint64_t>& out_vas, size_t max_count = 16);
@@ -150,6 +158,8 @@ public:
     }
 
     [[nodiscard]] Dx12ResourceTrackerStats get_stats() const;
+
+    void enqueue_deferred_native_release(ID3D12Resource* res, uint64_t frame);
 
 private:
     Dx12ResourceTracker() = default;
@@ -202,7 +212,6 @@ private:
     void sync_dirty_sets_locked(uint64_t va, const TrackedEntry& e);
     void erase_from_dirty_sets_locked(uint64_t va);
     bool overlaps_active_unmap_locked(uint64_t start, uint64_t end) const;
-    void enqueue_deferred_native_release(ID3D12Resource* res, uint64_t frame);
 
     mutable std::shared_mutex map_mtx_;
     std::map<uint64_t, TrackedEntry> by_va_;

@@ -24,6 +24,7 @@
 #include <deque>
 #include <filesystem>
 #include <mutex>
+#include <shared_mutex>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -387,7 +388,7 @@ private:
     bool                                                runtime_variants_dirty_ = false;
     std::atomic<bool>                                   fast_exit_after_shutdown_{false};
 
-    mutable std::mutex     lib_mtx_;
+    mutable std::shared_mutex lib_mtx_;
     ID3D12PipelineLibrary1* pipeline_lib_ = nullptr;
     std::vector<uint8_t>   library_blob_; // Must stay alive while pipeline_lib_ exists
     bool                   library_loaded_ = false;

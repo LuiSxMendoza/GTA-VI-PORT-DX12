@@ -96,6 +96,12 @@ bool build_rdna2_cfg(const Rdna2DecodedProgram& prog, Rdna2Cfg& out) {
                 if (i + 1u < n) {
                     is_leader[i + 1u] = 1u;
                 }
+            } else if (prog.stage == ShaderStage::Mesh && inst.opcode == 10u) {
+                // Split right after S_BARRIER in Mesh shaders so the uniform lockstep
+                // barrier at the top of the dispatch loop resumes at the next instruction.
+                if (i + 1u < n) {
+                    is_leader[i + 1u] = 1u;
+                }
             } else {
                 const CfgBranchCond cond = classify_sopp_branch(inst.opcode);
                 if (cond != CfgBranchCond::None) {
@@ -115,6 +121,15 @@ bool build_rdna2_cfg(const Rdna2DecodedProgram& prog, Rdna2Cfg& out) {
                         is_leader[i + 1u] = 1u;
                     }
                 }
+            }
+        }
+        // Split around V_READFIRSTLANE_B32 in Mesh shaders so Wave64 broadcast
+        // can run via the uniform top-level lockstep loop without divergent GroupSync.
+        if (prog.stage == ShaderStage::Mesh &&
+            inst.mnemonic && std::strcmp(inst.mnemonic, "V_READFIRSTLANE_B32") == 0) {
+            is_leader[i] = 1u;
+            if (i + 1u < n) {
+                is_leader[i + 1u] = 1u;
             }
         }
     }

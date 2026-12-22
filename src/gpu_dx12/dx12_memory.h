@@ -164,6 +164,7 @@ private:
     ID3D12Fence*    upload_fence_       = nullptr;
     HANDLE          upload_fence_event_ = nullptr;
     uint64_t        next_fence_value_   = 1;
+    uint64_t        last_timed_out_fence_ = 0;
     std::deque<InFlightSpan>     in_flight_spans_;
     std::deque<DeferredOverflow> deferred_overflows_;
 
