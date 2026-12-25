@@ -101,6 +101,8 @@ struct Dx12UmaSyncPlan {
     bool scan_complete = false;
     bool reached_end = false;
     bool skipped_dedup = false;
+    bool is_targeted = false;
+    uint64_t dirty_subranges_gen = 0;
     std::vector<Dx12UmaSyncPagePlan> pages;
     std::vector<Dx12UmaSyncZeroCopyPage> hash_only_pages;
 };
@@ -268,7 +270,17 @@ public:
 
     [[nodiscard]] Dx12ResourceTrackerStats get_stats() const;
 
-    void enqueue_deferred_native_release(ID3D12Resource* res, uint64_t frame);
+    struct MemoryBreakdownSnapshot {
+        uint64_t deferred_native_count   = 0;
+        uint64_t deferred_native_bytes   = 0;
+        uint64_t deferred_free_count     = 0;
+        uint64_t deferred_free_bytes     = 0;
+        uint64_t uma_sync_metadata_bytes = 0;
+    };
+    [[nodiscard]] MemoryBreakdownSnapshot get_memory_breakdown_snapshot() const noexcept;
+
+    void enqueue_deferred_native_release(ID3D12Resource* res, uint64_t frame, uint64_t size_bytes = 0ULL);
+    void drain_retired_deferred(uint64_t frame_id);
 
 private:
     Dx12ResourceTracker() = default;
@@ -291,6 +303,8 @@ private:
         uint32_t              last_cpu_row_pitch = 0;
         uint64_t              last_used_frame    = 0;
         std::vector<Dx12DirtyByteRange> dirty_cpu_ranges;
+        uint64_t                        dirty_subranges_gen = 0;
+        bool                            dirty_subranges_overflow = false;
         std::shared_ptr<UmaSyncState>   uma_state;
     };
 
@@ -307,11 +321,14 @@ private:
         void*    ptr          = nullptr;
         size_t   size_bytes   = 0;
         uint64_t retire_frame = 0;
+        uint64_t retire_fence = 0;
     };
 
     struct DeferredNativeRelease {
         ID3D12Resource* resource     = nullptr;
+        uint64_t        size_bytes   = 0;
         uint64_t        retire_frame = 0;
+        uint64_t        retire_fence = 0;
     };
 
     static size_t shard_for_page(uint64_t page_idx) {
@@ -341,10 +358,21 @@ private:
     mutable std::mutex unmap_mtx_;
     std::vector<UnmapRange> active_unmaps_;
 
+    struct DeferredUniqueInfo {
+        uint64_t size_bytes = 0;
+        uint32_t ref_count  = 0;
+    };
+
     std::mutex defer_mtx_;
     std::deque<DeferredHostFree> deferred_frees_;
     std::deque<DeferredNativeRelease> deferred_native_releases_;
+    std::unordered_map<ID3D12Resource*, DeferredUniqueInfo> deferred_native_unique_;
     size_t deferred_free_bytes_ = 0;
+    uint64_t deferred_native_bytes_ = 0;
+    std::atomic<uint64_t> deferred_native_count_atomic_{0};
+    std::atomic<uint64_t> deferred_native_bytes_atomic_{0};
+    std::atomic<uint64_t> deferred_free_count_atomic_{0};
+    std::atomic<uint64_t> deferred_free_bytes_atomic_{0};
 
     std::atomic<bool>     initialized_{false};
     std::atomic<uint64_t> latest_frame_{0};

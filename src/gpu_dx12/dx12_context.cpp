@@ -552,6 +552,15 @@ uint64_t Dx12ContextManager::query_vram_usage_mb() const {
     return 0;
 }
 
+uint64_t Dx12ContextManager::query_nonlocal_vram_usage_mb() const {
+    if (!ctx_.adapter) return 0;
+    DXGI_QUERY_VIDEO_MEMORY_INFO info{};
+    if (SUCCEEDED(ctx_.adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &info))) {
+        return static_cast<uint64_t>(info.CurrentUsage) / (1024ULL * 1024ULL);
+    }
+    return 0;
+}
+
 static const char* removed_reason_name(HRESULT hr) noexcept {
     switch (static_cast<uint32_t>(hr)) {
     case 0x00000000u: return "S_OK";

@@ -85,6 +85,7 @@ void Dx12PipelineManager::unmap_pipeline_library_locked() {
         library_map_view_ = nullptr;
     }
     library_map_size_ = 0;
+    library_map_size_atomic_.store(0ULL, std::memory_order_relaxed);
     if (library_map_) {
         CloseHandle(library_map_);
         library_map_ = nullptr;
@@ -133,6 +134,7 @@ bool Dx12PipelineManager::load_pipeline_library() {
                         library_map_ = hMap;
                         library_map_view_ = static_cast<const uint8_t*>(view);
                         library_map_size_ = static_cast<size_t>(sz);
+                        library_map_size_atomic_.store(static_cast<uint64_t>(sz), std::memory_order_relaxed);
                         HRESULT hr = ctx.device->CreatePipelineLibrary(
                             library_map_view_, library_map_size_, IID_PPV_ARGS(&pipeline_lib_));
                         if (SUCCEEDED(hr) && pipeline_lib_) {
@@ -373,6 +375,7 @@ void Dx12PipelineManager::save_pipeline_library() {
                         library_map_ = hMap;
                         library_map_view_ = static_cast<const uint8_t*>(view);
                         library_map_size_ = saved_bytes;
+                        library_map_size_atomic_.store(static_cast<uint64_t>(saved_bytes), std::memory_order_relaxed);
                         if (FAILED(ctx.device->CreatePipelineLibrary(
                                 library_map_view_, library_map_size_, IID_PPV_ARGS(&pipeline_lib_)))) {
                             pipeline_lib_ = nullptr;

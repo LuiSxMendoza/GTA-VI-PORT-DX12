@@ -826,6 +826,7 @@ bool Dx12BinkOverlay::render_and_present(uint64_t present_frame,
     const double exec_wait_ms  = static_cast<double>(exec_sub.wait_us) * 1e-3;
     const double exec_dbuf_ms  = static_cast<double>(exec_sub.dirty_buf_us) * 1e-3;
     const double exec_ops_ms   = static_cast<double>(exec_sub.ops_us) * 1e-3;
+    const double exec_uma_ms   = static_cast<double>(exec_sub.uma_us) * 1e-3;
     double bink_upload_ms = 0.0;
 
     uint32_t frame_idx = 0;
@@ -1028,7 +1029,7 @@ bool Dx12BinkOverlay::render_and_present(uint64_t present_frame,
         if (bink_perf_samples_ == 0u) return;
         const double inv = 1.0 / static_cast<double>(bink_perf_samples_);
         spdlog::info(
-            "[Bink2-Perf] frame={} samples={} avg_ms(xinput={:.2f} bink_upload={:.2f} exec_batch={:.2f}[det={:.2f} wait={:.2f} dbuf={:.2f} ops={:.2f}] present={:.2f}) fps={:.1f}",
+            "[Bink2-Perf] frame={} samples={} avg_ms(xinput={:.2f} bink_upload={:.2f} exec_batch={:.2f}[det={:.2f} wait={:.2f} dbuf={:.2f} ops={:.2f} uma_pre={:.2f}] present={:.2f}) fps={:.1f}",
             fnum, bink_perf_samples_,
             bink_perf_xinput_ms_ * inv,
             bink_perf_upload_ms_ * inv,
@@ -1037,6 +1038,7 @@ bool Dx12BinkOverlay::render_and_present(uint64_t present_frame,
             bink_perf_exec_wait_ms_ * inv,
             bink_perf_exec_dbuf_ms_ * inv,
             bink_perf_exec_ops_ms_ * inv,
+            bink_perf_exec_uma_ms_ * inv,
             bink_perf_present_ms_ * inv,
             fps);
         bink_perf_samples_      = 0;
@@ -1047,6 +1049,7 @@ bool Dx12BinkOverlay::render_and_present(uint64_t present_frame,
         bink_perf_exec_wait_ms_ = 0.0;
         bink_perf_exec_dbuf_ms_ = 0.0;
         bink_perf_exec_ops_ms_  = 0.0;
+        bink_perf_exec_uma_ms_  = 0.0;
         bink_perf_present_ms_   = 0.0;
     };
 
@@ -1058,6 +1061,7 @@ bool Dx12BinkOverlay::render_and_present(uint64_t present_frame,
         bink_perf_exec_wait_ms_ += exec_wait_ms;
         bink_perf_exec_dbuf_ms_ += exec_dbuf_ms;
         bink_perf_exec_ops_ms_  += exec_ops_ms;
+        bink_perf_exec_uma_ms_  += exec_uma_ms;
         bink_perf_present_ms_   += present_ms;
         ++bink_perf_samples_;
         if (bink_perf_samples_ >= 60u) {
@@ -1073,6 +1077,7 @@ bool Dx12BinkOverlay::render_and_present(uint64_t present_frame,
             world3d_perf_wait_ms_    += exec_wait_ms;
             world3d_perf_dbuf_ms_    += exec_dbuf_ms;
             world3d_perf_ops_ms_     += exec_ops_ms;
+            world3d_perf_uma_ms_     += exec_uma_ms;
             world3d_perf_present_ms_ += present_ms;
             ++world3d_perf_samples_;
             if (world3d_perf_samples_ >= 15u || world3d_frames_seen_ == 1u) {
@@ -1085,13 +1090,14 @@ bool Dx12BinkOverlay::render_and_present(uint64_t present_frame,
                 const std::string skip_str = Dx12MemoryManager::format_promotion_telemetry(
                     Dx12MemoryManager::instance().get_promotion_telemetry());
                 spdlog::info(
-                    "[World3D-Perf] frame={} w3d_f={} draws={} samples={} avg_ms(exec_batch={:.2f}[det={:.2f} wait={:.2f} dbuf={:.2f} ops={:.2f}] present={:.2f}) fps={:.1f} up(ov={} stalls={} wraps={}) {} {}",
+                    "[World3D-Perf] frame={} w3d_f={} draws={} samples={} avg_ms(exec_batch={:.2f}[det={:.2f} wait={:.2f} dbuf={:.2f} ops={:.2f} uma_pre={:.2f}] present={:.2f}) fps={:.1f} up(ov={} stalls={} wraps={}) {} {}",
                     present_frame, world3d_frames_seen_, st.dx12_draws, world3d_perf_samples_,
                     world3d_perf_exec_ms_ * inv,
                     world3d_perf_det_ms_ * inv,
                     world3d_perf_wait_ms_ * inv,
                     world3d_perf_dbuf_ms_ * inv,
                     world3d_perf_ops_ms_ * inv,
+                    world3d_perf_uma_ms_ * inv,
                     world3d_perf_present_ms_ * inv,
                     fps,
                     ms.upload_overflow_count, ms.upload_fence_stalls, ms.upload_wrap_count,
@@ -1102,15 +1108,16 @@ bool Dx12BinkOverlay::render_and_present(uint64_t present_frame,
                 world3d_perf_wait_ms_    = 0.0;
                 world3d_perf_dbuf_ms_    = 0.0;
                 world3d_perf_ops_ms_     = 0.0;
+                world3d_perf_uma_ms_     = 0.0;
                 world3d_perf_present_ms_ = 0.0;
             }
         } else if (exec_batch_ms >= 250.0 && world3d_slow_logs_ < 20u) {
             ++world3d_slow_logs_;
             const auto ms = Dx12MemoryManager::instance().get_stats();
             spdlog::info(
-                "[World3D-SlowFrame] frame={} draws={} exec_batch={:.2f}[det={:.2f} wait={:.2f} dbuf={:.2f} ops={:.2f}] present={:.2f} fps={:.1f} up(ov={} stalls={} wraps={})",
+                "[World3D-SlowFrame] frame={} draws={} exec_batch={:.2f}[det={:.2f} wait={:.2f} dbuf={:.2f} ops={:.2f} uma_pre={:.2f}] present={:.2f} fps={:.1f} up(ov={} stalls={} wraps={})",
                 present_frame, st.dx12_draws,
-                exec_batch_ms, exec_det_ms, exec_wait_ms, exec_dbuf_ms, exec_ops_ms,
+                exec_batch_ms, exec_det_ms, exec_wait_ms, exec_dbuf_ms, exec_ops_ms, exec_uma_ms,
                 present_ms, fps,
                 ms.upload_overflow_count, ms.upload_fence_stalls, ms.upload_wrap_count);
         }

@@ -107,4 +107,13 @@ uintptr_t resolve_gpu_alias_readable_va(uintptr_t va);
 /// Returns the paired GPU-alias / CPU-coherent physical arena base VAs and size (0 if none).
 void get_phys_alias_info(uintptr_t& out_gpu_base, uintptr_t& out_cpu_base, size_t& out_size);
 
+/// Lock-free snapshot of emulated guest memory ownership (for [Dx12Memory] Pressure breakdown).
+struct GuestMemoryBreakdown {
+    uint64_t unified_allocated_bytes = 0;
+    uint64_t phys_committed_bytes    = 0;
+    uint64_t phys_allocated_bytes    = 0;
+    uint64_t phys_mapped_bytes       = 0;
+};
+GuestMemoryBreakdown get_guest_memory_breakdown() noexcept;
+
 } // namespace mendoza::os

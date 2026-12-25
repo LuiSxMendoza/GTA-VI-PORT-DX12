@@ -192,6 +192,11 @@ public:
         return fast_exit_after_shutdown_.load(std::memory_order_acquire);
     }
 
+    /// Lock-free byte size of the currently mapped ID3D12PipelineLibrary1 backing blob.
+    [[nodiscard]] uint64_t pipeline_cache_bytes() const noexcept {
+        return library_map_size_atomic_.load(std::memory_order_relaxed);
+    }
+
 private:
     Dx12PipelineManager() = default;
     ~Dx12PipelineManager() = default;
@@ -394,6 +399,7 @@ private:
     HANDLE                 library_map_  = nullptr;
     const uint8_t*         library_map_view_ = nullptr;
     size_t                 library_map_size_ = 0;
+    std::atomic<uint64_t>  library_map_size_atomic_{0};
     bool                   library_loaded_ = false;
     bool                   library_dirty_  = false;
     void unmap_pipeline_library_locked();

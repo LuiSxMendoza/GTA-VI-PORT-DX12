@@ -217,6 +217,11 @@ bool com_is_mem_writable(void* ptr, size_t bytes);
 size_t com_safe_memcpy_from_guest(void* dst, const void* src, size_t max_bytes);
 void com_invalidate_mem_probe_cache();
 void com_invalidate_mem_probe_neg_cache();
+void com_invalidate_mem_probe_addr(uintptr_t addr);
+bool com_query_mem_region_cached(uintptr_t addr,
+                                 uintptr_t& out_reg_end,
+                                 bool& out_readable,
+                                 bool* out_from_cache = nullptr);
 inline bool is_mendoza_com_obj(const void* ptr) {
     const uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
     if (addr < 0x10000ULL || addr >= 0x00007FFFFFFF0000ULL || (addr & 7ULL) != 0ULL) return false;

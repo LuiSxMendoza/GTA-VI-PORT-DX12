@@ -62,6 +62,7 @@ static void shutdown_gpu_resources_impl(bool from_present) {
     Dx12CommandExecutor::instance().shutdown();
     Dx12PipelineManager::instance().shutdown();
     if (Dx12PipelineManager::instance().wants_fast_exit()) {
+        Dx12DescriptorManager::instance().log_stats_summary("FastExit");
         return;
     }
     Dx12CommandBridge::instance().shutdown();

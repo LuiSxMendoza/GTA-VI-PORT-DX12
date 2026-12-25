@@ -624,6 +624,98 @@ struct MemProbeThreadCache {
         out_from_cache = false;
         return true;
     }
+
+    bool lookup_region_or_query(uintptr_t addr,
+                                uintptr_t& out_end,
+                                bool& out_readable,
+                                bool& out_from_cache) noexcept {
+        sync_epoch();
+        if (pos_count > 0) {
+            if (last_hit < pos_count) {
+                const auto& r = pos[last_hit];
+                if (addr >= r.base && addr < r.end) {
+                    out_end = r.end;
+                    out_readable = true;
+                    out_from_cache = true;
+                    return true;
+                }
+            }
+            size_t lo = 0;
+            size_t hi = pos_count;
+            while (lo < hi) {
+                const size_t mid = lo + ((hi - lo) >> 1);
+                if (pos[mid].base <= addr) lo = mid + 1;
+                else hi = mid;
+            }
+            if (lo > 0) {
+                const size_t idx = lo - 1;
+                const auto& r = pos[idx];
+                if (addr >= r.base && addr < r.end) {
+                    last_hit = idx;
+                    out_end = r.end;
+                    out_readable = true;
+                    out_from_cache = true;
+                    return true;
+                }
+            }
+        }
+
+        for (size_t i = 0; i < neg_count; ++i) {
+            if (addr >= neg[i].base && addr < neg[i].end) {
+                const uintptr_t hit_end = neg[i].end;
+                if (i > 0) {
+                    const NegRegion hit = neg[i];
+                    for (size_t j = i; j > 0; --j) neg[j] = neg[j - 1];
+                    neg[0] = hit;
+                }
+                out_end = hit_end;
+                out_readable = false;
+                out_from_cache = true;
+                return true;
+            }
+        }
+
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (VirtualQuery(reinterpret_cast<const void*>(addr), &mbi, sizeof(mbi)) == 0) {
+            return false;
+        }
+        const uintptr_t reg_base = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+        const uintptr_t reg_end  = reg_base + static_cast<uintptr_t>(mbi.RegionSize);
+        if (reg_end <= addr) return false;
+        if (mbi.State != MEM_COMMIT) {
+            insert_neg(reg_base, reg_end);
+            out_end = reg_end;
+            out_readable = false;
+            out_from_cache = false;
+            return true;
+        }
+        const DWORD prot = mbi.Protect & 0xFFu;
+        if (prot == PAGE_NOACCESS || (mbi.Protect & PAGE_GUARD)) {
+            insert_neg(reg_base, reg_end);
+            out_end = reg_end;
+            out_readable = false;
+            out_from_cache = false;
+            return true;
+        }
+        const bool readable =
+            (prot == PAGE_READONLY || prot == PAGE_READWRITE || prot == PAGE_WRITECOPY ||
+             prot == PAGE_EXECUTE_READ || prot == PAGE_EXECUTE_READWRITE ||
+             prot == PAGE_EXECUTE_WRITECOPY);
+        if (!readable) {
+            insert_neg(reg_base, reg_end);
+            out_end = reg_end;
+            out_readable = false;
+            out_from_cache = false;
+            return true;
+        }
+        const bool writable = (prot == PAGE_READWRITE || prot == PAGE_WRITECOPY ||
+                               prot == PAGE_EXECUTE_READWRITE || prot == PAGE_EXECUTE_WRITECOPY);
+        insert_pos(reg_base, reg_end, writable);
+        out_end = reg_end;
+        out_readable = true;
+        out_from_cache = false;
+        return true;
+    }
 };
 
 thread_local MemProbeThreadCache g_tls_mem_cache;
@@ -749,6 +841,30 @@ bool com_is_mem_readable(const void* ptr, size_t bytes) {
         cur += step;
         rem -= step;
     }
+    return true;
+}
+
+void com_invalidate_mem_probe_addr(uintptr_t addr) {
+    g_tls_mem_cache.invalidate_pos_addr(addr);
+}
+
+bool com_query_mem_region_cached(uintptr_t addr,
+                                 uintptr_t& out_reg_end,
+                                 bool& out_readable,
+                                 bool* out_from_cache) {
+    out_reg_end = 0;
+    out_readable = false;
+    if (out_from_cache) *out_from_cache = false;
+    if (addr < kMinValidUserAddr || addr >= kMaxValidUserAddr) return false;
+    bool from_cache = false;
+    uintptr_t reg_end = 0;
+    bool readable = false;
+    if (!g_tls_mem_cache.lookup_region_or_query(addr, reg_end, readable, from_cache)) {
+        return false;
+    }
+    out_reg_end = reg_end;
+    out_readable = readable;
+    if (out_from_cache) *out_from_cache = from_cache;
     return true;
 }
 

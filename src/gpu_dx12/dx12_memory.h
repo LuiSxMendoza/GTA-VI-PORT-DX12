@@ -38,6 +38,7 @@ struct Dx12MemoryStats {
     uint64_t upload_bytes_total       = 0;
     uint64_t upload_overflow_count    = 0;
     uint64_t upload_wrap_count        = 0;
+    uint64_t upload_idle_reset_count  = 0;
     uint64_t upload_fence_stalls      = 0;
     uint64_t guest_upload_allocs      = 0;
     uint64_t guest_upload_bytes       = 0;
@@ -108,9 +109,13 @@ public:
                                           D3D12_HEAP_TYPE heap_type,
                                           D3D12_RESOURCE_STATES initial_state);
 
-    /// Check local VRAM usage against 85% of vram_budget_mb; evict cold resources
+    /// Check local VRAM/RAM usage against thresholds; evict cold resources
     /// from Dx12ResourceTracker when pressure exceeds threshold.
-    void check_vram_budget_and_evict(uint64_t current_frame);
+    /// Returns total bytes deferred-evicted (tracker + alias cache).
+    uint64_t check_vram_budget_and_evict(uint64_t current_frame);
+
+    /// Lock-free check (within 100 ms TTL) whether PrivRAM is at or above kPrivRamSmallBufHardMb.
+    [[nodiscard]] bool is_small_buf_priv_pressured() const noexcept;
 
     /// Track guest AllocateUploadMemory (slot 148) telemetry.
     void record_guest_upload_alloc(size_t bytes);
@@ -129,8 +134,17 @@ public:
         return zero_copy_section_opt_in_;
     }
     [[nodiscard]] uint64_t vram_budget_mb() const { return vram_budget_mb_; }
+    /// Real in-flight Upload Ring wraps (head wrapped to 0 before ring_tail_).
     [[nodiscard]] uint64_t upload_wrap_count() const {
         return upload_wrap_count_.load(std::memory_order_relaxed);
+    }
+    /// Idle Upload Ring resets (head reset to 0 after all in-flight spans completed).
+    [[nodiscard]] uint64_t upload_idle_reset_count() const {
+        return upload_idle_reset_count_.load(std::memory_order_relaxed);
+    }
+    /// Monotonic epoch incremented on BOTH real wraps and idle resets (safe for slice reuse checks).
+    [[nodiscard]] uint64_t upload_ring_epoch() const {
+        return upload_ring_epoch_.load(std::memory_order_relaxed);
     }
     [[nodiscard]] Dx12MemoryStats get_stats() const;
 
@@ -158,7 +172,8 @@ private:
         D3D12_HEAP_FLAGS flags = D3D12_HEAP_FLAG_NONE;
     };
 
-    void recycle_completed_locked(uint64_t completed_fence);
+    /// Returns true if ring_head_ was reset from > 0 back to 0 (idle reset).
+    bool recycle_completed_locked(uint64_t completed_fence);
     bool wait_for_fence_value(uint64_t target_value, uint32_t timeout_ms);
     ID3D12Resource* try_alloc_from_default_slab_locked(ID3D12Device10* dev,
                                                        const D3D12_RESOURCE_DESC& native_desc,
@@ -204,6 +219,8 @@ private:
     std::atomic<uint64_t> upload_bytes_total_{0};
     std::atomic<uint64_t> upload_overflow_count_{0};
     std::atomic<uint64_t> upload_wrap_count_{0};
+    std::atomic<uint64_t> upload_idle_reset_count_{0};
+    std::atomic<uint64_t> upload_ring_epoch_{0};
     std::atomic<uint64_t> upload_fence_stalls_{0};
     std::atomic<uint64_t> guest_upload_allocs_{0};
     std::atomic<uint64_t> guest_upload_bytes_{0};

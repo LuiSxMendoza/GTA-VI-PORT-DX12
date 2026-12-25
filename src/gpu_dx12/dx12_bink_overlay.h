@@ -99,6 +99,9 @@ public:
     [[nodiscard]] bool bink_replacing() const noexcept {
         return bink_replacing_.load(std::memory_order_relaxed);
     }
+    [[nodiscard]] uint32_t world3d_frames_seen() const noexcept {
+        return world3d_frames_seen_;
+    }
 
     /// ImGui SRV descriptor allocator callbacks (slots 3..kSrvHeapSize-1).
     void alloc_imgui_srv(D3D12_CPU_DESCRIPTOR_HANDLE* out_cpu,
@@ -196,6 +199,7 @@ private:
     double                bink_perf_exec_wait_ms_ = 0.0;
     double                bink_perf_exec_dbuf_ms_ = 0.0;
     double                bink_perf_exec_ops_ms_  = 0.0;
+    double                bink_perf_exec_uma_ms_  = 0.0;
     double                bink_perf_present_ms_   = 0.0;
 
     // [R12] Lightweight World3D performance accumulators & auto-capture counter.
@@ -207,6 +211,7 @@ private:
     double                world3d_perf_wait_ms_   = 0.0;
     double                world3d_perf_dbuf_ms_   = 0.0;
     double                world3d_perf_ops_ms_    = 0.0;
+    double                world3d_perf_uma_ms_    = 0.0;
     double                world3d_perf_present_ms_ = 0.0;
 
     // [R3c Bloque 2 & 3] Strict one-shot Mode A gate + dedicated GPU loading backdrop snapshot

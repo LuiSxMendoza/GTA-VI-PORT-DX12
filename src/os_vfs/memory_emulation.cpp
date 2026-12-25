@@ -92,6 +92,10 @@ std::atomic<uintptr_t>                  g_phys_alias_gpu_base{0};
 std::unique_ptr<std::atomic<uint64_t>[]> g_phys_alias_cpu_bitmap;
 std::unique_ptr<std::atomic<uint64_t>[]> g_phys_alias_gpu_bitmap;
 std::atomic<size_t>                     g_phys_alias_bitmap_pages{0};
+std::atomic<uint64_t>                   g_unified_allocated_bytes{0};
+std::atomic<uint64_t>                   g_phys_committed_bytes{0};
+std::atomic<uint64_t>                   g_phys_allocated_bytes{0};
+std::atomic<uint64_t>                   g_phys_mapped_bytes{0};
 thread_local bool                       tl_in_phys_mutex = false;
 
 void alias_bitmap_set_range_locked(uintptr_t arena_base, uintptr_t va_start, SIZE_T pages, bool mapped) {
@@ -187,6 +191,7 @@ bool ensure_pfn_run_committed_locked(size_t idx_start, size_t count) {
         for (size_t k = i; k < j; ++k) {
             g_pfn_committed[k].store(1, std::memory_order_release);
         }
+        g_phys_committed_bytes.fetch_add(static_cast<uint64_t>(sub) * kPhysPageSize, std::memory_order_relaxed);
         i = j;
     }
     return true;
@@ -246,6 +251,7 @@ bool arena_map_into_single_gap_locked(PlaceholderArena& arena, uintptr_t gap_lo,
         return false;
     }
     arena.views[va_start] = mv;
+    g_phys_mapped_bytes.fetch_add(static_cast<uint64_t>(mv.pages) * kPhysPageSize, std::memory_order_relaxed);
     alias_bitmap_set_range_locked(arena.base, va_start, mv.pages, true);
     return true;
 }
@@ -324,6 +330,8 @@ void arena_unmap_range_locked(PlaceholderArena& arena, uintptr_t req_start, uint
         // Invalidate again after unmap so no thread that called VirtualQuery between the first
         // notification and UnmapViewOfFile2 can retain a stale cached region.
         mendoza::mem_cache::notify_mem_freed(reinterpret_cast<void*>(cur_va), len);
+        const uint64_t cur_mapped = g_phys_mapped_bytes.load(std::memory_order_relaxed);
+        g_phys_mapped_bytes.store((cur_mapped >= len) ? (cur_mapped - len) : 0ULL, std::memory_order_relaxed);
         cur = arena.views.erase(cur);
     }
     if (unmap_guard_len != 0ULL) {
@@ -486,6 +494,9 @@ void shutdown_phys_pool() {
     g_phys_alias_bitmap_pages.store(0, std::memory_order_release);
     g_phys_alias_cpu_bitmap.reset();
     g_phys_alias_gpu_bitmap.reset();
+    g_phys_committed_bytes.store(0, std::memory_order_relaxed);
+    g_phys_allocated_bytes.store(0, std::memory_order_relaxed);
+    g_phys_mapped_bytes.store(0, std::memory_order_relaxed);
 }
 
 } // namespace
@@ -514,6 +525,7 @@ void MemoryEmulation::shutdown() {
                  allocations_.size(), total_allocated_, peak_allocated_ / (1024ULL * 1024ULL));
     allocations_.clear();
     total_allocated_  = 0;
+    g_unified_allocated_bytes.store(0, std::memory_order_relaxed);
     allocation_count_ = 0;
     initialized_      = false;
 }
@@ -578,6 +590,7 @@ void* MemoryEmulation::allocate_unified(size_t size, size_t alignment) {
     if (ptr) {
         allocations_[reinterpret_cast<uintptr_t>(ptr)] = size;
         total_allocated_ += size;
+        g_unified_allocated_bytes.store(static_cast<uint64_t>(total_allocated_), std::memory_order_relaxed);
         peak_allocated_   = std::max(peak_allocated_, total_allocated_);
         allocation_count_++;
         spdlog::trace("[MemEmu] Allocated {} bytes at 0x{:016X} (total: {} MB)",
@@ -601,6 +614,7 @@ void MemoryEmulation::free_unified(void* ptr) {
         if (it != allocations_.end()) {
             freed_sz = it->second;
             total_allocated_ -= it->second;
+            g_unified_allocated_bytes.store(static_cast<uint64_t>(total_allocated_), std::memory_order_relaxed);
             allocations_.erase(it);
         }
     }
@@ -660,6 +674,7 @@ void* MemoryEmulation::virtual_alloc_tracked(void* addr, size_t size, DWORD win_
             size_t delta = (size > tracked) ? (size - tracked) : 0;
             tracked = std::max(tracked, size);
             total_allocated_ += delta;
+            g_unified_allocated_bytes.store(static_cast<uint64_t>(total_allocated_), std::memory_order_relaxed);
             peak_allocated_ = std::max(peak_allocated_, total_allocated_);
             allocation_count_++;
         } else {
@@ -683,6 +698,7 @@ void* MemoryEmulation::virtual_alloc_tracked(void* addr, size_t size, DWORD win_
             size_t delta = (size > tracked) ? (size - tracked) : 0;
             tracked = std::max(tracked, size);
             total_allocated_ += delta;
+            g_unified_allocated_bytes.store(static_cast<uint64_t>(total_allocated_), std::memory_order_relaxed);
             peak_allocated_ = std::max(peak_allocated_, total_allocated_);
             allocation_count_++;
         }
@@ -966,6 +982,7 @@ MENDOZA_API BOOL __stdcall Mendoza_XMemAllocatePhysicalPages(
             page_numbers[out_idx++] = kPfnBase + (g_pfn_bump + k) * kPfnStep;
         }
         g_pfn_bump += take_bump;
+        g_phys_allocated_bytes.fetch_add(static_cast<uint64_t>(out_idx) * kPhysPageSize, std::memory_order_relaxed);
         if (out_idx < count) {
             spdlog::error("[xmem.dll] XMemAllocatePhysicalPages exhausted 16 GiB physical pool (req={}, got={})",
                           count, out_idx);
@@ -1038,6 +1055,9 @@ MENDOZA_API BOOL __stdcall Mendoza_XMemFreePhysicalPages(
                     break;
                 }
             }
+            const uint64_t freed_phys = static_cast<uint64_t>(run) * kPhysPageSize;
+            const uint64_t cur_alloc = g_phys_allocated_bytes.load(std::memory_order_relaxed);
+            g_phys_allocated_bytes.store((cur_alloc >= freed_phys) ? (cur_alloc - freed_phys) : 0ULL, std::memory_order_relaxed);
             i += run;
         }
     }
@@ -1374,6 +1394,15 @@ void get_phys_alias_info(uintptr_t& out_gpu_base, uintptr_t& out_cpu_base, size_
     out_gpu_base = g_phys_alias_gpu_base.load(std::memory_order_acquire);
     out_cpu_base = g_phys_alias_cpu_base.load(std::memory_order_acquire);
     out_size     = g_phys_alias_size.load(std::memory_order_acquire);
+}
+
+GuestMemoryBreakdown get_guest_memory_breakdown() noexcept {
+    GuestMemoryBreakdown b{};
+    b.unified_allocated_bytes = g_unified_allocated_bytes.load(std::memory_order_relaxed);
+    b.phys_committed_bytes    = g_phys_committed_bytes.load(std::memory_order_relaxed);
+    b.phys_allocated_bytes    = g_phys_allocated_bytes.load(std::memory_order_relaxed);
+    b.phys_mapped_bytes       = g_phys_mapped_bytes.load(std::memory_order_relaxed);
+    return b;
 }
 
 uintptr_t resolve_gpu_alias_readable_va(uintptr_t va) {

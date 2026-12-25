@@ -6,9 +6,11 @@
 
 #include "dx12_com_wrappers.h"
 #include "../os_vfs/memory_emulation.h"
+#include "dx12_cmdlist_draw.h"
 #include "dx12_context.h"
 #include "dx12_memory.h"
 #include "dx12_slot70.h"
+#include "../diagnostics/veh_handler.h"
 
 #include <spdlog/spdlog.h>
 
@@ -59,13 +61,23 @@ bool uma_protection_readable(DWORD protect) noexcept {
            base == PAGE_EXECUTE_WRITECOPY;
 }
 
+static int seh_uma_fault_filter(unsigned long code) noexcept {
+    return (code == EXCEPTION_ACCESS_VIOLATION || code == EXCEPTION_IN_PAGE_ERROR)
+        ? EXCEPTION_EXECUTE_HANDLER
+        : EXCEPTION_CONTINUE_SEARCH;
+}
+
 bool seh_copy_uma_region(void* dst, const void* src, size_t bytes) noexcept {
+    mendoza::diagnostics::VehHandler::enter_seh_guard();
+    bool ok = false;
     __try {
         std::memcpy(dst, src, bytes);
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
+        ok = true;
+    } __except (seh_uma_fault_filter(GetExceptionCode())) {
+        ok = false;
     }
+    mendoza::diagnostics::VehHandler::leave_seh_guard();
+    return ok;
 }
 
 bool seh_hash_uma_page_u64(const void* page_ptr,
@@ -73,6 +85,8 @@ bool seh_hash_uma_page_u64(const void* page_ptr,
                            uint64_t& out_nonzero_mask) noexcept {
     constexpr uint64_t kFnvOffset = 14695981039346656037ULL;
     constexpr uint64_t kFnvPrime  = 1099511628211ULL;
+    mendoza::diagnostics::VehHandler::enter_seh_guard();
+    bool ok = false;
     __try {
         const uint8_t* bytes = static_cast<const uint8_t*>(page_ptr);
         uint64_t h = kFnvOffset;
@@ -91,10 +105,12 @@ bool seh_hash_uma_page_u64(const void* page_ptr,
         }
         out_hash = h;
         out_nonzero_mask = nz_mask;
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
+        ok = true;
+    } __except (seh_uma_fault_filter(GetExceptionCode())) {
+        ok = false;
     }
+    mendoza::diagnostics::VehHandler::leave_seh_guard();
+    return ok;
 }
 
 void hash_uma_buffer_u64(const uint8_t bytes[kUmaPageBytes],
@@ -270,6 +286,10 @@ void Dx12ResourceTracker::shutdown() {
             if (item.resource) item.resource->Release();
         }
         deferred_native_releases_.clear();
+        deferred_native_unique_.clear();
+        deferred_native_bytes_ = 0;
+        deferred_native_count_atomic_.store(0, std::memory_order_relaxed);
+        deferred_native_bytes_atomic_.store(0, std::memory_order_relaxed);
 
         for (auto& df : deferred_frees_) {
             if (df.ptr) {
@@ -279,6 +299,8 @@ void Dx12ResourceTracker::shutdown() {
         }
         deferred_frees_.clear();
         deferred_free_bytes_ = 0;
+        deferred_free_count_atomic_.store(0, std::memory_order_relaxed);
+        deferred_free_bytes_atomic_.store(0, std::memory_order_relaxed);
     }
 
     {
@@ -300,26 +322,70 @@ void Dx12ResourceTracker::shutdown() {
 
 void Dx12ResourceTracker::on_frame_begin(uint64_t frame_id) {
     latest_frame_.store(frame_id, std::memory_order_relaxed);
+    drain_retired_deferred(frame_id);
+}
+
+void Dx12ResourceTracker::drain_retired_deferred(uint64_t frame_id) {
+    if (!initialized_.load(std::memory_order_acquire)) return;
+
+    const uint64_t completed_fence = Dx12CommandExecutor::instance().completed_gpu_fence();
+    const bool gpu_lost = (Dx12ContextManager::instance().device_lost_count() > 0u ||
+                           completed_fence == UINT64_MAX);
 
     std::vector<ID3D12Resource*> release_now;
     std::vector<void*> free_now;
-    {
+    if (!gpu_lost) {
         std::lock_guard lk(defer_mtx_);
-        while (!deferred_native_releases_.empty() &&
-               deferred_native_releases_.front().retire_frame <= frame_id) {
-            release_now.push_back(deferred_native_releases_.front().resource);
-            deferred_native_releases_.pop_front();
-        }
-        while (!deferred_frees_.empty() &&
-               deferred_frees_.front().retire_frame <= frame_id) {
-            free_now.push_back(deferred_frees_.front().ptr);
-            if (deferred_free_bytes_ >= deferred_frees_.front().size_bytes) {
-                deferred_free_bytes_ -= deferred_frees_.front().size_bytes;
+        size_t write_idx = 0;
+        for (size_t i = 0; i < deferred_native_releases_.size(); ++i) {
+            const DeferredNativeRelease item = deferred_native_releases_[i];
+            const bool ready = (item.retire_fence != 0ULL)
+                ? (frame_id >= item.retire_frame && completed_fence >= item.retire_fence)
+                : (frame_id >= item.retire_frame);
+            if (ready) {
+                release_now.push_back(item.resource);
+                auto uit = deferred_native_unique_.find(item.resource);
+                if (uit != deferred_native_unique_.end()) {
+                    if (uit->second.ref_count <= 1u) {
+                        const uint64_t uniq_sz = uit->second.size_bytes;
+                        deferred_native_bytes_ = (deferred_native_bytes_ >= uniq_sz)
+                            ? (deferred_native_bytes_ - uniq_sz) : 0ULL;
+                        deferred_native_unique_.erase(uit);
+                    } else {
+                        --uit->second.ref_count;
+                    }
+                }
             } else {
-                deferred_free_bytes_ = 0;
+                if (write_idx != i) {
+                    deferred_native_releases_[write_idx] = item;
+                }
+                ++write_idx;
             }
-            deferred_frees_.pop_front();
         }
+        deferred_native_releases_.resize(write_idx);
+        deferred_native_count_atomic_.store(deferred_native_releases_.size(), std::memory_order_relaxed);
+        deferred_native_bytes_atomic_.store(deferred_native_bytes_, std::memory_order_relaxed);
+
+        size_t free_write_idx = 0;
+        for (size_t i = 0; i < deferred_frees_.size(); ++i) {
+            const DeferredHostFree item = deferred_frees_[i];
+            const bool ready = (item.retire_fence != 0ULL)
+                ? (frame_id >= item.retire_frame && completed_fence >= item.retire_fence)
+                : (frame_id >= item.retire_frame);
+            if (ready) {
+                free_now.push_back(item.ptr);
+                deferred_free_bytes_ = (deferred_free_bytes_ >= item.size_bytes)
+                    ? (deferred_free_bytes_ - item.size_bytes) : 0ULL;
+            } else {
+                if (free_write_idx != i) {
+                    deferred_frees_[free_write_idx] = item;
+                }
+                ++free_write_idx;
+            }
+        }
+        deferred_frees_.resize(free_write_idx);
+        deferred_free_count_atomic_.store(deferred_frees_.size(), std::memory_order_relaxed);
+        deferred_free_bytes_atomic_.store(deferred_free_bytes_, std::memory_order_relaxed);
     }
 
     for (ID3D12Resource* r : release_now) {
@@ -402,14 +468,56 @@ bool Dx12ResourceTracker::overlaps_active_unmap_locked(uint64_t start, uint64_t 
     return false;
 }
 
-void Dx12ResourceTracker::enqueue_deferred_native_release(ID3D12Resource* res, uint64_t frame) {
+Dx12ResourceTracker::MemoryBreakdownSnapshot Dx12ResourceTracker::get_memory_breakdown_snapshot() const noexcept {
+    MemoryBreakdownSnapshot snap{};
+    snap.deferred_native_count   = deferred_native_count_atomic_.load(std::memory_order_relaxed);
+    snap.deferred_native_bytes   = deferred_native_bytes_atomic_.load(std::memory_order_relaxed);
+    snap.deferred_free_count     = deferred_free_count_atomic_.load(std::memory_order_relaxed);
+    snap.deferred_free_bytes     = deferred_free_bytes_atomic_.load(std::memory_order_relaxed);
+    snap.uma_sync_metadata_bytes = static_cast<uint64_t>(uma_sync_metadata_bytes_.load(std::memory_order_relaxed));
+    return snap;
+}
+
+void Dx12ResourceTracker::enqueue_deferred_native_release(ID3D12Resource* res, uint64_t frame, uint64_t size_bytes) {
     if (!res) return;
     if (!initialized_.load(std::memory_order_acquire)) {
         res->Release();
         return;
     }
+    const uint64_t sub_fence = Dx12CommandExecutor::instance().pending_or_next_gpu_fence();
+    const uint64_t retire_frame = (sub_fence > 0ULL) ? (frame + 1ULL) : (frame + kDeferredRetireLatencyFrames);
+    {
+        std::lock_guard lk(defer_mtx_);
+        auto uit = deferred_native_unique_.find(res);
+        if (uit != deferred_native_unique_.end()) {
+            ++uit->second.ref_count;
+            deferred_native_releases_.push_back({res, uit->second.size_bytes, retire_frame, sub_fence});
+            deferred_native_count_atomic_.store(deferred_native_releases_.size(), std::memory_order_relaxed);
+            return;
+        }
+    }
+    if (size_bytes == 0ULL) {
+        const D3D12_RESOURCE_DESC rdesc = res->GetDesc();
+        if (rdesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+            size_bytes = rdesc.Width;
+        } else if (auto* dev = Dx12ContextManager::instance().ctx().device) {
+            const D3D12_RESOURCE_ALLOCATION_INFO ai = dev->GetResourceAllocationInfo(0, 1, &rdesc);
+            if (ai.SizeInBytes != UINT64_MAX) {
+                size_bytes = ai.SizeInBytes;
+            }
+        }
+    }
     std::lock_guard lk(defer_mtx_);
-    deferred_native_releases_.push_back({res, frame + kDeferredRetireLatencyFrames});
+    auto [uit, inserted] = deferred_native_unique_.emplace(res, DeferredUniqueInfo{size_bytes, 1u});
+    if (inserted) {
+        deferred_native_bytes_ += size_bytes;
+    } else {
+        ++uit->second.ref_count;
+        size_bytes = uit->second.size_bytes;
+    }
+    deferred_native_releases_.push_back({res, size_bytes, retire_frame, sub_fence});
+    deferred_native_count_atomic_.store(deferred_native_releases_.size(), std::memory_order_relaxed);
+    deferred_native_bytes_atomic_.store(deferred_native_bytes_, std::memory_order_relaxed);
 }
 
 void Dx12ResourceTracker::register_resource(MendozaResourceX* res) {
@@ -466,7 +574,7 @@ void Dx12ResourceTracker::register_resource(MendozaResourceX* res) {
         dx12_slot70_on_resource_evicted(entry.base_va, replaced_native);
         promoted_native_count_.fetch_sub(1, std::memory_order_relaxed);
         promoted_vram_bytes_.fetch_sub(replaced_vram, std::memory_order_relaxed);
-        enqueue_deferred_native_release(replaced_native, latest_frame_.load(std::memory_order_relaxed));
+        enqueue_deferred_native_release(replaced_native, latest_frame_.load(std::memory_order_relaxed), replaced_vram);
     }
     registered_total_.fetch_add(1, std::memory_order_relaxed);
 }
@@ -563,7 +671,7 @@ bool Dx12ResourceTracker::register_untracked_texture(uint64_t base_va,
         dx12_slot70_on_resource_evicted(rn.base_va, rn.res);
         promoted_native_count_.fetch_sub(1, std::memory_order_relaxed);
         promoted_vram_bytes_.fetch_sub(rn.vram_bytes, std::memory_order_relaxed);
-        enqueue_deferred_native_release(rn.res, retire_frame);
+        enqueue_deferred_native_release(rn.res, retire_frame, rn.vram_bytes);
     }
     return true;
 }
@@ -594,7 +702,7 @@ void Dx12ResourceTracker::unregister_resource(MendozaResourceX* res) {
         dx12_slot70_on_resource_evicted(retired_va, to_retire);
         promoted_native_count_.fetch_sub(1, std::memory_order_relaxed);
         promoted_vram_bytes_.fetch_sub(retired_vram, std::memory_order_relaxed);
-        enqueue_deferred_native_release(to_retire, latest_frame_.load(std::memory_order_relaxed));
+        enqueue_deferred_native_release(to_retire, latest_frame_.load(std::memory_order_relaxed), retired_vram);
     }
 }
 
@@ -792,6 +900,7 @@ void Dx12ResourceTracker::clear_dirty_flag(uint64_t base_va) {
     if (auto it = by_va_.find(base_va); it != by_va_.end()) {
         it->second.state_flags &= ~(kDx12ResFlagDirtyCpuWrite | kDx12ResFlagDirtyCpuSubRanges);
         it->second.dirty_cpu_ranges.clear();
+        it->second.dirty_subranges_overflow = false;
         it->second.last_used_frame = latest_frame_.load(std::memory_order_relaxed);
         sync_dirty_sets_locked(base_va, it->second);
     }
@@ -871,8 +980,8 @@ namespace {
 constexpr uint64_t kDirtySubRangeMergeGap = 0ULL;
 constexpr size_t   kMaxDirtySubRanges     = 64u;
 
-void add_coalesced_dirty_range(std::vector<Dx12DirtyByteRange>& ranges, uint64_t off, uint64_t sz) {
-    if (sz == 0ULL) return;
+bool add_coalesced_dirty_range(std::vector<Dx12DirtyByteRange>& ranges, uint64_t off, uint64_t sz) {
+    if (sz == 0ULL) return false;
     const uint64_t start = off;
     const uint64_t end   = (UINT64_MAX - off < sz) ? UINT64_MAX : (off + sz);
 
@@ -902,7 +1011,9 @@ void add_coalesced_dirty_range(std::vector<Dx12DirtyByteRange>& ranges, uint64_t
                          ranges.begin() + static_cast<ptrdiff_t>(j));
         }
     }
+    bool overflowed = false;
     while (ranges.size() > kMaxDirtySubRanges) {
+        overflowed = true;
         // Merge the two ranges with the smallest gap to keep memory bounded without dropping CPU writes.
         size_t best_idx = 0;
         uint64_t best_gap = UINT64_MAX;
@@ -922,6 +1033,7 @@ void add_coalesced_dirty_range(std::vector<Dx12DirtyByteRange>& ranges, uint64_t
         ranges[best_idx].size = new_end - a_st;
         ranges.erase(ranges.begin() + static_cast<ptrdiff_t>(best_idx + 1u));
     }
+    return overflowed;
 }
 } // namespace
 
@@ -949,11 +1061,14 @@ void Dx12ResourceTracker::restore_dirty_cpu_ranges(uint64_t base_va,
         for (const auto& r : ranges) {
             if (r.offset < it->second.size_bytes && r.size > 0ULL) {
                 const uint64_t clamped_sz = (std::min<uint64_t>)(r.size, it->second.size_bytes - r.offset);
-                add_coalesced_dirty_range(it->second.dirty_cpu_ranges, r.offset, clamped_sz);
+                if (add_coalesced_dirty_range(it->second.dirty_cpu_ranges, r.offset, clamped_sz)) {
+                    it->second.dirty_subranges_overflow = true;
+                }
             }
         }
         if (!it->second.dirty_cpu_ranges.empty()) {
             it->second.state_flags |= kDx12ResFlagDirtyCpuSubRanges;
+            ++it->second.dirty_subranges_gen;
             sync_dirty_sets_locked(base_va, it->second);
         }
     }
@@ -1009,7 +1124,11 @@ bool Dx12ResourceTracker::prepare_uma_sync_plan(uint64_t base_va,
     std::shared_ptr<UmaSyncState> retired_old;
     const void* cpu_ptr = nullptr;
     uint64_t size_bytes = 0ULL;
-    bool has_explicit_dirty = false;
+    bool has_full_dirty = false;
+    bool has_sub_dirty = false;
+    bool sub_overflow_snap = false;
+    uint64_t sub_gen_snap = 0ULL;
+    std::vector<Dx12DirtyByteRange> dirty_ranges_snap;
     bool snapshot_ok = false;
     {
         std::unique_lock lk(map_mtx_);
@@ -1022,8 +1141,15 @@ bool Dx12ResourceTracker::prepare_uma_sync_plan(uint64_t base_va,
             if (state) {
                 cpu_ptr = it->second.guest_res->cpu_ptr;
                 size_bytes = it->second.size_bytes;
-                has_explicit_dirty =
-                    (it->second.state_flags & (kDx12ResFlagDirtyCpuWrite | kDx12ResFlagDirtyCpuSubRanges)) != 0u;
+                has_full_dirty = (it->second.state_flags & kDx12ResFlagDirtyCpuWrite) != 0u;
+                has_sub_dirty  = (it->second.state_flags & kDx12ResFlagDirtyCpuSubRanges) != 0u;
+                sub_overflow_snap = it->second.dirty_subranges_overflow;
+                sub_gen_snap   = it->second.dirty_subranges_gen;
+                if (!has_full_dirty && has_sub_dirty && !sub_overflow_snap && !it->second.dirty_cpu_ranges.empty()) {
+                    const size_t n = (std::min<size_t>)(it->second.dirty_cpu_ranges.size(), kMaxDirtySubRanges);
+                    dirty_ranges_snap.assign(it->second.dirty_cpu_ranges.begin(),
+                                             it->second.dirty_cpu_ranges.begin() + n);
+                }
                 snapshot_ok = true;
             }
         }
@@ -1055,7 +1181,7 @@ bool Dx12ResourceTracker::prepare_uma_sync_plan(uint64_t base_va,
     if (page_count == 0u) return false;
 
     // Deduplication: <= 1 full sweep per frame per resource unless explicitly dirtied.
-    if (!has_explicit_dirty &&
+    if (!has_full_dirty && !has_sub_dirty &&
         state->last_synced_frame == current_frame &&
         state->next_scan_page == 0u) {
         out_plan.state = state;
@@ -1073,6 +1199,12 @@ bool Dx12ResourceTracker::prepare_uma_sync_plan(uint64_t base_va,
         return true;
     }
 
+    const bool use_targeted_scan =
+        (!has_full_dirty && has_sub_dirty && !sub_overflow_snap &&
+         state->last_synced_frame == current_frame &&
+         state->next_scan_page == 0u &&
+         !dirty_ranges_snap.empty());
+
     size_t page_index = static_cast<size_t>(state->next_scan_page);
     if (page_index >= page_count) page_index = 0u;
 
@@ -1082,8 +1214,10 @@ bool Dx12ResourceTracker::prepare_uma_sync_plan(uint64_t base_va,
     out_plan.native_res = expected_native;
     out_plan.size_bytes = size_bytes;
     out_plan.current_frame = current_frame;
-    out_plan.start_page = static_cast<uint32_t>(page_index);
-    out_plan.stop_page = static_cast<uint32_t>(page_index);
+    out_plan.start_page = use_targeted_scan ? 0u : static_cast<uint32_t>(page_index);
+    out_plan.stop_page = out_plan.start_page;
+    out_plan.is_targeted = use_targeted_scan;
+    out_plan.dirty_subranges_gen = sub_gen_snap;
 
     const uint64_t capped_copy_bytes = (std::min<uint64_t>)(max_copy_bytes, kMaxUmaPlanCopyBytes);
     const size_t capped_ranges = (std::min<size_t>)(max_ranges, kMaxUmaRangesPerPlan);
@@ -1222,24 +1356,48 @@ bool Dx12ResourceTracker::prepare_uma_sync_plan(uint64_t base_va,
 
         uintptr_t pcur = p_start;
         while (pcur < p_end) {
-            MEMORY_BASIC_INFORMATION pmbi{};
-            if (VirtualQuery(reinterpret_cast<const void*>(pcur), &pmbi, sizeof(pmbi)) == 0u) {
+            uintptr_t re_raw = 0;
+            bool readable = false;
+            bool from_cache = false;
+            if (!com_query_mem_region_cached(pcur, re_raw, readable, &from_cache)) {
                 out_seh_fail = true;
                 return false;
             }
-            const uintptr_t rb = reinterpret_cast<uintptr_t>(pmbi.BaseAddress);
-            const uintptr_t re_raw = rb + pmbi.RegionSize;
-            const uintptr_t re = (re_raw > rb && re_raw <= UINTPTR_MAX) ? re_raw : p_end;
+            const uintptr_t re = (re_raw > pcur && re_raw <= UINTPTR_MAX) ? re_raw : p_end;
             uintptr_t pnext = (std::min<uintptr_t>)(p_end, re);
             if (pnext <= pcur) {
                 out_seh_fail = true;
                 return false;
             }
-            if (pmbi.State == MEM_COMMIT && uma_protection_readable(pmbi.Protect)) {
+            if (readable) {
                 const size_t rel = static_cast<size_t>(pcur - p_start);
-                const size_t csz = static_cast<size_t>(pnext - pcur);
-                if (!seh_copy_uma_region(scratch.data() + rel,
-                                         reinterpret_cast<const void*>(pcur), csz)) {
+                size_t csz = static_cast<size_t>(pnext - pcur);
+                bool copied = seh_copy_uma_region(scratch.data() + rel,
+                                                  reinterpret_cast<const void*>(pcur), csz);
+                if (!copied && from_cache) {
+                    com_invalidate_mem_probe_addr(pcur);
+                    MEMORY_BASIC_INFORMATION pmbi{};
+                    if (VirtualQuery(reinterpret_cast<const void*>(pcur), &pmbi, sizeof(pmbi)) == 0u) {
+                        out_seh_fail = true;
+                        return false;
+                    }
+                    const uintptr_t fresh_rb = reinterpret_cast<uintptr_t>(pmbi.BaseAddress);
+                    const uintptr_t fresh_re_raw = fresh_rb + pmbi.RegionSize;
+                    const uintptr_t fresh_re = (fresh_re_raw > fresh_rb && fresh_re_raw <= UINTPTR_MAX) ? fresh_re_raw : p_end;
+                    pnext = (std::min<uintptr_t>)(p_end, fresh_re);
+                    if (pnext <= pcur) {
+                        out_seh_fail = true;
+                        return false;
+                    }
+                    if (pmbi.State != MEM_COMMIT || !uma_protection_readable(pmbi.Protect)) {
+                        pcur = pnext;
+                        continue;
+                    }
+                    csz = static_cast<size_t>(pnext - pcur);
+                    copied = seh_copy_uma_region(scratch.data() + rel,
+                                                 reinterpret_cast<const void*>(pcur), csz);
+                }
+                if (!copied) {
                     out_seh_fail = true;
                     return false;
                 }
@@ -1272,21 +1430,167 @@ bool Dx12ResourceTracker::prepare_uma_sync_plan(uint64_t base_va,
         return eval_page(p_idx, page_off, valid_bytes, new_hash, curr_nz_mask, readable_mask);
     };
 
-    // Outer loop: ONE VirtualQuery() per MEMORY_BASIC_INFORMATION region.
+    auto hash_page_with_retry = [&](uintptr_t p_start, bool from_cache,
+                                    uint64_t& out_hash, uint64_t& out_nz_mask,
+                                    bool& out_still_readable) -> bool {
+        out_still_readable = true;
+        if (seh_hash_uma_page_u64(reinterpret_cast<const void*>(p_start), out_hash, out_nz_mask)) {
+            return true;
+        }
+        if (!from_cache) return false;
+        com_invalidate_mem_probe_addr(p_start);
+        MEMORY_BASIC_INFORMATION fmbi{};
+        if (VirtualQuery(reinterpret_cast<const void*>(p_start), &fmbi, sizeof(fmbi)) == 0u) {
+            return false;
+        }
+        const uintptr_t frb = reinterpret_cast<uintptr_t>(fmbi.BaseAddress);
+        const uintptr_t fre = frb + fmbi.RegionSize;
+        if (fmbi.State != MEM_COMMIT || !uma_protection_readable(fmbi.Protect) ||
+            fre < (p_start + static_cast<uintptr_t>(kUmaPageBytes))) {
+            out_still_readable = false;
+            return false;
+        }
+        return seh_hash_uma_page_u64(reinterpret_cast<const void*>(p_start), out_hash, out_nz_mask);
+    };
+
+    if (use_targeted_scan) {
+        std::vector<uint32_t> target_pages;
+        target_pages.reserve(64u);
+        bool target_overflow = false;
+        for (const auto& r : dirty_ranges_snap) {
+            if (r.size == 0ULL || r.offset >= size_bytes) continue;
+            const uint64_t clamped_end = (std::min<uint64_t>)(
+                size_bytes,
+                (UINT64_MAX - r.offset < r.size) ? UINT64_MAX : (r.offset + r.size));
+            if (clamped_end <= r.offset) continue;
+            const uint32_t p_first = static_cast<uint32_t>(r.offset / kUmaPageBytes);
+            const uint32_t p_last  = static_cast<uint32_t>((clamped_end - 1ULL) / kUmaPageBytes);
+            const uint32_t p_cap   = static_cast<uint32_t>(page_count - 1u);
+            const uint32_t hi = (std::min<uint32_t>)(p_last, p_cap);
+            for (uint32_t p = p_first; p <= hi; ++p) {
+                if (target_pages.size() >= 4096u) {
+                    target_overflow = true;
+                    break;
+                }
+                target_pages.push_back(p);
+            }
+            if (target_overflow) break;
+        }
+        if (target_overflow) {
+            out_plan.is_targeted = false;
+            out_plan.start_page = static_cast<uint32_t>(page_index);
+            out_plan.stop_page = out_plan.start_page;
+        } else {
+            std::sort(target_pages.begin(), target_pages.end());
+            target_pages.erase(std::unique(target_pages.begin(), target_pages.end()), target_pages.end());
+
+            uintptr_t cached_seg_end = 0;
+            bool cached_readable = false;
+            bool cached_from_tls = false;
+            for (uint32_t p_u32 : target_pages) {
+                const size_t p_idx = static_cast<size_t>(p_u32);
+                const uint64_t p_off = static_cast<uint64_t>(p_idx) * kUmaPageBytes;
+                const uint64_t valid_bytes = (std::min<uint64_t>)(kUmaPageBytes, size_bytes - p_off);
+                const uintptr_t p_start = cpu_base + static_cast<uintptr_t>(p_off);
+                const uintptr_t p_end = p_start + static_cast<uintptr_t>(valid_bytes);
+                if (p_start >= cached_seg_end) {
+                    uintptr_t raw_end = 0;
+                    if (!com_query_mem_region_cached(p_start, raw_end, cached_readable, &cached_from_tls)) {
+                        out_plan.stop_page = p_u32;
+                        out_plan.reached_end = false;
+                        out_plan.scan_complete = false;
+                        finish_time();
+                        return true;
+                    }
+                    const uintptr_t region_end = (raw_end > p_start && raw_end <= UINTPTR_MAX) ? raw_end : buf_end;
+                    cached_seg_end = (std::min<uintptr_t>)(buf_end, region_end);
+                    if (cached_seg_end <= p_start) {
+                        out_plan.stop_page = p_u32;
+                        out_plan.reached_end = false;
+                        out_plan.scan_complete = false;
+                        finish_time();
+                        return true;
+                    }
+                }
+                if (!cached_readable) {
+                    if (cached_seg_end >= p_end) continue;
+                    bool seh_fail = false;
+                    if (!scan_border_page(p_idx, seh_fail)) {
+                        if (seh_fail) {
+                            out_plan.stop_page = p_u32;
+                            out_plan.reached_end = false;
+                            out_plan.scan_complete = false;
+                        }
+                        finish_time();
+                        return true;
+                    }
+                    continue;
+                }
+                if (p_end <= cached_seg_end && valid_bytes == kUmaPageBytes) {
+                    uint64_t new_hash = 0ULL;
+                    uint64_t curr_nz_mask = 0ULL;
+                    bool still_readable = true;
+                    if (!hash_page_with_retry(p_start, cached_from_tls, new_hash, curr_nz_mask, still_readable)) {
+                        cached_seg_end = 0;
+                        if (!still_readable) {
+                            bool seh_fail = false;
+                            if (!scan_border_page(p_idx, seh_fail)) {
+                                if (seh_fail) {
+                                    out_plan.stop_page = p_u32;
+                                    out_plan.reached_end = false;
+                                    out_plan.scan_complete = false;
+                                }
+                                finish_time();
+                                return true;
+                            }
+                            continue;
+                        }
+                        out_plan.stop_page = p_u32;
+                        out_plan.reached_end = false;
+                        out_plan.scan_complete = false;
+                        finish_time();
+                        return true;
+                    }
+                    if (!eval_page(p_idx, p_off, kUmaPageBytes, new_hash, curr_nz_mask, ~0ULL)) {
+                        finish_time();
+                        return true;
+                    }
+                } else {
+                    bool seh_fail = false;
+                    if (!scan_border_page(p_idx, seh_fail)) {
+                        if (seh_fail) {
+                            out_plan.stop_page = p_u32;
+                            out_plan.reached_end = false;
+                            out_plan.scan_complete = false;
+                        }
+                        finish_time();
+                        return true;
+                    }
+                }
+            }
+            out_plan.stop_page = static_cast<uint32_t>(page_count);
+            out_plan.reached_end = true;
+            out_plan.scan_complete = true;
+            finish_time();
+            return true;
+        }
+    }
+
+    // Outer loop: cached region lookup per MEMORY_BASIC_INFORMATION region.
     while (page_index < page_count) {
         const uint64_t page_off = static_cast<uint64_t>(page_index) * kUmaPageBytes;
         const uintptr_t cur = cpu_base + static_cast<uintptr_t>(page_off);
-        MEMORY_BASIC_INFORMATION mbi{};
-        if (VirtualQuery(reinterpret_cast<const void*>(cur), &mbi, sizeof(mbi)) == 0u) {
+        uintptr_t raw_end = 0;
+        bool region_readable = false;
+        bool region_from_cache = false;
+        if (!com_query_mem_region_cached(cur, raw_end, region_readable, &region_from_cache)) {
             out_plan.stop_page = static_cast<uint32_t>(page_index);
             out_plan.reached_end = false;
             out_plan.scan_complete = false;
             finish_time();
             return true;
         }
-        const uintptr_t region_base = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
-        const uintptr_t raw_end = region_base + mbi.RegionSize;
-        const uintptr_t region_end = (raw_end > region_base && raw_end <= UINTPTR_MAX) ? raw_end : buf_end;
+        const uintptr_t region_end = (raw_end > cur && raw_end <= UINTPTR_MAX) ? raw_end : buf_end;
         const uintptr_t seg_end = (std::min<uintptr_t>)(buf_end, region_end);
         if (seg_end <= cur) {
             out_plan.stop_page = static_cast<uint32_t>(page_index);
@@ -1295,9 +1599,6 @@ bool Dx12ResourceTracker::prepare_uma_sync_plan(uint64_t base_va,
             finish_time();
             return true;
         }
-
-        const bool region_readable =
-            (mbi.State == MEM_COMMIT) && uma_protection_readable(mbi.Protect);
 
         if (!region_readable) {
             const uint64_t end_off = static_cast<uint64_t>(seg_end - cpu_base);
@@ -1334,8 +1635,22 @@ bool Dx12ResourceTracker::prepare_uma_sync_plan(uint64_t base_va,
             if (p_end <= seg_end && valid_bytes == kUmaPageBytes) {
                 uint64_t new_hash = 0ULL;
                 uint64_t curr_nz_mask = 0ULL;
-                if (!seh_hash_uma_page_u64(reinterpret_cast<const void*>(p_start),
-                                           new_hash, curr_nz_mask)) {
+                bool still_readable = true;
+                if (!hash_page_with_retry(p_start, region_from_cache, new_hash, curr_nz_mask, still_readable)) {
+                    if (!still_readable) {
+                        bool seh_fail = false;
+                        if (!scan_border_page(page_index, seh_fail)) {
+                            if (seh_fail) {
+                                out_plan.stop_page = static_cast<uint32_t>(page_index);
+                                out_plan.reached_end = false;
+                                out_plan.scan_complete = false;
+                            }
+                            finish_time();
+                            return true;
+                        }
+                        ++page_index;
+                        break;
+                    }
                     out_plan.stop_page = static_cast<uint32_t>(page_index);
                     out_plan.reached_end = false;
                     out_plan.scan_complete = false;
@@ -1404,7 +1719,12 @@ uint32_t Dx12ResourceTracker::commit_uma_sync_plan(const Dx12UmaSyncPlan& plan,
             }
         }
 
-        if (all_emitted) {
+        if (plan.is_targeted) {
+            if (all_emitted && plan.reached_end) {
+                should_clear_dirty_flags = true;
+            }
+            // Keep next_scan_page untouched (0) for targeted scans.
+        } else if (all_emitted) {
             if (plan.reached_end) {
                 plan.state->next_scan_page = 0u;
                 plan.state->last_synced_frame = plan.current_frame;
@@ -1424,8 +1744,16 @@ uint32_t Dx12ResourceTracker::commit_uma_sync_plan(const Dx12UmaSyncPlan& plan,
         if (it != by_va_.end() &&
             it->second.native_res == plan.native_res &&
             it->second.uma_state == plan.state) {
-            it->second.state_flags &= ~(kDx12ResFlagDirtyCpuWrite | kDx12ResFlagDirtyCpuSubRanges);
-            it->second.dirty_cpu_ranges.clear();
+            if (!plan.is_targeted) {
+                it->second.state_flags &= ~kDx12ResFlagDirtyCpuWrite;
+            }
+            if (it->second.dirty_subranges_gen == plan.dirty_subranges_gen) {
+                it->second.state_flags &= ~kDx12ResFlagDirtyCpuSubRanges;
+                it->second.dirty_cpu_ranges.clear();
+                if (!plan.is_targeted && all_emitted && plan.reached_end) {
+                    it->second.dirty_subranges_overflow = false;
+                }
+            }
             sync_dirty_sets_locked(plan.base_va, it->second);
         }
     }
@@ -1535,6 +1863,7 @@ void Dx12ResourceTracker::evict_host_imported_buffers_sync(uint64_t va, uint64_t
                     e.state_flags &= ~(kDx12ResFlagPromotedDefault | kDx12ResFlagGpuWritten | kDx12ResFlagDirtyCpuSubRanges);
                     e.state_flags |= kDx12ResFlagEvicted;
                     e.dirty_cpu_ranges.clear();
+                    e.dirty_subranges_overflow = false;
                     sync_dirty_sets_locked(e.base_va, e);
                 }
             }
@@ -1597,6 +1926,8 @@ bool Dx12ResourceTracker::defer_host_virtual_free(void* ptr, size_t size_bytes, 
     evict_host_imported_buffers_sync(va, end - va);
 
     std::vector<void*> emergency_reclaim;
+    const uint64_t sub_fence = Dx12CommandExecutor::instance().pending_or_next_gpu_fence();
+    const uint64_t retire_frame = (sub_fence > 0ULL) ? (current_frame + 1ULL) : (current_frame + kDeferredRetireLatencyFrames);
     {
         std::lock_guard lk(defer_mtx_);
         if (deferred_free_bytes_ + size_bytes > kMaxDeferredHostFreeBytes) {
@@ -1606,8 +1937,10 @@ bool Dx12ResourceTracker::defer_host_virtual_free(void* ptr, size_t size_bytes, 
             }
             deferred_free_bytes_ = 0;
         }
-        deferred_frees_.push_back({ptr, size_bytes, current_frame + kDeferredRetireLatencyFrames});
+        deferred_frees_.push_back({ptr, size_bytes, retire_frame, sub_fence});
         deferred_free_bytes_ += size_bytes;
+        deferred_free_count_atomic_.store(deferred_frees_.size(), std::memory_order_relaxed);
+        deferred_free_bytes_atomic_.store(deferred_free_bytes_, std::memory_order_relaxed);
         deferred_frees_queued_.fetch_add(1, std::memory_order_relaxed);
     }
 
@@ -1667,8 +2000,11 @@ void Dx12ResourceTracker::notify_range_cpu_write(uint64_t va, uint64_t size_byte
                     const uint64_t ov_start = (r_va > e.base_va) ? r_va : e.base_va;
                     const uint64_t ov_end = (end < e_end) ? end : e_end;
                     if (ov_end > ov_start) {
-                        add_coalesced_dirty_range(e.dirty_cpu_ranges, ov_start - e.base_va, ov_end - ov_start);
+                        if (add_coalesced_dirty_range(e.dirty_cpu_ranges, ov_start - e.base_va, ov_end - ov_start)) {
+                            e.dirty_subranges_overflow = true;
+                        }
                         e.state_flags |= kDx12ResFlagDirtyCpuSubRanges;
+                        ++e.dirty_subranges_gen;
                         e.last_used_frame = cur_frame;
                         sync_dirty_sets_locked(e.base_va, e);
                         touched = true;
@@ -1699,17 +2035,26 @@ void Dx12ResourceTracker::notify_range_cpu_write(uint64_t va, uint64_t size_byte
         }
     };
 
-    std::unique_lock lk(map_mtx_);
-    mark_range_locked(va, size_bytes);
-    uintptr_t alias_gpu = 0, alias_cpu = 0;
-    size_t alias_sz = 0;
-    mendoza::os::get_phys_alias_info(alias_gpu, alias_cpu, alias_sz);
-    if (alias_gpu != 0 && alias_cpu != 0 && alias_sz != 0) {
-        if (va >= alias_cpu && (va - alias_cpu) < alias_sz) {
-            mark_range_locked(alias_gpu + (va - alias_cpu), size_bytes);
-        } else if (va >= alias_gpu && (va - alias_gpu) < alias_sz) {
-            mark_range_locked(alias_cpu + (va - alias_gpu), size_bytes);
+    uint64_t alias_va_alt = 0;
+    {
+        std::unique_lock lk(map_mtx_);
+        mark_range_locked(va, size_bytes);
+        uintptr_t alias_gpu = 0, alias_cpu = 0;
+        size_t alias_sz = 0;
+        mendoza::os::get_phys_alias_info(alias_gpu, alias_cpu, alias_sz);
+        if (alias_gpu != 0 && alias_cpu != 0 && alias_sz != 0) {
+            if (va >= alias_cpu && (va - alias_cpu) < alias_sz) {
+                alias_va_alt = alias_gpu + (va - alias_cpu);
+                mark_range_locked(alias_va_alt, size_bytes);
+            } else if (va >= alias_gpu && (va - alias_gpu) < alias_sz) {
+                alias_va_alt = alias_cpu + (va - alias_gpu);
+                mark_range_locked(alias_va_alt, size_bytes);
+            }
         }
+    }
+    dx12_alias_buf_mark_dirty_range(va, size_bytes);
+    if (alias_va_alt != 0ULL) {
+        dx12_alias_buf_mark_dirty_range(alias_va_alt, size_bytes);
     }
 
     if (touched) {
@@ -1768,6 +2113,7 @@ uint64_t Dx12ResourceTracker::evict_cold_resources_lru(uint64_t current_frame,
             it->second.state_flags &= ~(kDx12ResFlagPromotedDefault | kDx12ResFlagGpuWritten | kDx12ResFlagDirtyCpuSubRanges);
             it->second.state_flags |= kDx12ResFlagEvicted;
             it->second.dirty_cpu_ranges.clear();
+            it->second.dirty_subranges_overflow = false;
             sync_dirty_sets_locked(it->second.base_va, it->second);
         }
     }

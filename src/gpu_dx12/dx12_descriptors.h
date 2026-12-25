@@ -19,6 +19,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <mutex>
 #include <unordered_map>
 #include <vector>
@@ -114,8 +115,29 @@ public:
     bool initialize();
     void shutdown();
 
-    /// Reset per-frame dynamic ring cursor (retains persistent slots and slot 0).
+    /// Update per-frame peak telemetry and recycle GPU-completed dynamic ring spans (non-blocking).
     void begin_frame(uint64_t frame_id);
+
+    /// Commit currently open dynamic ring allocations to a submitted GPU fence value.
+    void commit_dynamic_span(uint64_t fence_value);
+
+    /// Recycle dynamic ring spans whose fence_value <= completed_fence.
+    void recycle_completed_dynamic(uint64_t completed_fence);
+
+    [[nodiscard]] uint64_t dynamic_wrap_epoch() const noexcept {
+        return dyn_wrap_epoch_.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] uint32_t dynamic_open_count() const noexcept {
+        return dyn_open_atomic_.load(std::memory_order_relaxed);
+    }
+    [[nodiscard]] uint32_t dynamic_in_flight_count() const noexcept {
+        return dyn_in_flight_atomic_.load(std::memory_order_relaxed);
+    }
+    [[nodiscard]] uint64_t dynamic_fence_waits() const noexcept {
+        return dyn_fence_waits_.load(std::memory_order_relaxed);
+    }
+    /// Log descriptor & dynamic ring telemetry without destroying COM heaps (safe for fast-exit).
+    void log_stats_summary(const char* tag = "Shutdown") const;
 
     /// Bind both global shader-visible heaps on a native DX12 command list.
     void bind_global_heaps(ID3D12GraphicsCommandList* cl) const;
@@ -195,9 +217,24 @@ private:
     uint32_t persist_cursor_ = kPersistentSlotStart;
     std::vector<uint32_t> persist_free_list_;
 
-    // Per-frame dynamic ring [kDynamicRingStart..kDynamicRingStart + kDynamicRingCount)
-    std::atomic<uint32_t> dynamic_offset_{0};
-    std::atomic<uint32_t> dynamic_peak_used_{0};
+    // Fence-tracked circular dynamic ring [kDynamicRingStart..kDynamicRingStart + kDynamicRingCount)
+    struct DynInFlightSpan {
+        uint32_t count       = 0;
+        uint64_t fence_value = 0;
+    };
+    void recycle_completed_dynamic_locked(uint64_t completed_fence);
+    mutable std::mutex          dyn_mtx_;
+    uint32_t                    dyn_head_ = 0u;
+    uint32_t                    dyn_used_in_flight_ = 0u;
+    uint32_t                    dyn_open_count_ = 0u;
+    std::deque<DynInFlightSpan> dyn_spans_;
+    std::atomic<uint64_t>       dyn_wrap_epoch_{0};
+    std::atomic<uint32_t>       dyn_frame_used_{0};
+    std::atomic<uint32_t>       dyn_open_atomic_{0};
+    std::atomic<uint32_t>       dyn_in_flight_atomic_{0};
+    std::atomic<uint32_t>       dynamic_peak_used_{0};
+    std::atomic<uint64_t>       dyn_fence_waits_{0};
+    std::atomic<uint64_t>       dyn_wraps_{0};
 
     // Sampler deduplication [1..kSamplerTotalSlots)
     mutable std::mutex sampler_mtx_;

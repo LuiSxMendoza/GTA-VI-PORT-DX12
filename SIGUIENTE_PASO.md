@@ -1,30 +1,27 @@
-# Siguiente Paso — FASE 8 (`v0.13-dx12`: Rendimiento UMA y Desbloqueo `Slot70` / `Dx12AliasBuf` / `MSP > 0`)
+# Siguiente Paso — Autopsia Binaria RDNA2/DXIL de `MSP=0` (`ANTIGRAVITY`) y Diseno de FASE 11 (`v0.13-dx12`)
 
-Estado actual verificado: `#42` cerrado en `BLOQUEOS_SUPERADOS.md`, checkpoint local de FASES 5-7d consolidado con 4/4 compuertas PASS sobre DLL limpia unica (`4D855790422A3B4AD0FB93E970AD8D97106F4E095A1556FA84FBAEEB0E3DAFA4`), `0` `[TEMP-DIAG-*]` en `src/` y `src/shader_dxil/` 100% congelado.
+Estado actual verificado (`Ciclo 175`, turno en `ANTIGRAVITY`, `src/shader_dxil/` 100% congelado, `0` sondas `[TEMP-DIAG-*]` en `src/`, `#43` cerrado en `BLOQUEOS_SUPERADOS.md` y consolidado en checkpoint local FASES 8-10 sin `git push`): todas las compuertas limpias de la DLL `4EFF893A64F9D4488DEBDF2BDE3F189D25C0AF67AF5F4FA6D0F8AF9E30ABE95D` (`3 992 064 B`) estan en verde (`device_lost=0` en `5/5` corridas hasta `w3d_f=181`, `PrivRAM=15 891.0 MB` limpio / `16 017.3 MB` con `StageProbe <= 16 384 MB`, `RSS=15 850.3 MB <= 16 384 MB`, `VRAM=5 759-5 840 MB <= 7 054 MB`, Gate 1 `DEBUG=1` `0/0/0/0`, `microtest 13/13 PASS`).
 
-## 1. Accion inmediata (FASE 8 en `src/gpu_dx12/`, `src/shader_dxil/` 100% congelado)
+## 1. Accion inmediata (`ANTIGRAVITY` — modo solo lectura)
 
-- Frente 1 (P0 rendimiento UMA — `164.37 s` en `gate2_clean` y `30.24 s` en `gate1_debug` de `scan_us`):
-  - Eliminar barridos completos repetidos de 174 MiB en `dx12_resource_tracker.cpp` / `dx12_cmdlist_draw.cpp` manteniendo 1 barrido completo por frame y manejo puntual de sub-rangos sucios de `notify_range_cpu_write()` sin romper coherencia UMA ni el coalescing `gap == 0`.
-  - Imprimir `uma.scan_us` junto a `uma.exec_us` en `Shutdown` y `uma_pre` (`exec_sub.uma_us`) en `[World3D-Perf]`.
+- Ejecutar desensamblado RDNA2 (`llvm-objdump --mcpu=gfx1030`) y volcado DXIL (`dxc -dumpbin`) sobre `ms_6_6_0d14aa984faba179_4d33000c.dxil` y 1-2 Mesh Shaders hermanos de `w3d_f=17` (`f53e81fca79f6b15`, `07b40d365e403eaf` / `122dbce224e2dc8e`) para identificar la causa raiz binaria exacta de `MSP=0` pese a `MSI > 0` y `s17 route=tracked eq=true`.
 
-- Frente 2 (P0 desbloqueo `MSP > 0` y geometria 3D en `src/gpu_dx12/`):
-  - Corregir en `src/gpu_dx12/dx12_slot70.cpp`: Bug A (`fmt == 0x1688u` alineacion `(cand & 3ULL) == 0`), Bug B (`lazy_w3` excluyendo `fmt == 0x1688u` en `+0x20`), Bug C (`Slot70` con `trk=false` reusando `try_lookup_alias_gpu_buf_srv()` antes del Upload Ring truncado a `4096 B` con `stride=0` en `+0x80` y rutas hermanas).
-  - Corregir en `Dx12AliasBuf` (`dx12_cmdlist_draw.cpp`): cache negativo por frame bajo presion `PrivRAM`, soltar `g_alias_gpu_buf_mtx` antes de `create_default_resource()` (destrabando `trim_alias_gpu_buf_cache()` y cuidando race de doble creacion) y cubrir el offset solicitado en `alias_buf_fingerprint()` (`0x1C6C810000` en `src_off=0x100000`).
-  - Observacion puntual (sin parches especulativos fuera de alcance): verificar por que `DEPTH dir_draw (n=41)` registro `PSI=406405.5` mientras `stage_probe` mostro `depth=0.00%`, y vigilar `scenecolor` NaN/Inf tras corregir `Slot70`/`Dx12AliasBuf`.
+- Entregar al usuario el resumen de 4 puntos con el hash del commit checkpoint, el diagnostico binario de `MSP=0` y la propuesta concreta para FASE 11 (evaluando incluir los 3 micro-ajustes higienicos diferidos), quedando en pausa antes de redactar `.agent_bridge/orden_antigravity.md` o ceder `.agent_bridge/turno.txt` a `OPENCODE`.
 
-## 2. Criterios de cierre de FASE 8
+## 2. Mejoras menores diferidas candidatas a FASE 11
 
-- Misma DLL limpia final (`0` `[TEMP-DIAG-*]` en `src/`, SHA-256 raiz == `build-relwithdebinfo\bin\`), `build-relwithdebinfo` 0 errores, `mendoza_dxil_microtest` `13/13 PASS`.
-- Gate 2 caliente (`--onboarding-to-world --subtitles`): reduccion drastica de `uma.ms` / `uma.scan_us`, reduccion de `skip.buf` / `alias_fail`, medicion de `MSP/CI/CP/PSI` y `StageInspector`, `device_lost=0`, `up(ov=0 stalls=0)`, `PrivRAM <= 16 384 MB`, `VRAM <= 7 054 MB`.
-- Gate 1 `DEBUG=1` (`MENDOZA_SKIP_PRELAUNCH=1 --press-a`): `0/0/0/0`, `LIVE_OBJ=0`, `DRED=0`, `device_lost=0`, `InvDesc=0`, Bink2 4K `<= 15.5 s` y audio intacto.
-- Contra-auditoria final obligatoria via `@arquitecto` (`ask_antigravity.ps1`) antes de cerrar turno.
+- `src/gpu_dx12/dx12_context.cpp:729-753`: mover `UnregisterMessageCallback` despues de `ReportLiveDeviceObjects` para que Gate 1 `DEBUG=1` emita verificacion directa de `0` live objects en `mendoza_runtime.log`.
+
+- `src/gpu_dx12/dx12_slot70.cpp:498-506, 574`: alinear `latest_frame() + 3ULL` y el bucle `break` en `dx12_slot70_begin_frame()` con el criterio `frame + 1` sin HOL blocking de `dx12_resource_tracker.cpp`.
+
+- `src/gpu_dx12/dx12_cmdlist_draw.cpp:2704-2719, 3529`: promover `if (uploaded) emitted_copy_on_hit = true;` antes de la re-busqueda en cache y no sobrescribir `e.last_upload_frame = UINT64_MAX` si `dx12_alias_buf_mark_dirty_range()` corrio durante el upload.
 
 ## 3. Invariantes obligatorios
 
-- Dynamic Descriptor Ring estrictamente en `[1..65 535]`.
-- `local_tbl` anti-Write-Combined al leer tablas del Upload Ring.
-- Bink2 fullscreen: no omitir `Dispatch`, `Copy*`, barreras ni `WriteBufferImmediate`/fences.
-- Sin Page Heap global (`gflags`), conservar `blk11a40_guard` y politica fix-forward.
-- Prohibido `git add`, `git commit`, `git tag`, `git push` sin autorizacion explicita del usuario.
-- Conservar `src/shader_dxil/`, `shader_cache/`, `isa_cache/`, `if (!slice.is_overflow)`, cierre TOCTOU `is_gpu_written_uav`, `kDirtySubRangeMergeGap = 0ULL`, invariante de locks (`map_mtx_` nunca bajo `state->state_mtx`) y `tools/run_test.py` (`--graceful-sec 45.0`).
+- `src/shader_dxil/`, `shader_cache/` e `isa_cache/` permanecen 100% congelados (`MS=0x4D33000Cu`, `VS/PS/GS/CS=0x4D33000Bu`) hasta autorizacion explicita del usuario basada en evidencia binaria.
+
+- Dynamic Descriptor Ring estrictamente en `[1..65 535]` con fence GPU, `local_tbl` anti-Write-Combined, sin omitir `Dispatch`/`Copy*`/barreras/`WriteBufferImmediate`/fences durante Bink2 fullscreen, `blk11a40_guard`, sin Page Heap global (`gflags`), sin `EmptyWorkingSet` global y politica fix-forward.
+
+- Conservar `#40-#43` (`!slice.is_overflow`, `kDirtySubRangeMergeGap = 0ULL`, `kPrivRamUavBufHardMb = 16050ULL`, `upload_ring_epoch_`, `deferred_native_unique_`, `drain_retired_deferred()`, `current_frame >= last_ef`, trampa permanente `post_exec_hr`/`post_sig_hr`, `--graceful-sec 45`).
+
+- Prohibido `git push` o escrituras Git no autorizadas explicitamente por el usuario.

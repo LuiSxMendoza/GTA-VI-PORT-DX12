@@ -4,7 +4,9 @@
 
 #include "dx12_slot70.h"
 
+#include "dx12_cmdlist_draw.h"
 #include "dx12_com_wrappers.h"
+#include "dx12_context.h"
 #include "dx12_descriptors.h"
 #include "dx12_memory.h"
 #include "dx12_resource_tracker.h"
@@ -19,6 +21,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -323,8 +326,15 @@ struct PersistTexCacheEntry {
     uint64_t        base_va  = 0ULL;
     bool            is_uav   = false;
 };
+struct DeferredNullSlot {
+    uint32_t slot         = 0u;
+    bool     is_uav       = false;
+    uint64_t retire_fence = 0ULL;
+    uint64_t retire_frame = 0ULL;
+};
 std::mutex g_persist_tex_mtx;
 std::unordered_map<uint64_t, PersistTexCacheEntry> g_persist_tex_cache;
+std::deque<DeferredNullSlot> g_deferred_null_slots;
 
 constexpr size_t kPersistBitsetWords = Dx12DescriptorManager::kCbvSrvUavTotalSlots / 64u;
 std::array<std::atomic<uint64_t>, kPersistBitsetWords> g_persist_slot_evicted{};
@@ -388,18 +398,20 @@ GuestDescKind alloc_or_reuse_persist_tex_slot(Dx12DescriptorManager& dm,
             hit_kind = it->second.kind;
             touch_va = (it->second.base_va != 0ULL) ? it->second.base_va : base_va;
         } else if (it != g_persist_tex_cache.end() && it->second.slot != 0u) {
-            const uint32_t reuse_slot = it->second.slot;
-            const GuestDescKind rewritten = write_fn(reuse_slot);
-            if (rewritten != GuestDescKind::Null) {
-                clear_persist_slot_evicted(reuse_slot);
-                it->second.last_res = native_res;
-                it->second.kind = rewritten;
-                it->second.base_va = base_va;
-                it->second.is_uav = is_uav;
-                out_slot = reuse_slot;
-                return rewritten;
+            const uint32_t old_slot = it->second.slot;
+            const bool old_is_uav = it->second.is_uav;
+            if (old_slot >= Dx12DescriptorManager::kPersistentSlotStart &&
+                dx12_slot70_is_persist_slot_valid(old_slot)) {
+                const uint64_t retire_fence = Dx12CommandExecutor::instance().pending_or_next_gpu_fence();
+                const uint64_t retire_frame = Dx12ResourceTracker::instance().latest_frame() + 3ULL;
+                mark_persist_slot_evicted(old_slot);
+                g_deferred_null_slots.push_back(DeferredNullSlot{
+                    old_slot, old_is_uav, retire_fence, retire_frame});
+                g_persist_evict_epoch.fetch_add(1, std::memory_order_release);
             }
-            return GuestDescKind::Null;
+            it->second.slot = 0u;
+            it->second.last_res = nullptr;
+            it->second.kind = GuestDescKind::Null;
         }
     }
     if (hit_kind != GuestDescKind::Null) {
@@ -466,7 +478,7 @@ ID3D12Resource* try_acquire_existing_native(uint64_t gpu_va, uint64_t* out_offse
 
 } // namespace
 
-void dx12_slot70_begin_frame(uint64_t /*frame_id*/) {
+void dx12_slot70_begin_frame(uint64_t frame_id) {
     com_invalidate_mem_probe_neg_cache();
     g_raw_cache_epoch.fetch_add(1, std::memory_order_release);
     std::vector<ID3D12Resource*> retired_refs;
@@ -476,6 +488,34 @@ void dx12_slot70_begin_frame(uint64_t /*frame_id*/) {
         g_failed_promote_frame_cache.clear();
     }
     deferred_release_raw_refs(retired_refs, /*immediate=*/false);
+
+    const uint64_t completed_fence = Dx12CommandExecutor::instance().completed_gpu_fence();
+    const bool gpu_lost = (Dx12ContextManager::instance().device_lost_count() > 0u ||
+                           completed_fence == UINT64_MAX);
+    if (!gpu_lost) {
+        std::vector<DeferredNullSlot> ready_slots;
+        {
+            std::lock_guard lk(g_persist_tex_mtx);
+            while (!g_deferred_null_slots.empty()) {
+                const auto& item = g_deferred_null_slots.front();
+                const bool ready = (item.retire_fence > 0ULL)
+                    ? (completed_fence >= item.retire_fence && frame_id >= item.retire_frame)
+                    : (frame_id >= item.retire_frame + 4ULL);
+                if (!ready) break;
+                ready_slots.push_back(item);
+                g_deferred_null_slots.pop_front();
+            }
+        }
+        if (!ready_slots.empty()) {
+            auto& dm = Dx12DescriptorManager::instance();
+            if (dm.is_initialized()) {
+                for (const auto& s : ready_slots) {
+                    dm.write_null_slot(s.slot, s.is_uav);
+                    dm.free_persistent_slot(s.slot);
+                }
+            }
+        }
+    }
 }
 
 void dx12_slot70_on_upload_ring_wrap() {
@@ -484,6 +524,30 @@ void dx12_slot70_on_upload_ring_wrap() {
     {
         std::lock_guard lk(g_raw_cache_mtx);
         retire_raw_cache_refs_locked(retired_refs);
+    }
+    deferred_release_raw_refs(retired_refs, /*immediate=*/false);
+}
+
+void dx12_slot70_on_dynamic_ring_wrap() {
+    std::vector<ID3D12Resource*> retired_refs;
+    bool erased_any = false;
+    {
+        std::lock_guard lk(g_raw_cache_mtx);
+        for (auto it = g_raw_desc_frame_cache.begin(); it != g_raw_desc_frame_cache.end(); ) {
+            if (it->second.slot != 0u &&
+                it->second.slot < Dx12DescriptorManager::kPersistentSlotStart) {
+                if (it->second.res) {
+                    retired_refs.push_back(it->second.res);
+                }
+                it = g_raw_desc_frame_cache.erase(it);
+                erased_any = true;
+            } else {
+                ++it;
+            }
+        }
+        if (erased_any) {
+            g_raw_cache_epoch.fetch_add(1, std::memory_order_release);
+        }
     }
     deferred_release_raw_refs(retired_refs, /*immediate=*/false);
 }
@@ -500,18 +564,17 @@ void dx12_slot70_shutdown() {
     {
         std::lock_guard lk(g_persist_tex_mtx);
         g_persist_tex_cache.clear();
+        g_deferred_null_slots.clear();
     }
 }
 
 void dx12_slot70_on_resource_evicted(uint64_t base_va, ID3D12Resource* res) {
     if (base_va == 0ULL && !res) return;
-    struct EvictedSlot {
-        uint32_t slot = 0u;
-        bool     is_uav = false;
-    };
-    std::vector<EvictedSlot> evicted_slots;
+    const uint64_t retire_fence = Dx12CommandExecutor::instance().pending_or_next_gpu_fence();
+    const uint64_t retire_frame = Dx12ResourceTracker::instance().latest_frame() + 3ULL;
     {
         std::lock_guard lk(g_persist_tex_mtx);
+        bool any_evicted = false;
         for (auto& [key, entry] : g_persist_tex_cache) {
             (void)key;
             if (entry.slot == 0u || entry.kind == GuestDescKind::Null) continue;
@@ -519,19 +582,16 @@ void dx12_slot70_on_resource_evicted(uint64_t base_va, ID3D12Resource* res) {
             const bool res_match = (res != nullptr && entry.last_res == res);
             if (va_match || res_match) {
                 mark_persist_slot_evicted(entry.slot);
-                evicted_slots.push_back({entry.slot, entry.is_uav});
+                g_deferred_null_slots.push_back(DeferredNullSlot{
+                    entry.slot, entry.is_uav, retire_fence, retire_frame});
+                entry.slot = 0u;
                 entry.last_res = nullptr;
                 entry.kind = GuestDescKind::Null;
+                any_evicted = true;
             }
         }
-        if (!evicted_slots.empty()) {
+        if (any_evicted) {
             g_persist_evict_epoch.fetch_add(1, std::memory_order_release);
-        }
-    }
-    if (!evicted_slots.empty()) {
-        auto& dm = Dx12DescriptorManager::instance();
-        for (const auto& es : evicted_slots) {
-            dm.write_null_slot(es.slot, es.is_uav);
         }
     }
     if (res != nullptr) {
@@ -566,7 +626,6 @@ uint64_t dx12_slot70_persist_evict_epoch() {
 
 void guest_create_cbv(const D3D12_CONSTANT_BUFFER_VIEW_DESC* pDesc,
                       D3D12_CPU_DESCRIPTOR_HANDLE dest) {
-    auto& dm = Dx12DescriptorManager::instance();
     MendozaGuestDesc d{};
     d.magic_kind = make_guest_desc_magic(GuestDescKind::Cbv);
     uint32_t size_bytes = 0;
@@ -932,6 +991,7 @@ void guest_device_slot70(uint64_t a1, uint64_t a2, uint64_t dest_ptr,
     if (fmt == 0x1688u || (dim == 0u && gpu_va == 0ULL)) {
         auto is_non_stack_va = [](uint64_t cand, uint64_t stack_ref) -> bool {
             if (!is_plausible_guest_va(cand) || cand >= 0x00007FF000000000ULL) return false;
+            if ((cand & 3ULL) != 0ULL) return false;
             if (stack_ref != 0ULL) {
                 const uint64_t diff = (cand >= stack_ref) ? (cand - stack_ref) : (stack_ref - cand);
                 if (diff < 0x100000ULL) return false;
@@ -956,7 +1016,8 @@ void guest_device_slot70(uint64_t a1, uint64_t a2, uint64_t dest_ptr,
             gpu_va = q4_ptr[3];
         }
         if (gpu_va == 0ULL && q4_ptr &&
-            is_plausible_guest_va(q4_ptr[1]) && q4_ptr[1] < 0x00007FF000000000ULL &&
+            is_plausible_guest_va(q4_ptr[1]) && (q4_ptr[1] & 7ULL) == 0ULL &&
+            q4_ptr[1] < 0x00007FF000000000ULL &&
             com_is_mem_readable(reinterpret_cast<const void*>(q4_ptr[1]), 64)) {
             const auto* gtex = reinterpret_cast<const uint64_t*>(q4_ptr[1]);
             if (is_valid_data_va(gtex[3], a1)) {
@@ -1549,6 +1610,25 @@ bool resolve_guest_desc32_inplace(uint32_t dwords[8], bool is_sampler,
         auto& dm = Dx12DescriptorManager::instance();
         const auto orig_kind = static_cast<GuestDescKind>(gd.magic_kind & 0xFu);
         const bool want_uav = (orig_kind == GuestDescKind::Uav || orig_kind == GuestDescKind::ImgUav);
+        const uint32_t gd_packed_lo = static_cast<uint32_t>(gd.aux_stride_fmt & 0xFFFFFFFFULL);
+        const uint32_t gd_saved_fmt = gd_packed_lo & 0xFFFFu;
+        const uint32_t gd_packed_hi = static_cast<uint32_t>(gd.aux_stride_fmt >> 32);
+        auto compute_buf_stride_w3 = [&](uint64_t res_width) -> uint32_t {
+            uint32_t stride = 0u;
+            if (orig_kind == GuestDescKind::Slot70) {
+                // guest_device_slot70(dim==1): fmt==0x1688 stores byte size (not stride) in high32.
+                if (gd_saved_fmt != 0x1688u && gd_packed_hi > 0u && gd_packed_hi <= 0x3FFFu) {
+                    stride = gd_packed_hi;
+                }
+            } else if (orig_kind == GuestDescKind::Srv || orig_kind == GuestDescKind::Uav) {
+                // guest_create_srv/uav: high32 = StructureByteStride if >0, else r->desc.Width (bytes).
+                if (gd_packed_hi > 0u && gd_packed_hi <= 0x3FFFu &&
+                    gd_packed_hi != static_cast<uint32_t>(res_width & 0xFFFFFFFFULL)) {
+                    stride = gd_packed_hi;
+                }
+            }
+            return (stride > 0u) ? ((stride & 0x3FFFu) | 0x80000000u) : 0u;
+        };
 
         uint64_t off = 0;
         uint64_t resolved_base_va = 0;
@@ -1612,25 +1692,13 @@ bool resolve_guest_desc32_inplace(uint32_t dwords[8], bool is_sampler,
                         // the frozen HLSL emitter derives _bstride from _bdesc.w (bit 31 = explicit stride)
                         // and indexes _baddr = idx * _bstride. Leaving the original gpu_va in w2/w3 makes
                         // bit 31 == 0 -> stride 0 -> byte indexing instead of element indexing.
-                        const uint32_t packed_hi = static_cast<uint32_t>(gd.aux_stride_fmt >> 32);
                         const uint64_t total_bytes = (rdesc.Width > off) ? (rdesc.Width - off) : 0ULL;
-                        uint32_t stride = 0u;
-                        if (orig_kind == GuestDescKind::Slot70) {
-                            // guest_device_slot70(dim==1): high32 = elem_bytes = stride>0 ? stride : elem_bytes(fmt).
-                            if (packed_hi > 0u && packed_hi <= 0x3FFFu) stride = packed_hi;
-                        } else if (orig_kind == GuestDescKind::Srv || orig_kind == GuestDescKind::Uav) {
-                            // guest_create_srv/uav: high32 = StructureByteStride if >0, else r->desc.Width (bytes).
-                            if (packed_hi > 0u && packed_hi <= 0x3FFFu &&
-                                packed_hi != static_cast<uint32_t>(rdesc.Width & 0xFFFFFFFFULL)) {
-                                stride = packed_hi;
-                            }
-                        }
                         uint64_t span = total_bytes;
-                        if (orig_kind == GuestDescKind::Cbv && packed_hi > 0u) {
-                            span = (std::min<uint64_t>)(total_bytes, static_cast<uint64_t>(packed_hi));
+                        if (orig_kind == GuestDescKind::Cbv && gd_packed_hi > 0u) {
+                            span = (std::min<uint64_t>)(total_bytes, static_cast<uint64_t>(gd_packed_hi));
                         }
                         lazy_w2 = static_cast<uint32_t>((std::min<uint64_t>)(span, 0xFFFFFFFFULL));
-                        lazy_w3 = (stride > 0u) ? ((stride & 0x3FFFu) | 0x80000000u) : 0u;
+                        lazy_w3 = compute_buf_stride_w3(rdesc.Width);
                     }
                 } else {
                     if (want_uav) {
@@ -1694,14 +1762,44 @@ bool resolve_guest_desc32_inplace(uint32_t dwords[8], bool is_sampler,
             return false;
         }
 
-        // Untracked CPU-side CBV/Slot70 buffer fallback via Upload Ring
+        // Untracked CPU-side CBV/Slot70/Srv/RawBuf fallback: try resident Dx12AliasBuf first,
+        // then Upload Ring prefix fallback.
         if (!want_uav &&
             (orig_kind == GuestDescKind::Cbv || orig_kind == GuestDescKind::RawBuf ||
              orig_kind == GuestDescKind::Slot70 || orig_kind == GuestDescKind::Srv)) {
+            const uint64_t readable_va = mendoza::os::resolve_gpu_alias_readable_va(gd.gpu_va);
+            if (readable_va != gd.gpu_va) {
+                ID3D12Resource* alias_res = nullptr;
+                uint64_t alias_off = 0;
+                uint64_t alias_span64 = 0;
+                if (try_lookup_alias_gpu_buf_srv(readable_va, &alias_res, alias_off, alias_span64) && alias_res) {
+                    uint64_t span64 = (std::min<uint64_t>)(alias_span64, 0x3FFFFFFFULL);
+                    if (orig_kind == GuestDescKind::Cbv && gd_packed_hi > 0u) {
+                        span64 = (std::min<uint64_t>)(span64, static_cast<uint64_t>(gd_packed_hi));
+                    }
+                    const uint32_t span = static_cast<uint32_t>(span64);
+                    const uint32_t dyn_slot = dm.alloc_dynamic_slot();
+                    if (dyn_slot != 0u && span >= 4u &&
+                        dm.write_raw_buffer_srv(dyn_slot, alias_res, alias_off, span)) {
+                        const uint32_t alias_w2 = static_cast<uint32_t>((std::min<uint64_t>)(span64, 0xFFFFFFFFULL));
+                        const uint32_t alias_w3 = compute_buf_stride_w3(alias_span64);
+                        cache_store_lazy(CachedRawDescEntry{dyn_slot, GuestDescKind::RawBuf,
+                                                            alias_w2, alias_w3, true, alias_res});
+                        dwords[0] = make_guest_desc_magic(GuestDescKind::RawBuf);
+                        dwords[1] = dyn_slot;
+                        dwords[2] = alias_w2;
+                        dwords[3] = alias_w3;
+                        return true;
+                    }
+                    alias_res->Release();
+                }
+            }
             auto& mem = Dx12MemoryManager::instance();
-            const uint32_t hint_sz = static_cast<uint32_t>(gd.aux_stride_fmt >> 32);
-            const size_t want_sz = (hint_sz >= 16u && hint_sz <= 65536u) ? hint_sz : 4096u;
-            const auto* src = reinterpret_cast<const uint8_t*>(mendoza::os::resolve_gpu_alias_readable_va(gd.gpu_va));
+            const uint32_t hint_sz = gd_packed_hi;
+            const size_t want_sz = (orig_kind != GuestDescKind::Cbv && hint_sz < 16u)
+                ? 65536u
+                : ((hint_sz >= 16u && hint_sz <= 65536u) ? hint_sz : 4096u);
+            const auto* src = reinterpret_cast<const uint8_t*>(readable_va);
             const size_t avail = com_probe_readable_bytes(src, want_sz);
             if (mem.is_initialized() && avail > 0u) {
                 const size_t aligned = (avail + 255u) & ~size_t(255u);
@@ -1715,17 +1813,16 @@ bool resolve_guest_desc32_inplace(uint32_t dwords[8], bool is_sampler,
                     if (copied > 0u &&
                         dm.write_raw_buffer_srv(dyn_slot, slice.resource, slice.offset,
                                                 static_cast<uint32_t>(aligned))) {
-                        // Upload Ring fallback copies a flat byte prefix; stride 0 (no tag bit) and
-                        // w2 = copied bytes, mirroring resolve_raw_desc32_cached's RawBuf convention.
                         const uint32_t fb_w2 = static_cast<uint32_t>(
                             (std::min<size_t>)(aligned, 0xFFFFFFFFu));
+                        const uint32_t fb_w3 = compute_buf_stride_w3(want_sz);
                         if (!slice.is_overflow) {
-                            cache_store_lazy(CachedRawDescEntry{dyn_slot, GuestDescKind::RawBuf, fb_w2, 0u});
+                            cache_store_lazy(CachedRawDescEntry{dyn_slot, GuestDescKind::RawBuf, fb_w2, fb_w3});
                         }
                         dwords[0] = make_guest_desc_magic(GuestDescKind::RawBuf);
                         dwords[1] = dyn_slot;
                         dwords[2] = fb_w2;
-                        dwords[3] = 0u;
+                        dwords[3] = fb_w3;
                         return true;
                     }
                 }

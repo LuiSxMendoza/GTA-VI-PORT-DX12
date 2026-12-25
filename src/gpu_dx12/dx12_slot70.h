@@ -100,6 +100,9 @@ uint32_t resolve_guest_desc32_to_heap_idx(const uint32_t raw_dwords[8], bool is_
 /// Invalidate raw descriptor caches after an Upload Ring wrap in the active frame.
 void dx12_slot70_on_upload_ring_wrap();
 
+/// Invalidate only dynamic-ring raw descriptor entries (< kPersistentSlotStart) after a Dynamic Ring wrap.
+void dx12_slot70_on_dynamic_ring_wrap();
+
 /// Invalidate persistent and dynamic descriptor caches referencing an evicted/retired resource.
 void dx12_slot70_on_resource_evicted(uint64_t base_va, ID3D12Resource* res);
 

@@ -71,6 +71,9 @@ public:
     /// Query current local VRAM usage (MB) via IDXGIAdapter3::QueryVideoMemoryInfo.
     [[nodiscard]] uint64_t query_vram_usage_mb() const;
 
+    /// Query current non-local (shared system) VRAM usage (MB) via IDXGIAdapter3::QueryVideoMemoryInfo.
+    [[nodiscard]] uint64_t query_nonlocal_vram_usage_mb() const;
+
     /// Dump DRED Auto-Breadcrumbs & Page Faults on DXGI_ERROR_DEVICE_REMOVED.
     void dump_dred_report(HRESULT removed_reason);
 

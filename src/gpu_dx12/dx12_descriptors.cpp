@@ -4,6 +4,7 @@
 
 #include "dx12_descriptors.h"
 
+#include "dx12_cmdlist_draw.h"
 #include "dx12_context.h"
 #include "dx12_pso_shared.h"
 
@@ -463,8 +464,20 @@ bool Dx12DescriptorManager::initialize() {
         persist_cursor_ = kPersistentSlotStart;
         persist_free_list_.clear();
     }
-    dynamic_offset_.store(0, std::memory_order_relaxed);
-    dynamic_peak_used_.store(0, std::memory_order_relaxed);
+    {
+        std::lock_guard lk(dyn_mtx_);
+        dyn_head_ = 0u;
+        dyn_used_in_flight_ = 0u;
+        dyn_open_count_ = 0u;
+        dyn_spans_.clear();
+    }
+    dyn_wrap_epoch_.store(0u, std::memory_order_release);
+    dyn_frame_used_.store(0u, std::memory_order_relaxed);
+    dyn_open_atomic_.store(0u, std::memory_order_relaxed);
+    dyn_in_flight_atomic_.store(0u, std::memory_order_relaxed);
+    dynamic_peak_used_.store(0u, std::memory_order_relaxed);
+    dyn_fence_waits_.store(0u, std::memory_order_relaxed);
+    dyn_wraps_.store(0u, std::memory_order_relaxed);
     {
         std::lock_guard lk(sampler_mtx_);
         sampler_cursor_ = 1u;
@@ -507,26 +520,71 @@ void Dx12DescriptorManager::shutdown() {
         sampler_cache_.clear();
         sampler_cursor_ = 1u;
     }
+    {
+        std::lock_guard lk(dyn_mtx_);
+        dyn_head_ = 0u;
+        dyn_used_in_flight_ = 0u;
+        dyn_open_count_ = 0u;
+        dyn_spans_.clear();
+    }
+    dyn_open_atomic_.store(0u, std::memory_order_relaxed);
+    dyn_in_flight_atomic_.store(0u, std::memory_order_relaxed);
 
     if (was_init) {
-        spdlog::info("[Dx12Descriptors] Shutdown (srv={}, uav={}, cbv={}, samplers={} [dedup={}], slot70={}, raw_fb={}, invalid_desc={})",
-                     srv_created_.load(std::memory_order_relaxed),
-                     uav_created_.load(std::memory_order_relaxed),
-                     cbv_created_.load(std::memory_order_relaxed),
-                     sampler_created_.load(std::memory_order_relaxed),
-                     sampler_dedup_hits_.load(std::memory_order_relaxed),
-                     slot70_created_.load(std::memory_order_relaxed),
-                     raw_fallback_promoted_.load(std::memory_order_relaxed),
-                     invalid_guest_desc_.load(std::memory_order_relaxed));
+        log_stats_summary("Shutdown");
     }
+}
+
+void Dx12DescriptorManager::log_stats_summary(const char* tag) const {
+    const char* label = (tag && tag[0]) ? tag : "Shutdown";
+    spdlog::info("[Dx12Descriptors] {} (srv={}, uav={}, cbv={}, samplers={} [dedup={}], slot70={}, raw_fb={}, invalid_desc={}, dyn_peak={}, dyn_fence_waits={}, dyn_wraps={})",
+                 label,
+                 srv_created_.load(std::memory_order_relaxed),
+                 uav_created_.load(std::memory_order_relaxed),
+                 cbv_created_.load(std::memory_order_relaxed),
+                 sampler_created_.load(std::memory_order_relaxed),
+                 sampler_dedup_hits_.load(std::memory_order_relaxed),
+                 slot70_created_.load(std::memory_order_relaxed),
+                 raw_fallback_promoted_.load(std::memory_order_relaxed),
+                 invalid_guest_desc_.load(std::memory_order_relaxed),
+                 dynamic_peak_used_.load(std::memory_order_relaxed),
+                 dyn_fence_waits_.load(std::memory_order_relaxed),
+                 dyn_wraps_.load(std::memory_order_relaxed));
+}
+
+void Dx12DescriptorManager::recycle_completed_dynamic_locked(uint64_t completed_fence) {
+    if (completed_fence == UINT64_MAX) return;
+    while (!dyn_spans_.empty() && dyn_spans_.front().fence_value <= completed_fence) {
+        const uint32_t c = dyn_spans_.front().count;
+        dyn_used_in_flight_ = (dyn_used_in_flight_ >= c) ? (dyn_used_in_flight_ - c) : 0u;
+        dyn_spans_.pop_front();
+    }
+    dyn_in_flight_atomic_.store(dyn_used_in_flight_, std::memory_order_relaxed);
+}
+
+void Dx12DescriptorManager::commit_dynamic_span(uint64_t fence_value) {
+    if (!initialized_.load(std::memory_order_acquire)) return;
+    std::lock_guard lk(dyn_mtx_);
+    if (dyn_open_count_ > 0u) {
+        dyn_spans_.push_back(DynInFlightSpan{dyn_open_count_, fence_value});
+        dyn_open_count_ = 0u;
+        dyn_open_atomic_.store(0u, std::memory_order_relaxed);
+    }
+}
+
+void Dx12DescriptorManager::recycle_completed_dynamic(uint64_t completed_fence) {
+    if (completed_fence == UINT64_MAX) return;
+    std::lock_guard lk(dyn_mtx_);
+    recycle_completed_dynamic_locked(completed_fence);
 }
 
 void Dx12DescriptorManager::begin_frame(uint64_t /*frame_id*/) {
     if (!initialized_.load(std::memory_order_acquire)) return;
-    const uint32_t used = dynamic_offset_.exchange(0u, std::memory_order_relaxed);
+    const uint32_t used = dyn_frame_used_.exchange(0u, std::memory_order_relaxed);
     uint32_t prev = dynamic_peak_used_.load(std::memory_order_relaxed);
     while (used > prev && !dynamic_peak_used_.compare_exchange_weak(prev, used, std::memory_order_relaxed)) {
     }
+    recycle_completed_dynamic(Dx12CommandExecutor::instance().completed_gpu_fence());
 }
 
 void Dx12DescriptorManager::bind_global_heaps(ID3D12GraphicsCommandList* cl) const {
@@ -558,8 +616,43 @@ void Dx12DescriptorManager::free_persistent_slot(uint32_t slot) {
 
 uint32_t Dx12DescriptorManager::alloc_dynamic_slot() {
     if (!initialized_.load(std::memory_order_acquire)) return 0u;
-    const uint32_t off = dynamic_offset_.fetch_add(1u, std::memory_order_relaxed);
-    return kDynamicRingStart + (off % kDynamicRingCount);
+    std::unique_lock lk(dyn_mtx_);
+    if (dyn_used_in_flight_ >= kDynamicRingCount) {
+        recycle_completed_dynamic_locked(Dx12CommandExecutor::instance().completed_gpu_fence());
+    }
+    while (dyn_used_in_flight_ >= kDynamicRingCount && !dyn_spans_.empty()) {
+        const uint64_t wait_fv = dyn_spans_.front().fence_value;
+        lk.unlock();
+        dyn_fence_waits_.fetch_add(1u, std::memory_order_relaxed);
+        const bool waited_ok = Dx12CommandExecutor::instance().wait_for_gpu_fence(wait_fv, 5000u);
+        lk.lock();
+        recycle_completed_dynamic_locked(Dx12CommandExecutor::instance().completed_gpu_fence());
+        if (!waited_ok) return 0u;
+        if (dyn_used_in_flight_ >= kDynamicRingCount && !dyn_spans_.empty() && dyn_spans_.front().fence_value == wait_fv) {
+            return 0u;
+        }
+    }
+    if (dyn_used_in_flight_ >= kDynamicRingCount) {
+        static std::atomic<uint32_t> s_dyn_exhaust_warn{0};
+        if (s_dyn_exhaust_warn.fetch_add(1u, std::memory_order_relaxed) == 0u) {
+            spdlog::warn("[Dx12Descriptors] Dynamic ring exhausted with 0 in-flight spans (open={}) -> returning null slot 0",
+                         dyn_open_count_);
+        }
+        return 0u;
+    }
+    const uint32_t slot = kDynamicRingStart + dyn_head_;
+    ++dyn_head_;
+    if (dyn_head_ >= kDynamicRingCount) {
+        dyn_head_ = 0u;
+        dyn_wraps_.fetch_add(1u, std::memory_order_relaxed);
+        dyn_wrap_epoch_.fetch_add(1u, std::memory_order_release);
+    }
+    ++dyn_used_in_flight_;
+    ++dyn_open_count_;
+    dyn_open_atomic_.store(dyn_open_count_, std::memory_order_relaxed);
+    dyn_in_flight_atomic_.store(dyn_used_in_flight_, std::memory_order_relaxed);
+    dyn_frame_used_.fetch_add(1u, std::memory_order_relaxed);
+    return slot;
 }
 
 uint32_t Dx12DescriptorManager::get_or_create_sampler(const D3D12_SAMPLER_DESC* guest_desc) {

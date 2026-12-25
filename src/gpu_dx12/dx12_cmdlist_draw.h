@@ -172,6 +172,27 @@ public:
         return initialized_.load(std::memory_order_acquire);
     }
 
+    /// Non-blocking query of the native direct queue fence completed value.
+    /// Returns 0 if uninitialized, or UINT64_MAX if device removed.
+    [[nodiscard]] uint64_t completed_gpu_fence() const noexcept;
+
+    /// Last fence value signaled on ctx.direct_queue by Dx12CommandExecutor.
+    [[nodiscard]] uint64_t last_submitted_gpu_fence() const noexcept {
+        return last_submitted_fence_.load(std::memory_order_acquire);
+    }
+
+    /// Safe retirement fence: if a command list is currently open/recording, returns
+    /// last_submitted_gpu_fence() + 1 so deferred releases/slot frees wait for the
+    /// in-progress submit; otherwise returns last_submitted_gpu_fence().
+    [[nodiscard]] uint64_t pending_or_next_gpu_fence() const noexcept {
+        const bool recording = cmd_list_recording_.load(std::memory_order_acquire);
+        const uint64_t submitted = last_submitted_fence_.load(std::memory_order_acquire);
+        return recording ? (submitted + 1ULL) : submitted;
+    }
+
+    /// Lock-free (independent of exec_mtx_) wait for a submitted GPU fence value.
+    bool wait_for_gpu_fence(uint64_t target_value, uint32_t timeout_ms = 5000u);
+
     /// Execute recorded ops from guest command lists on ctx.direct_queue.
     void execute_guest_command_lists(UINT num_lists, void* const* pp_lists);
 
@@ -219,9 +240,11 @@ private:
         uint64_t raw_hash       = 0;
         uint32_t desc_bytes     = 0;
         uint16_t active_count   = 0;
+        uint16_t persist_count  = 0;
         bool     all_persistent = false;
         uint64_t persistent_mask[2]{0ULL, 0ULL}; // 128-bit bitset (persistent slot or known-negative)
         uint8_t  active_indices[128]{};
+        uint8_t  persist_indices[128]{};
         uint32_t raw_dwords[1024]{};
         uint32_t patched_dwords[1024]{};
     };
@@ -261,6 +284,7 @@ private:
     std::vector<uint64_t>                                   frame_stencil_cleared_dsvs_;
     uint64_t          budget_frame_           = UINT64_MAX;
     uint64_t          frame_upload_wrap_epoch_ = 0;
+    uint64_t          frame_dyn_wrap_epoch_    = 0;
     uint64_t          persist_evict_epoch_     = 0;
     uint32_t          frame_detiles_used_     = 0;
     uint32_t          frame_dbufs_used_       = 0;
@@ -302,6 +326,10 @@ private:
     ID3D12GraphicsCommandList6* cmd_list6_      = nullptr;
     ID3D12Fence*                fence_          = nullptr;
     HANDLE                      fence_event_    = nullptr;
+    HANDLE                      aux_fence_event_ = nullptr;
+    std::mutex                  aux_wait_mtx_;
+    std::atomic<uint64_t>       last_submitted_fence_{0};
+    std::atomic<bool>           cmd_list_recording_{false};
     uint64_t                    next_fence_val_ = 1;
     uint32_t                    slot_idx_       = 0;
 
@@ -364,5 +392,8 @@ private:
     std::atomic<uint64_t> gpu_copy_tex_exec_{0};
     std::atomic<uint64_t> gpu_copy_skipped_{0};
 };
+
+void dx12_alias_buf_mark_dirty_range(uint64_t va, uint64_t size_bytes);
+uint64_t get_alias_gpu_total_bytes() noexcept;
 
 } // namespace mendoza::gpu
