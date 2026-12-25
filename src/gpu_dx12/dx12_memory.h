@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <deque>
 #include <mutex>
+#include <string>
 #include <vector>
 
 namespace mendoza::gpu {
@@ -53,6 +54,17 @@ struct Dx12MemoryStats {
     bool     zero_copy_section_opt_in = false;
 };
 
+/// Cumulative promotion telemetry (process-wide atomics, never gated by log caps).
+struct Dx12PromotionTelemetry {
+    uint64_t skip_rt_ds            = 0; // promotions rejected: RT/DS
+    uint64_t skip_uav              = 0; // promotions rejected: UAV buffer
+    uint64_t skip_buf              = 0; // promotions rejected: other buffer
+    uint64_t skip_tex              = 0; // promotions rejected: texture
+    uint64_t priv_over_uav_cap_hits = 0; // promotions that observed PrivRAM over kPrivRamUavBufHardMb
+    uint64_t priv_peak_seen_mb     = 0; // max PrivRAM (MB) observed by create_default_resource()
+    uint64_t alias_buf_create_fails = 0; // [Dx12AliasBuf] CREATE FAILED (total)
+};
+
 /// Sanitize a guest Xbox Scarlett D3D12_RESOURCE_DESC into a PC-valid DX12 desc.
 /// Returns false if the description is unusable for a native ID3D12Resource.
 bool sanitize_dx12_resource_desc(const D3D12_RESOURCE_DESC& guest_desc,
@@ -72,6 +84,11 @@ public:
     /// Sub-allocate linearly from the persistent UPLOAD ring buffer.
     /// Falls back to a fence-tracked overflow UPLOAD buffer if size > ring/2.
     Dx12UploadSlice allocate_upload(size_t size_bytes, size_t alignment = 256);
+
+    /// Sub-allocate linearly from the persistent UPLOAD ring buffer ONLY.
+    /// Performs at most one non-blocking recycle_completed_locked() retry; never
+    /// allocates from overflow chunks and never waits on a GPU fence.
+    Dx12UploadSlice try_allocate_upload_no_overflow(size_t size_bytes, size_t alignment = 256);
 
     /// Signal the upload fence on `queue` (defaults to DIRECT queue) and close
     /// the current frame's upload span so it can be recycled once GPU finishes.
@@ -97,6 +114,13 @@ public:
 
     /// Track guest AllocateUploadMemory (slot 148) telemetry.
     void record_guest_upload_alloc(size_t bytes);
+
+    /// Count one [Dx12AliasBuf] CREATE FAILED (total counter, independent of the 8-warning cap).
+    void note_alias_buf_create_fail();
+    /// Cumulative promotion telemetry (atomics; independent of per-log rate limits).
+    [[nodiscard]] Dx12PromotionTelemetry get_promotion_telemetry() const;
+    /// "skip(rt={} uav={} buf={} tex={} priv_over16050={} priv_max={}) alias_fail={}" for `t`.
+    static std::string format_promotion_telemetry(const Dx12PromotionTelemetry& t);
 
     [[nodiscard]] bool is_initialized() const {
         return initialized_.load(std::memory_order_acquire);
@@ -140,7 +164,8 @@ private:
                                                        const D3D12_RESOURCE_DESC& native_desc,
                                                        D3D12_RESOURCE_STATES initial_state,
                                                        uint64_t alloc_size,
-                                                       uint64_t alloc_align);
+                                                       uint64_t alloc_align,
+                                                       bool allow_new_slab = true);
 
     mutable std::mutex mtx_;
     mutable std::mutex slab_mtx_;
@@ -189,6 +214,15 @@ private:
     std::atomic<uint64_t> evicted_bytes_{0};
     std::atomic<uint64_t> vram_last_mb_{0};
     std::atomic<uint64_t> vram_peak_mb_{0};
+
+    // Promotion telemetry (never gated by log caps)
+    std::atomic<uint64_t> skip_rt_ds_{0};
+    std::atomic<uint64_t> skip_uav_{0};
+    std::atomic<uint64_t> skip_buf_{0};
+    std::atomic<uint64_t> skip_tex_{0};
+    std::atomic<uint64_t> priv_over_uav_cap_hits_{0};
+    std::atomic<uint64_t> priv_peak_seen_mb_{0};
+    std::atomic<uint64_t> alias_buf_create_fails_{0};
 };
 
 } // namespace mendoza::gpu

@@ -1079,6 +1079,7 @@ void Dx12CommandExecutor::shutdown() {
     frame_upload_wrap_epoch_ = 0;
     frame_detiles_used_ = 0;
     frame_dbufs_used_ = 0;
+    frame_uma_syncs_used_ = 0;
     frame_dbuf_bytes_used_ = 0;
     if (cmd_list6_) { cmd_list6_->Release(); cmd_list6_ = nullptr; }
     if (cmd_list_) { cmd_list_->Release(); cmd_list_ = nullptr; }
@@ -1087,6 +1088,16 @@ void Dx12CommandExecutor::shutdown() {
     }
     if (fence_) { fence_->Release(); fence_ = nullptr; }
     if (fence_event_) { CloseHandle(fence_event_); fence_event_ = nullptr; }
+    {
+        auto& tracker = Dx12ResourceTracker::instance();
+        const Dx12UmaTelemetry uma = tracker.get_uma_telemetry();
+        spdlog::info("[Dx12CmdExec] Shutdown uma_total(exec_us={} uma_syncs_last_frame={}) {} {}",
+                     static_cast<unsigned long long>(uma.exec_us),
+                     static_cast<unsigned long long>(frame_uma_syncs_used_),
+                     Dx12ResourceTracker::format_uma_telemetry(uma),
+                     Dx12MemoryManager::format_promotion_telemetry(
+                         Dx12MemoryManager::instance().get_promotion_telemetry()));
+    }
     if (rtv_heap_) { rtv_heap_->Release(); rtv_heap_ = nullptr; }
     if (dsv_heap_) { dsv_heap_->Release(); dsv_heap_ = nullptr; }
     if (diag_uav_buf_) { diag_uav_buf_->Release(); diag_uav_buf_ = nullptr; }
@@ -1456,6 +1467,7 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
         budget_frame_ = cur_frame;
         frame_detiles_used_ = 0;
         frame_dbufs_used_ = 0;
+        frame_uma_syncs_used_ = 0;
         frame_dbuf_bytes_used_ = 0;
         frame_root_cache_.clear();
         frame_table_by_hash_.clear();
@@ -1465,6 +1477,7 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
         frame_stencil_cleared_dsvs_.clear();
         frame_upload_wrap_epoch_ = cur_wrap_epoch;
     } else if (cur_wrap_epoch != frame_upload_wrap_epoch_) {
+        dx12_slot70_on_upload_ring_wrap();
         frame_root_cache_.clear();
         frame_table_by_hash_.clear();
         frame_vb_ranges_.clear();
@@ -1645,6 +1658,224 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
         }
     };
 
+    // Incremental UMA CPU->GPU synchronization for promoted UAV buffers.
+    // Uses a single non-overflow Upload Ring slice with contiguous 64 B packing and
+    // strict prefix transactional commit; never blocks on GPU fences or triggers overflow.
+    auto sync_incremental_promoted_uav = [&](uint64_t base_va, ID3D12Resource* nat) -> bool {
+        if (!nat || !base_va || !mem_mgr.is_initialized()) return false;
+        if (frame_dbuf_bytes_used_ >= kMaxDirtyBufBytesPerFrame) return false;
+        constexpr size_t kUmaPlanMaxRanges = 256u;
+        const uint64_t budget = kMaxDirtyBufBytesPerFrame - frame_dbuf_bytes_used_;
+        Dx12UmaSyncPlan plan{};
+        if (!tracker.prepare_uma_sync_plan(base_va, nat, cur_frame, budget, kUmaPlanMaxRanges, plan)) {
+            return false;
+        }
+        if (plan.pages.empty()) {
+            uint32_t next_page = 0u;
+            if (!plan.skipped_dedup) {
+                next_page = tracker.commit_uma_sync_plan(plan, 0u, false, 0u);
+            }
+            static std::atomic<uint32_t> s_uma_empty_logs{0};
+            if (!plan.skipped_dedup && plan.pages_scanned > 0u &&
+                s_uma_empty_logs.fetch_add(1u, std::memory_order_relaxed) < 16u) {
+                spdlog::info("[Dx12UmaSync] va=0x{:X} scan_ms={:.3f} pages_scanned={} pages_dirty=0 "
+                             "lines64_copied=0 lines64_zeroed=0 bytes_copied=0 start={} stop={} "
+                             "reached_end={} next_scan_page={}",
+                             static_cast<unsigned long long>(base_va),
+                             static_cast<double>(plan.scan_us) / 1000.0,
+                             static_cast<unsigned long long>(plan.pages_scanned),
+                             plan.start_page, plan.stop_page,
+                             plan.reached_end ? 1 : 0, next_page);
+            }
+            return plan.scan_complete;
+        }
+
+        // Shared packing rule (MUST match the emission loop below): a range contiguous in destination with the
+        // immediately previous one (prev_dst_end == range.offset, gap == 0) is packed right after it with no
+        // intermediate padding; a non-contiguous range aligns packed_cursor to 64 B and starts a new span.
+        const auto pack_offset_for = [](uint64_t cursor, bool contiguous) -> uint64_t {
+            return contiguous ? cursor : ((cursor + 63ULL) & ~63ULL);
+        };
+        const auto pack_t0 = std::chrono::steady_clock::now();
+        uint64_t total_packed_bytes = 0ULL;
+        {
+            uint64_t prev_dst_end = UINT64_MAX;
+            for (const Dx12UmaSyncPagePlan& page : plan.pages) {
+                for (const Dx12DirtyByteRange& range : page.ranges) {
+                    if (range.size == 0u || range.offset >= plan.size_bytes) continue;
+                    const uint64_t bounded_size = (std::min<uint64_t>)(
+                        range.size, plan.size_bytes - range.offset);
+                    total_packed_bytes =
+                        pack_offset_for(total_packed_bytes, prev_dst_end == range.offset) + bounded_size;
+                    prev_dst_end = range.offset + bounded_size;
+                }
+            }
+        }
+        if (total_packed_bytes == 0ULL) {
+            tracker.commit_uma_sync_plan(plan, static_cast<uint32_t>(plan.pages.size()), false, 0u);
+            return plan.scan_complete;
+        }
+
+        const size_t slice_bytes = (static_cast<size_t>(total_packed_bytes) + 255u) & ~size_t(255u);
+        Dx12UploadSlice slice = mem_mgr.try_allocate_upload_no_overflow(slice_bytes, 256u);
+        if (!slice.resource || !slice.cpu_ptr || slice.is_overflow) {
+            // Strict rollback: do not emit CopyBufferRegion, do not mutate hashes/bits/cursor.
+            tracker.note_uma_no_slice();
+            static std::atomic<uint32_t> s_uma_noslice_logs{0};
+            if (s_uma_noslice_logs.fetch_add(1u, std::memory_order_relaxed) < 16u) {
+                spdlog::warn("[Dx12UmaSync] NO_SLICE va=0x{:X} req={} start={} pages={}",
+                             static_cast<unsigned long long>(base_va),
+                             slice_bytes, plan.start_page, plan.pages.size());
+            }
+            return false;
+        }
+
+        struct PackedCopyItem {
+            uint64_t dst_off = 0ULL;
+            uint64_t packed_off = 0ULL;
+            uint64_t size = 0ULL;
+            bool contiguous = false; // destination-contiguous (gap == 0) with the previous confirmed span
+        };
+        const auto prev_st = tracker.get_resource_state(base_va);
+        bool stopped = false;
+        uint32_t first_unemitted_page = 0u;
+        uint32_t completed_prefix = 0u;
+        uint64_t copied_bytes = 0ULL;
+        uint64_t emitted_zeroed = 0ULL;
+        uint64_t packed_cursor = 0ULL;      // confirmed cursor: advanced only by fully copied pages
+        uint64_t prev_dst_end = UINT64_MAX; // destination end of the last confirmed span
+        uint8_t* const slice_base = static_cast<uint8_t*>(slice.cpu_ptr);
+        const uint8_t* const guest_base = static_cast<const uint8_t*>(plan.cpu_ptr);
+        std::vector<PackedCopyItem> emitted_spans; // one CopyBufferRegion per contiguous span (post-coalescing)
+        std::vector<PackedCopyItem> page_items;    // staging: ranges of the page currently being copied
+        page_items.reserve(16u);
+
+        // Strict per-page transactional commit: ALL ranges of page p are copied into the slice staging
+        // `page_items` first; only if the whole page succeeded are they merged/appended to emitted_spans and
+        // completed_prefix is incremented. On any failure: break immediately with stopped=true and
+        // first_unemitted_page=page.page_index (nothing of page p is merged), then emit CopyBufferRegion ONLY
+        // over emitted_spans (exact prefix 0..completed_prefix-1).
+        for (const Dx12UmaSyncPagePlan& page : plan.pages) {
+            page_items.clear();
+            bool page_complete = true;
+            uint64_t page_bytes = 0ULL;
+            uint64_t page_cursor = packed_cursor;
+            uint64_t page_prev_dst_end = prev_dst_end;
+            for (const Dx12DirtyByteRange& range : page.ranges) {
+                if (range.size == 0u || range.offset >= plan.size_bytes) {
+                    page_complete = false;
+                    stopped = true;
+                    first_unemitted_page = page.page_index;
+                    break;
+                }
+                const uint64_t bounded_size = (std::min<uint64_t>)(
+                    range.size, plan.size_bytes - range.offset);
+                const bool contiguous = (page_prev_dst_end == range.offset);
+                const uint64_t packed_off = pack_offset_for(page_cursor, contiguous);
+                if (packed_off + bounded_size > slice.size) {
+                    page_complete = false;
+                    stopped = true;
+                    first_unemitted_page = page.page_index;
+                    break;
+                }
+                const size_t copied = com_safe_memcpy_from_guest(
+                    slice_base + packed_off,
+                    guest_base + range.offset,
+                    static_cast<size_t>(bounded_size));
+                if (copied != bounded_size) {
+                    page_complete = false;
+                    stopped = true;
+                    first_unemitted_page = page.page_index;
+                    break;
+                }
+                page_items.push_back({range.offset, packed_off, bounded_size, contiguous});
+                page_cursor = packed_off + bounded_size;
+                page_prev_dst_end = range.offset + bounded_size;
+                page_bytes += bounded_size;
+            }
+            if (!page_complete) break;
+
+            for (const PackedCopyItem& pc : page_items) {
+                bool merged = false;
+                if (pc.contiguous && !emitted_spans.empty()) {
+                    PackedCopyItem& back = emitted_spans.back();
+                    if (back.dst_off + back.size == pc.dst_off &&
+                        back.packed_off + back.size == pc.packed_off) {
+                        back.size += pc.size; // contiguous in nat AND in slice: extend, no padding
+                        merged = true;
+                    }
+                }
+                if (!merged) emitted_spans.push_back(pc);
+            }
+            packed_cursor = page_cursor;
+            prev_dst_end = page_prev_dst_end;
+            copied_bytes += page_bytes;
+            emitted_zeroed += page.lines_zeroed;
+            ++completed_prefix;
+        }
+        if (!emitted_spans.empty()) {
+            emit_transition(cmd_list_, nat, prev_st, D3D12_RESOURCE_STATE_COPY_DEST);
+            for (const PackedCopyItem& pc : emitted_spans) {
+                cmd_list_->CopyBufferRegion(nat, pc.dst_off, slice.resource,
+                                            slice.offset + pc.packed_off, pc.size);
+                ++executed_ops;
+            }
+            used_upload_ring = true;
+            nat->AddRef();
+            keep_ref(nat);
+            emit_transition(cmd_list_, nat, D3D12_RESOURCE_STATE_COPY_DEST, prev_st);
+            tracker.set_resource_state(base_va, prev_st);
+        }
+        const uint32_t next_scan_page = tracker.commit_uma_sync_plan(
+            plan, completed_prefix, stopped, first_unemitted_page);
+        frame_dbuf_bytes_used_ += copied_bytes;
+        // UMA syncs are accounted in their own per-frame counter: they never consume the
+        // kMaxBufUploadsPerFrame quota needed by dirty non-UAV promoted buffers below.
+        if (completed_prefix > 0u) ++frame_uma_syncs_used_;
+        {
+            const auto pack_t1 = std::chrono::steady_clock::now();
+            tracker.note_uma_exec(
+                static_cast<uint64_t>(
+                    std::chrono::duration_cast<std::chrono::microseconds>(pack_t1 - pack_t0).count()),
+                copied_bytes, static_cast<uint64_t>(emitted_spans.size()), emitted_zeroed);
+        }
+
+        static std::atomic<uint32_t> s_uma_sync_logs{0};
+        if (copied_bytes != 0u && s_uma_sync_logs.fetch_add(1u, std::memory_order_relaxed) < 32u) {
+            spdlog::info("[Dx12UmaSync] va=0x{:X} scan_ms={:.3f} pages_scanned={} pages_dirty={} "
+                         "lines64_copied={} lines64_zeroed={} bytes_copied={} packed_bytes={} ops={} "
+                         "start={} stop={} reached_end={} next_scan_page={} complete={} pages_committed={}",
+                         static_cast<unsigned long long>(base_va),
+                         static_cast<double>(plan.scan_us) / 1000.0,
+                         static_cast<unsigned long long>(plan.pages_scanned),
+                         static_cast<unsigned long long>(plan.pages_dirty),
+                         static_cast<unsigned long long>(plan.lines_copied),
+                         static_cast<unsigned long long>(plan.lines_zeroed),
+                         static_cast<unsigned long long>(copied_bytes),
+                         static_cast<unsigned long long>(packed_cursor),
+                         static_cast<unsigned long long>(emitted_spans.size()),
+                         plan.start_page, plan.stop_page,
+                         plan.reached_end ? 1 : 0, next_scan_page,
+                         plan.scan_complete ? 1 : 0,
+                         completed_prefix);
+        }
+        return !stopped && completed_prefix == plan.pages.size();
+    };
+
+    std::vector<uint64_t> uma_active_vas;
+    if (tracker.collect_uma_sync_vas(uma_active_vas, kMaxBufUploadsPerFrame) > 0u) {
+        // Account real UMA time (scan + packing + emission) so it is never hidden in exec_batch's gap.
+        ScopedExecTimer uma_timer(frame_exec_uma_us_);
+        for (uint64_t uma_va : uma_active_vas) {
+            if (frame_dbuf_bytes_used_ >= kMaxDirtyBufBytesPerFrame) break;
+            ID3D12Resource* uma_nat = tracker.acquire_native_resource(
+                uma_va, D3D12_RESOURCE_STATE_COMMON, false);
+            if (!uma_nat) continue;
+            sync_incremental_promoted_uav(uma_va, uma_nat);
+            uma_nat->Release();
+        }
+    }
+
     // Synchronize dirty promoted buffers (CPU -> GPU) via the persistent Upload Ring.
     // Bounded per-frame (<=16 MB, <=8 buffers/frame, <=4/submit); buffers >16 MB upload in chunks
     // so we never clear kDx12ResFlagDirtyCpuWrite without copying their contents.
@@ -1675,13 +1906,12 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
                     (rr.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) &&
                     ((rr.desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0) &&
                     ((rr.state_flags & kDx12ResFlagGpuWritten) != 0);
-                if (is_gpu_written_uav) {
-                    if ((rr.state_flags & kDx12ResFlagDirtyCpuSubRanges) == 0u) {
-                        std::lock_guard lk(g_dbuf_prog_mtx);
-                        g_dbuf_prog.erase(bva);
-                        tracker.clear_dirty_flag(bva);
-                        continue;
-                    }
+                if (is_gpu_written_uav &&
+                    (rr.state_flags & kDx12ResFlagDirtyCpuSubRanges) == 0u) {
+                    continue;
+                }
+                if (is_gpu_written_uav &&
+                    (rr.state_flags & kDx12ResFlagDirtyCpuSubRanges) != 0u) {
                     std::vector<Dx12DirtyByteRange> sub_ranges;
                     if (tracker.take_dirty_cpu_ranges(bva, sub_ranges) == 0u) {
                         continue;
@@ -2334,6 +2564,7 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
                                         }
                                     } else {
                                         static std::atomic<uint32_t> s_alias_res_fail{0};
+                                        mem_mgr.note_alias_buf_create_fail();
                                         if (s_alias_res_fail.fetch_add(1, std::memory_order_relaxed) < 8u) {
                                             spdlog::warn("[Dx12AliasBuf] CREATE FAILED base=0x{:X} size={:.1f}MB (req=0x{:X})",
                                                          chunk_base, static_cast<double>(avail) / (1024.0 * 1024.0), readable_va);
@@ -2470,6 +2701,7 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
                     rr.size_bytes <= kMaxPromotedBufferBytes) {
                     ID3D12Resource* nat = tracker.acquire_native_resource(rr.base_va, D3D12_RESOURCE_STATE_COMMON, true);
                     if (nat) {
+                        sync_incremental_promoted_uav(rr.base_va, nat);
                         const uint32_t dyn_slot = desc_mgr.alloc_dynamic_slot();
                         const uint64_t avail = (rr.size_bytes > rr.offset) ? (rr.size_bytes - rr.offset) : 0;
                         const uint32_t span = static_cast<uint32_t>((std::min<uint64_t>)(avail, 0x3FFFFFFFULL));
@@ -2518,6 +2750,7 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
                             ID3D12Resource* unat = tracker.acquire_native_resource(
                                 uav_va, D3D12_RESOURCE_STATE_COMMON, false);
                             if (unat) {
+                                sync_incremental_promoted_uav(uav_va, unat);
                                 keep_ref(unat);
                                 {
                                     std::lock_guard lk(g_dbuf_prog_mtx);
@@ -3175,6 +3408,7 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
 
         const uint64_t wrap_now = mem_mgr.upload_wrap_count();
         if (wrap_now != frame_upload_wrap_epoch_) {
+            dx12_slot70_on_upload_ring_wrap();
             frame_root_cache_.clear();
             frame_table_by_hash_.clear();
             frame_vb_ranges_.clear();
@@ -5450,6 +5684,7 @@ Dx12CommandExecutor::Dx12ExecBatchSubTimes Dx12CommandExecutor::consume_frame_ex
     out.detile_us    = frame_exec_detile_us_.exchange(0, std::memory_order_relaxed);
     out.wait_us      = frame_exec_wait_us_.exchange(0, std::memory_order_relaxed);
     out.dirty_buf_us = frame_exec_dirty_buf_us_.exchange(0, std::memory_order_relaxed);
+    out.uma_us       = frame_exec_uma_us_.exchange(0, std::memory_order_relaxed);
     out.ops_us       = frame_exec_ops_us_.exchange(0, std::memory_order_relaxed);
     return out;
 }

@@ -1,22 +1,30 @@
-# Siguiente Paso — Hoja de Ataque `v0.13-dx12` / FASE 4 (Hard-Stop)
+# Siguiente Paso — FASE 8 (`v0.13-dx12`: Rendimiento UMA y Desbloqueo `Slot70` / `Dx12AliasBuf` / `MSP > 0`)
 
-Estado de partida verificado: **Fases 1–3 auditadas y guardadas en checkpoint local `97e5814`** (`BLOQUEOS_SUPERADOS.md #34–#36`). Orden activa: `.agent_bridge/orden_antigravity.md` (**FASE 4**, alcance cerrado, Hard-Stop).
+Estado actual verificado: `#42` cerrado en `BLOQUEOS_SUPERADOS.md`, checkpoint local de FASES 5-7d consolidado con 4/4 compuertas PASS sobre DLL limpia unica (`4D855790422A3B4AD0FB93E970AD8D97106F4E095A1556FA84FBAEEB0E3DAFA4`), `0` `[TEMP-DIAG-*]` en `src/` y `src/shader_dxil/` 100% congelado.
 
-> **Candados Fase 4:** (1) `GroupMemoryBarrierWithGroupSync()` y emulación `WaveReadFirstLane` Wave64 en `Mesh` siempre en flujo 100% uniforme; (2) `s19:s20` enlace/promoción GPU real sin copia CPU multi-MB por `DispatchMesh`; (3) ABI granular exclusivo MS `0x4D33000Cu` (preservar `VS/PS/GS/CS = 0x4D33000Bu`, `isa_cache/` y `~1 968` PSOs existentes).
+## 1. Accion inmediata (FASE 8 en `src/gpu_dx12/`, `src/shader_dxil/` 100% congelado)
 
----
+- Frente 1 (P0 rendimiento UMA — `164.37 s` en `gate2_clean` y `30.24 s` en `gate1_debug` de `scan_us`):
+  - Eliminar barridos completos repetidos de 174 MiB en `dx12_resource_tracker.cpp` / `dx12_cmdlist_draw.cpp` manteniendo 1 barrido completo por frame y manejo puntual de sub-rangos sucios de `notify_range_cpu_write()` sin romper coherencia UMA ni el coalescing `gap == 0`.
+  - Imprimir `uma.scan_us` junto a `uma.exec_us` en `Shutdown` y `uma_pre` (`exec_sub.uma_us`) en `[World3D-Perf]`.
 
-## Bloques Fase 4
-1. **Bloque 1 (P0):** ABI granular MS (`0x4D33000Cu`, `make_lib_key_w` por prefijo, `.stamp v=3`), 5 fixes de `PSI=0` (`lookup_vopc` `V_CMPX_*`, `S_*_SAVEEXEC`/`S_ANDN2_WREXEC`/`lower_sop2` `EXEC`, `s_barrier` lockstep uniforme + split CFG + `if(_exec)` en `LdsStore`/`LdsAtomic`/`BufferStore`/`BufferAtomic`, `WaveReadFirstLane` Wave64 con barrera uniforme + salida segura primitivas nulas, `resolve_op_roots` `s19:s20`), 3+ microtests, purga selectiva solo `ms_6_6_*_4d33000b.dxil` y `ms_dxil_audit.txt`.
-2. **Bloque 2 (P0):** Revisar sanitizer indirecto de `DispatchMesh` (`dx12_cmdlist_draw.cpp:4045-4055`) y validar `device_lost = 0` (`0` `0x887A0006`/`0x887A0005`).
-3. **Bloque 3 (P1):** Liberar `vs/ms/ps_dxil` y `raw_stage_code_` en `dx12_pipeline.cpp` (recarga on-demand vía `try_load_cached`) y añadir evicción LRU consciente de `PrivateUsage` (`> 14 500` / `> 15 000 MB`) en `dx12_memory.cpp`.
-4. **Bloque 4 (Hard-Stop):** `build-relwithdebinfo` (`0` errores) + DLL desplegada, `mendoza_dxil_microtest.exe` (`100% PASS`), `-BakePso` selectivo MS + caliente (`< 1.0 s`, `0` FAIL), `world3d_run` (`non_clear_pct > 0%`, `RAM <= 16 384 MB`, `VRAM <= 7 054 MB`), `persistence_2boots` post-`_S<hash>` (`ModeA ~0 s`), Gate 1 `DEBUG=1` `0/0/0/0`, limpieza (`0` `[TEMP-DIAG-*]`, `0` `tmp_*`, `0` `cache/*.tmp*`), `#37` en `BLOQUEOS_SUPERADOS.md`, `.agent_bridge/resultado_opencode.md`, `turno.txt` → `ANTIGRAVITY` y `wait_turn.ps1 OPENCODE`.
+- Frente 2 (P0 desbloqueo `MSP > 0` y geometria 3D en `src/gpu_dx12/`):
+  - Corregir en `src/gpu_dx12/dx12_slot70.cpp`: Bug A (`fmt == 0x1688u` alineacion `(cand & 3ULL) == 0`), Bug B (`lazy_w3` excluyendo `fmt == 0x1688u` en `+0x20`), Bug C (`Slot70` con `trk=false` reusando `try_lookup_alias_gpu_buf_srv()` antes del Upload Ring truncado a `4096 B` con `stride=0` en `+0x80` y rutas hermanas).
+  - Corregir en `Dx12AliasBuf` (`dx12_cmdlist_draw.cpp`): cache negativo por frame bajo presion `PrivRAM`, soltar `g_alias_gpu_buf_mtx` antes de `create_default_resource()` (destrabando `trim_alias_gpu_buf_cache()` y cuidando race de doble creacion) y cubrir el offset solicitado en `alias_buf_fingerprint()` (`0x1C6C810000` en `src_off=0x100000`).
+  - Observacion puntual (sin parches especulativos fuera de alcance): verificar por que `DEPTH dir_draw (n=41)` registro `PSI=406405.5` mientras `stage_probe` mostro `depth=0.00%`, y vigilar `scenecolor` NaN/Inf tras corregir `Slot70`/`Dx12AliasBuf`.
 
----
+## 2. Criterios de cierre de FASE 8
 
-## Invariantes Obligatorios (NO Romper)
-1. Dynamic Descriptor Ring estrictamente en `[1..65 535]`.
-2. `local_tbl` anti-Write-Combined al leer tablas del Upload Ring.
-3. Bink2 fullscreen: no omitir `Dispatch`, `Copy*`, barreras ni `WriteBufferImmediate`/fences.
-4. Sin Page Heap global (`gflags`), conservar `blk11a40_guard` y política fix-forward.
-5. Prohibido `git add`/`commit`/`tag`/`push`.
+- Misma DLL limpia final (`0` `[TEMP-DIAG-*]` en `src/`, SHA-256 raiz == `build-relwithdebinfo\bin\`), `build-relwithdebinfo` 0 errores, `mendoza_dxil_microtest` `13/13 PASS`.
+- Gate 2 caliente (`--onboarding-to-world --subtitles`): reduccion drastica de `uma.ms` / `uma.scan_us`, reduccion de `skip.buf` / `alias_fail`, medicion de `MSP/CI/CP/PSI` y `StageInspector`, `device_lost=0`, `up(ov=0 stalls=0)`, `PrivRAM <= 16 384 MB`, `VRAM <= 7 054 MB`.
+- Gate 1 `DEBUG=1` (`MENDOZA_SKIP_PRELAUNCH=1 --press-a`): `0/0/0/0`, `LIVE_OBJ=0`, `DRED=0`, `device_lost=0`, `InvDesc=0`, Bink2 4K `<= 15.5 s` y audio intacto.
+- Contra-auditoria final obligatoria via `@arquitecto` (`ask_antigravity.ps1`) antes de cerrar turno.
+
+## 3. Invariantes obligatorios
+
+- Dynamic Descriptor Ring estrictamente en `[1..65 535]`.
+- `local_tbl` anti-Write-Combined al leer tablas del Upload Ring.
+- Bink2 fullscreen: no omitir `Dispatch`, `Copy*`, barreras ni `WriteBufferImmediate`/fences.
+- Sin Page Heap global (`gflags`), conservar `blk11a40_guard` y politica fix-forward.
+- Prohibido `git add`, `git commit`, `git tag`, `git push` sin autorizacion explicita del usuario.
+- Conservar `src/shader_dxil/`, `shader_cache/`, `isa_cache/`, `if (!slice.is_overflow)`, cierre TOCTOU `is_gpu_written_uav`, `kDirtySubRangeMergeGap = 0ULL`, invariante de locks (`map_mtx_` nunca bajo `state->state_mtx`) y `tools/run_test.py` (`--graceful-sec 45.0`).

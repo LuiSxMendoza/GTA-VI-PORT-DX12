@@ -18,8 +18,10 @@
 #include <cstdint>
 #include <deque>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <shared_mutex>
+#include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -44,6 +46,75 @@ enum Dx12ResStateFlags : uint32_t {
 struct Dx12DirtyByteRange {
     uint64_t offset = 0;
     uint64_t size   = 0;
+};
+
+struct Dx12UmaSyncPagePlan {
+    uint32_t page_index = 0;
+    uint64_t new_hash = 0;
+    uint64_t new_nonzero_bits = 0;
+    uint64_t lines_zeroed = 0;   // 64 B lines synced non-zero -> zero in this page
+    std::vector<Dx12DirtyByteRange> ranges;
+};
+
+struct Dx12UmaSyncZeroCopyPage {
+    uint32_t page_index = 0;
+    uint64_t new_hash = 0;
+    uint64_t new_nonzero_bits = 0;
+};
+
+struct UmaSyncState {
+    mutable std::mutex state_mtx;
+    ID3D12Resource* const expected_native = nullptr;
+    const uint64_t size_bytes = 0;
+    const size_t metadata_bytes = 0;
+    std::vector<uint64_t> page_hashes;      // one 64-bit hash per 4 KiB page
+    std::vector<uint64_t> nonzero_bits64;   // one bit per 64 B line, packed per page
+    uint32_t next_scan_page = 0u;
+    uint64_t last_synced_frame = UINT64_MAX;
+    bool retired = false;
+
+    UmaSyncState(ID3D12Resource* native, uint64_t sz, size_t meta_bytes,
+                 size_t page_count, uint64_t zero_hash)
+        : expected_native(native),
+          size_bytes(sz),
+          metadata_bytes(meta_bytes),
+          page_hashes(page_count, zero_hash),
+          nonzero_bits64(page_count, 0ULL) {}
+};
+
+struct Dx12UmaSyncPlan {
+    std::shared_ptr<UmaSyncState> state;
+    uint64_t base_va = 0;
+    const void* cpu_ptr = nullptr;
+    ID3D12Resource* native_res = nullptr; // non-owning identity; caller owns a GPU ref
+    uint64_t size_bytes = 0;
+    uint64_t current_frame = 0;
+    uint32_t start_page = 0u;
+    uint32_t stop_page = 0u;
+    uint64_t pages_scanned = 0;
+    uint64_t pages_dirty = 0;
+    uint64_t lines_copied = 0;
+    uint64_t lines_zeroed = 0;
+    uint64_t bytes_copied = 0;
+    uint64_t packed_bytes = 0;
+    uint64_t scan_us = 0;
+    bool scan_complete = false;
+    bool reached_end = false;
+    bool skipped_dedup = false;
+    std::vector<Dx12UmaSyncPagePlan> pages;
+    std::vector<Dx12UmaSyncZeroCopyPage> hash_only_pages;
+};
+
+/// Cumulative UMA sync telemetry (process-wide atomics, never gated by log caps).
+struct Dx12UmaTelemetry {
+    uint64_t scans = 0;      // real scans executed (dedup skips excluded)
+    uint64_t scan_us = 0;    // accumulated prepare_uma_sync_plan() scan time
+    uint64_t exec_us = 0;    // accumulated slice packing + CopyBufferRegion emission time
+    uint64_t bytes = 0;      // CPU->GPU bytes actually copied (committed prefix only)
+    uint64_t ops = 0;        // CopyBufferRegion ops emitted after multi-page coalescing
+    uint64_t zeroed = 0;     // 64 B lines synced non-zero -> zero (committed prefix only)
+    uint64_t no_slice = 0;   // plans rolled back for lack of a non-overflow Upload Ring slice
+    uint64_t meta_cap = 0;   // METADATA_CAP_HIT events
 };
 
 struct Dx12ResolvedResource {
@@ -135,6 +206,32 @@ public:
     /// Re-queue coalesced CPU-written sub-ranges that could not fit in the current frame budget.
     void restore_dirty_cpu_ranges(uint64_t base_va, const std::vector<Dx12DirtyByteRange>& ranges);
 
+    /// Collect promoted CPU-backed UAV buffers eligible for incremental UMA synchronization.
+    size_t collect_uma_sync_vas(std::vector<uint64_t>& out_vas, size_t max_count = 8);
+
+    /// Build a bounded 4 KiB page / 64 B line CPU->GPU upload plan outside map_mtx_.
+    /// Mutates no persistent UMA sync state; caller commits completed prefix via commit_uma_sync_plan().
+    bool prepare_uma_sync_plan(uint64_t base_va, ID3D12Resource* expected_native,
+                               uint64_t current_frame, uint64_t max_copy_bytes,
+                               size_t max_ranges, Dx12UmaSyncPlan& out_plan);
+    /// Transactionally commit the contiguous emitted prefix of `plan.pages`.
+    /// Returns the resulting `next_scan_page` cursor.
+    uint32_t commit_uma_sync_plan(const Dx12UmaSyncPlan& plan,
+                                  uint32_t completed_prefix_count,
+                                  bool stopped_early,
+                                  uint32_t first_unemitted_page);
+
+    /// Cumulative UMA sync telemetry (atomics; independent of per-log rate limits).
+    [[nodiscard]] Dx12UmaTelemetry get_uma_telemetry() const;
+    /// Report one emitted UMA sync (committed prefix): packing/emission time, bytes, ops, zeroed lines.
+    void note_uma_exec(uint64_t exec_us, uint64_t bytes, uint64_t ops, uint64_t lines_zeroed);
+    /// Report one UMA sync plan rolled back for lack of an Upload Ring slice.
+    void note_uma_no_slice();
+    /// "uma(sc={} ms={:.1f} mb={:.1f} ops={} z={} nosl={} mcap={})" for `t`.
+    static std::string format_uma_telemetry(const Dx12UmaTelemetry& t);
+    /// Window delta (current - io_prev) formatted by format_uma_telemetry(); io_prev is refreshed.
+    [[nodiscard]] std::string format_uma_telemetry_since(Dx12UmaTelemetry& io_prev) const;
+
     /// Called by memory_emulation.cpp around placeholder/view unmaps to prevent
     /// concurrent GPU import/read races on reclaimed unified memory ranges.
     void begin_host_unmap(uint64_t va, uint64_t size_bytes);
@@ -194,6 +291,7 @@ private:
         uint32_t              last_cpu_row_pitch = 0;
         uint64_t              last_used_frame    = 0;
         std::vector<Dx12DirtyByteRange> dirty_cpu_ranges;
+        std::shared_ptr<UmaSyncState>   uma_state;
     };
 
     struct PageShard {
@@ -225,12 +323,18 @@ private:
     void sync_dirty_sets_locked(uint64_t va, const TrackedEntry& e);
     void erase_from_dirty_sets_locked(uint64_t va);
     bool overlaps_active_unmap_locked(uint64_t start, uint64_t end) const;
+    std::shared_ptr<UmaSyncState> detach_uma_sync_state_locked(TrackedEntry& entry);
+    void retire_uma_sync_state(std::shared_ptr<UmaSyncState> state);
+    std::shared_ptr<UmaSyncState> ensure_uma_sync_state_locked(
+        TrackedEntry& entry, ID3D12Resource* expected_native,
+        std::shared_ptr<UmaSyncState>& out_retired);
 
     mutable std::shared_mutex map_mtx_;
     std::map<uint64_t, TrackedEntry> by_va_;
     std::array<PageShard, kShardCount> shards_;
     std::unordered_set<uint64_t> dirty_promoted_vas_;
     std::unordered_set<uint64_t> dirty_tiled_vas_;
+    std::atomic<size_t> uma_sync_metadata_bytes_{0};
     std::atomic<uint32_t> dirty_promoted_count_{0};
     std::atomic<uint32_t> dirty_tiled_count_{0};
 
@@ -257,6 +361,16 @@ private:
     std::atomic<uint64_t> deferred_frees_queued_{0};
     std::atomic<uint64_t> deferred_frees_reclaimed_{0};
     std::atomic<uint64_t> lru_evictions_{0};
+
+    // Cumulative UMA sync telemetry (never gated by log caps)
+    std::atomic<uint64_t> uma_scans_{0};
+    std::atomic<uint64_t> uma_scan_us_{0};
+    std::atomic<uint64_t> uma_exec_us_{0};
+    std::atomic<uint64_t> uma_bytes_{0};
+    std::atomic<uint64_t> uma_ops_{0};
+    std::atomic<uint64_t> uma_zeroed_{0};
+    std::atomic<uint64_t> uma_no_slice_{0};
+    std::atomic<uint64_t> uma_meta_cap_{0};
 };
 
 } // namespace mendoza::gpu

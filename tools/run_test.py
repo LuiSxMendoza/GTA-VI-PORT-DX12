@@ -1231,7 +1231,7 @@ def main() -> int:
     parser.add_argument("--ext-step", type=float, default=120.0, help="Seconds added per adaptive watchdog extension (default: 120.0).")
     parser.add_argument("--progress-window", type=float, default=45.0, help="Recent progress window in seconds required to grant an extension (default: 45.0).")
     parser.add_argument("--stall-sec", type=float, default=60.0, help="Seconds without frame/compilation progress to classify a real stall (default: 60.0).")
-    parser.add_argument("--graceful-sec", type=float, default=15.0, help="Seconds to wait for graceful WM_CLOSE shutdown before forced kill (default: 15.0).")
+    parser.add_argument("--graceful-sec", type=float, default=45.0, help="Seconds to wait for graceful WM_CLOSE shutdown before forced kill (default: 45.0).")
     args = parser.parse_args()
 
     stop_on_count: tuple[str, int] | None = None

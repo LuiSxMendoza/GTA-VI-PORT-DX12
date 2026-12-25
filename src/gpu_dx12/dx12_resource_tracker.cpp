@@ -14,6 +14,9 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstring>
 
 namespace mendoza::gpu {
 
@@ -21,6 +24,105 @@ namespace {
 
 constexpr uint64_t kDeferredRetireLatencyFrames = 6ULL;
 constexpr size_t   kMaxDeferredHostFreeBytes    = 128ULL * 1024ULL * 1024ULL; // protect 24 GB host RAM
+constexpr uint64_t kUmaPageBytes                = 4096ULL;
+constexpr uint64_t kUmaLineBytes                = 64ULL;
+constexpr size_t   kMaxUmaMetadataBytes         = 8ULL * 1024ULL * 1024ULL;
+constexpr size_t   kMaxUmaRangesPerPlan         = 256u;
+constexpr uint64_t kMaxUmaPlanCopyBytes         = 4ULL * 1024ULL * 1024ULL;
+
+uint64_t hash_uma_page(const uint8_t bytes[kUmaPageBytes]) {
+    constexpr uint64_t kFnvOffset = 14695981039346656037ULL;
+    constexpr uint64_t kFnvPrime  = 1099511628211ULL;
+    uint64_t h = kFnvOffset;
+    for (size_t i = 0; i + 8u <= kUmaPageBytes; i += 8u) {
+        uint64_t q = 0;
+        std::memcpy(&q, bytes + i, sizeof(q));
+        h ^= q;
+        h *= kFnvPrime;
+    }
+    return h;
+}
+
+uint64_t zero_uma_page_hash() {
+    static const uint64_t h = [] {
+        alignas(16) uint8_t zero[kUmaPageBytes]{};
+        return hash_uma_page(zero);
+    }();
+    return h;
+}
+
+bool uma_protection_readable(DWORD protect) noexcept {
+    if ((protect & PAGE_GUARD) != 0u || (protect & PAGE_NOACCESS) != 0u) return false;
+    const DWORD base = protect & 0xFFu;
+    return base == PAGE_READONLY || base == PAGE_READWRITE || base == PAGE_WRITECOPY ||
+           base == PAGE_EXECUTE_READ || base == PAGE_EXECUTE_READWRITE ||
+           base == PAGE_EXECUTE_WRITECOPY;
+}
+
+bool seh_copy_uma_region(void* dst, const void* src, size_t bytes) noexcept {
+    __try {
+        std::memcpy(dst, src, bytes);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool seh_hash_uma_page_u64(const void* page_ptr,
+                           uint64_t& out_hash,
+                           uint64_t& out_nonzero_mask) noexcept {
+    constexpr uint64_t kFnvOffset = 14695981039346656037ULL;
+    constexpr uint64_t kFnvPrime  = 1099511628211ULL;
+    __try {
+        const uint8_t* bytes = static_cast<const uint8_t*>(page_ptr);
+        uint64_t h = kFnvOffset;
+        uint64_t nz_mask = 0ULL;
+        for (size_t line = 0; line < 64u; ++line) {
+            const uint8_t* lp = bytes + line * 64u;
+            uint64_t line_or = 0ULL;
+            for (size_t k = 0; k < 8u; ++k) {
+                uint64_t q = 0ULL;
+                std::memcpy(&q, lp + k * 8u, sizeof(q));
+                line_or |= q;
+                h ^= q;
+                h *= kFnvPrime;
+            }
+            if (line_or != 0ULL) nz_mask |= (1ULL << line);
+        }
+        out_hash = h;
+        out_nonzero_mask = nz_mask;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+void hash_uma_buffer_u64(const uint8_t bytes[kUmaPageBytes],
+                         size_t valid_bytes,
+                         uint64_t& out_hash,
+                         uint64_t& out_nonzero_mask) noexcept {
+    constexpr uint64_t kFnvOffset = 14695981039346656037ULL;
+    constexpr uint64_t kFnvPrime  = 1099511628211ULL;
+    uint64_t h = kFnvOffset;
+    uint64_t nz_mask = 0ULL;
+    for (size_t line = 0; line < 64u; ++line) {
+        const size_t line_off = line * 64u;
+        const uint8_t* lp = bytes + line_off;
+        uint64_t line_or = 0ULL;
+        for (size_t k = 0; k < 8u; ++k) {
+            uint64_t q = 0ULL;
+            std::memcpy(&q, lp + k * 8u, sizeof(q));
+            line_or |= q;
+            h ^= q;
+            h *= kFnvPrime;
+        }
+        if (line_off < valid_bytes && line_or != 0ULL) {
+            nz_mask |= (1ULL << line);
+        }
+    }
+    out_hash = h;
+    out_nonzero_mask = nz_mask;
+}
 
 bool is_scarlett_tiled_layout(D3D12_TEXTURE_LAYOUT layout) {
     const uint32_t raw = static_cast<uint32_t>(layout);
@@ -33,6 +135,84 @@ bool ranges_overlap(uint64_t a_start, uint64_t a_end, uint64_t b_start, uint64_t
 }
 
 } // namespace
+
+std::shared_ptr<UmaSyncState> Dx12ResourceTracker::detach_uma_sync_state_locked(TrackedEntry& entry) {
+    return std::move(entry.uma_state);
+}
+
+void Dx12ResourceTracker::retire_uma_sync_state(std::shared_ptr<UmaSyncState> state) {
+    if (!state) return;
+    size_t refund = 0u;
+    {
+        std::lock_guard slk(state->state_mtx);
+        if (!state->retired) {
+            state->retired = true;
+            refund = state->metadata_bytes;
+        }
+    }
+    if (refund > 0u) {
+        size_t cur = uma_sync_metadata_bytes_.load(std::memory_order_relaxed);
+        while (true) {
+            const size_t next = (refund <= cur) ? (cur - refund) : 0u;
+            if (uma_sync_metadata_bytes_.compare_exchange_weak(
+                    cur, next, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+                break;
+            }
+        }
+    }
+}
+
+std::shared_ptr<UmaSyncState> Dx12ResourceTracker::ensure_uma_sync_state_locked(
+    TrackedEntry& entry,
+    ID3D12Resource* expected_native,
+    std::shared_ptr<UmaSyncState>& out_retired) {
+    if (!expected_native || entry.native_res != expected_native) return nullptr;
+    const uint64_t page_count64 = (entry.size_bytes + kUmaPageBytes - 1ULL) / kUmaPageBytes;
+    if (page_count64 == 0ULL || page_count64 > static_cast<uint64_t>(SIZE_MAX)) return nullptr;
+    const size_t page_count = static_cast<size_t>(page_count64);
+    if (entry.uma_state &&
+        entry.uma_state->expected_native == expected_native &&
+        entry.uma_state->page_hashes.size() == page_count &&
+        entry.uma_state->nonzero_bits64.size() == page_count) {
+        return entry.uma_state;
+    }
+
+    if (entry.uma_state) {
+        out_retired = std::move(entry.uma_state);
+    }
+
+    const size_t needed = page_count * 2u * sizeof(uint64_t);
+    const size_t retired_credit = out_retired ? out_retired->metadata_bytes : 0u;
+    size_t cur = uma_sync_metadata_bytes_.load(std::memory_order_relaxed);
+    bool reserved = false;
+    while (true) {
+        const size_t effective = (retired_credit <= cur) ? (cur - retired_credit) : 0u;
+        if (needed > kMaxUmaMetadataBytes || effective > kMaxUmaMetadataBytes - needed) {
+            break;
+        }
+        if (uma_sync_metadata_bytes_.compare_exchange_weak(
+                cur, cur + needed, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+            reserved = true;
+            break;
+        }
+    }
+    if (!reserved) {
+        // Cumulative telemetry: counted on EVERY cap hit, never gated by the 16-log cap below.
+        uma_meta_cap_.fetch_add(1u, std::memory_order_relaxed);
+        static std::atomic<uint32_t> s_meta_cap_logs{0};
+        if (s_meta_cap_logs.fetch_add(1u, std::memory_order_relaxed) < 16u) {
+            spdlog::warn("[Dx12UmaSync] METADATA_CAP_HIT va=0x{:X} needed={} used={} cap={}",
+                         static_cast<unsigned long long>(entry.base_va),
+                         needed, cur, kMaxUmaMetadataBytes);
+        }
+        return nullptr;
+    }
+
+    auto state = std::make_shared<UmaSyncState>(
+        expected_native, entry.size_bytes, needed, page_count, zero_uma_page_hash());
+    entry.uma_state = state;
+    return state;
+}
 
 Dx12ResourceTracker& Dx12ResourceTracker::instance() {
     static Dx12ResourceTracker inst;
@@ -54,10 +234,14 @@ void Dx12ResourceTracker::shutdown() {
     Dx12ContextManager::instance().wait_for_gpu_idle();
 
     std::vector<ID3D12Resource*> to_release;
+    std::vector<std::shared_ptr<UmaSyncState>> retired_uma;
     {
         std::unique_lock lk(map_mtx_);
         for (auto& [va, entry] : by_va_) {
             (void)va;
+            if (auto st = detach_uma_sync_state_locked(entry)) {
+                retired_uma.push_back(std::move(st));
+            }
             if (entry.native_res) {
                 to_release.push_back(entry.native_res);
                 entry.native_res = nullptr;
@@ -71,6 +255,9 @@ void Dx12ResourceTracker::shutdown() {
         for (auto& s : shards_) {
             s.page_to_base_va.clear();
         }
+    }
+    for (auto& st : retired_uma) {
+        retire_uma_sync_state(std::move(st));
     }
 
     for (ID3D12Resource* r : to_release) {
@@ -254,11 +441,13 @@ void Dx12ResourceTracker::register_resource(MendozaResourceX* res) {
 
     ID3D12Resource* replaced_native = nullptr;
     uint64_t replaced_vram = 0;
+    std::shared_ptr<UmaSyncState> retired_uma;
     {
         std::unique_lock lk(map_mtx_);
         auto it = by_va_.find(entry.base_va);
         if (it != by_va_.end()) {
             unindex_pages_locked(it->second.base_va, it->second.size_bytes);
+            retired_uma = detach_uma_sync_state_locked(it->second);
             if (it->second.native_res) {
                 replaced_native = it->second.native_res;
                 replaced_vram = it->second.native_vram_bytes;
@@ -271,6 +460,7 @@ void Dx12ResourceTracker::register_resource(MendozaResourceX* res) {
         }
         index_pages_locked(entry.base_va, entry.size_bytes);
     }
+    retire_uma_sync_state(std::move(retired_uma));
 
     if (replaced_native) {
         dx12_slot70_on_resource_evicted(entry.base_va, replaced_native);
@@ -339,11 +529,15 @@ bool Dx12ResourceTracker::register_untracked_texture(uint64_t base_va,
             }
             ++it;
         }
+        std::vector<std::shared_ptr<UmaSyncState>> retired_uma;
         for (uint64_t key : overlap_keys) {
             auto oit = by_va_.find(key);
             if (oit == by_va_.end()) continue;
             unindex_pages_locked(oit->second.base_va, oit->second.size_bytes);
             erase_from_dirty_sets_locked(oit->second.base_va);
+            if (auto st = detach_uma_sync_state_locked(oit->second)) {
+                retired_uma.push_back(std::move(st));
+            }
             if (oit->second.native_res) {
                 retired_natives.push_back({oit->second.base_va, oit->second.native_res, oit->second.native_vram_bytes});
                 oit->second.native_res = nullptr;
@@ -357,6 +551,10 @@ bool Dx12ResourceTracker::register_untracked_texture(uint64_t base_va,
         index_pages_locked(entry.base_va, entry.size_bytes);
         if (overlap_keys.empty()) {
             registered_total_.fetch_add(1, std::memory_order_relaxed);
+        }
+        lk.unlock();
+        for (auto& st : retired_uma) {
+            retire_uma_sync_state(std::move(st));
         }
     }
 
@@ -376,6 +574,7 @@ void Dx12ResourceTracker::unregister_resource(MendozaResourceX* res) {
     ID3D12Resource* to_retire = nullptr;
     uint64_t retired_vram = 0;
     uint64_t retired_va = 0;
+    std::shared_ptr<UmaSyncState> retired_uma;
     {
         std::unique_lock lk(map_mtx_);
         auto it = by_va_.find(res->gpu_va);
@@ -385,9 +584,11 @@ void Dx12ResourceTracker::unregister_resource(MendozaResourceX* res) {
             to_retire = it->second.native_res;
             retired_vram = it->second.native_vram_bytes;
             erase_from_dirty_sets_locked(it->second.base_va);
+            retired_uma = detach_uma_sync_state_locked(it->second);
             by_va_.erase(it);
         }
     }
+    retire_uma_sync_state(std::move(retired_uma));
 
     if (to_retire) {
         dx12_slot70_on_resource_evicted(retired_va, to_retire);
@@ -649,6 +850,11 @@ size_t Dx12ResourceTracker::collect_dirty_promoted_vas(std::vector<uint64_t>& ou
         if ((entry.state_flags & (kDx12ResFlagRenderTarget | kDx12ResFlagDepthStencil)) != 0) continue;
         const bool is_buf = (entry.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER);
         if (is_buf != want_buffers) continue;
+        if (is_buf && want_buffers && entry.guest_res && entry.guest_res->cpu_ptr &&
+            (entry.desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0) {
+            // CPU-backed UAVs use the incremental 4 KiB/64 B UMA synchronizer.
+            continue;
+        }
         if (is_buf &&
             (entry.desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0 &&
             (entry.state_flags & kDx12ResFlagGpuWritten) != 0 &&
@@ -662,7 +868,7 @@ size_t Dx12ResourceTracker::collect_dirty_promoted_vas(std::vector<uint64_t>& ou
 }
 
 namespace {
-constexpr uint64_t kDirtySubRangeMergeGap = 4096ULL;
+constexpr uint64_t kDirtySubRangeMergeGap = 0ULL;
 constexpr size_t   kMaxDirtySubRanges     = 64u;
 
 void add_coalesced_dirty_range(std::vector<Dx12DirtyByteRange>& ranges, uint64_t off, uint64_t sz) {
@@ -753,6 +959,534 @@ void Dx12ResourceTracker::restore_dirty_cpu_ranges(uint64_t base_va,
     }
 }
 
+size_t Dx12ResourceTracker::collect_uma_sync_vas(std::vector<uint64_t>& out_vas,
+                                                 size_t max_count) {
+    out_vas.clear();
+    if (max_count == 0u || !initialized_.load(std::memory_order_acquire)) return 0u;
+
+    struct Candidate {
+        uint64_t base_va = 0;
+        uint64_t size_bytes = 0;
+        uint64_t last_used = 0;
+    };
+    std::vector<Candidate> candidates;
+    {
+        std::shared_lock lk(map_mtx_);
+        for (const auto& [base_va, entry] : by_va_) {
+            if (!entry.native_res || !entry.guest_res || !entry.guest_res->cpu_ptr) continue;
+            if (entry.desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) continue;
+            if ((entry.desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) == 0u) continue;
+            candidates.push_back({base_va, entry.size_bytes, entry.last_used_frame});
+        }
+    }
+    std::sort(candidates.begin(), candidates.end(), [](const Candidate& a, const Candidate& b) {
+        if (a.size_bytes != b.size_bytes) return a.size_bytes > b.size_bytes;
+        if (a.last_used != b.last_used) return a.last_used > b.last_used;
+        return a.base_va < b.base_va;
+    });
+    const size_t count = (std::min)(max_count, candidates.size());
+    out_vas.reserve(count);
+    for (size_t i = 0; i < count; ++i) {
+        out_vas.push_back(candidates[i].base_va);
+    }
+    return out_vas.size();
+}
+
+bool Dx12ResourceTracker::prepare_uma_sync_plan(uint64_t base_va,
+                                                 ID3D12Resource* expected_native,
+                                                 uint64_t current_frame,
+                                                 uint64_t max_copy_bytes,
+                                                 size_t max_ranges,
+                                                 Dx12UmaSyncPlan& out_plan) {
+    out_plan = {};
+    if (base_va == 0 || !expected_native || max_copy_bytes == 0ULL || max_ranges == 0u ||
+        !initialized_.load(std::memory_order_acquire)) {
+        return false;
+    }
+
+    // Phase 1: O(1) snapshot under map_mtx_ only; release map_mtx_ immediately.
+    std::shared_ptr<UmaSyncState> state;
+    std::shared_ptr<UmaSyncState> retired_old;
+    const void* cpu_ptr = nullptr;
+    uint64_t size_bytes = 0ULL;
+    bool has_explicit_dirty = false;
+    bool snapshot_ok = false;
+    {
+        std::unique_lock lk(map_mtx_);
+        auto it = by_va_.find(base_va);
+        if (it != by_va_.end() && it->second.native_res == expected_native &&
+            it->second.guest_res && it->second.guest_res->cpu_ptr &&
+            it->second.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
+            (it->second.desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0u) {
+            state = ensure_uma_sync_state_locked(it->second, expected_native, retired_old);
+            if (state) {
+                cpu_ptr = it->second.guest_res->cpu_ptr;
+                size_bytes = it->second.size_bytes;
+                has_explicit_dirty =
+                    (it->second.state_flags & (kDx12ResFlagDirtyCpuWrite | kDx12ResFlagDirtyCpuSubRanges)) != 0u;
+                snapshot_ok = true;
+            }
+        }
+    }
+    // Always refund retired_old OUTSIDE map_mtx_ (state_mtx is never held under map_mtx_), even when
+    // ensure_uma_sync_state_locked() failed with METADATA_CAP_HIT: zero uma_sync_metadata_bytes_ leaks.
+    retire_uma_sync_state(std::move(retired_old));
+    if (!snapshot_ok) return false;
+
+    const uintptr_t cpu_base = reinterpret_cast<uintptr_t>(cpu_ptr);
+    if (cpu_base == 0u || cpu_base > UINTPTR_MAX - size_bytes) return false;
+
+    const auto scan_t0 = std::chrono::steady_clock::now();
+    auto finish_time = [&]() {
+        const auto scan_t1 = std::chrono::steady_clock::now();
+        out_plan.scan_us = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(scan_t1 - scan_t0).count());
+        if (!out_plan.skipped_dedup) {
+            uma_scans_.fetch_add(1u, std::memory_order_relaxed);
+            uma_scan_us_.fetch_add(out_plan.scan_us, std::memory_order_relaxed);
+        }
+    };
+
+    // Phase 2: per-resource lock ONLY (never blocks DStorage in notify_range_cpu_write()).
+    std::lock_guard slk(state->state_mtx);
+    if (state->retired || state->expected_native != expected_native) return false;
+
+    const size_t page_count = state->page_hashes.size();
+    if (page_count == 0u) return false;
+
+    // Deduplication: <= 1 full sweep per frame per resource unless explicitly dirtied.
+    if (!has_explicit_dirty &&
+        state->last_synced_frame == current_frame &&
+        state->next_scan_page == 0u) {
+        out_plan.state = state;
+        out_plan.base_va = base_va;
+        out_plan.cpu_ptr = cpu_ptr;
+        out_plan.native_res = expected_native;
+        out_plan.size_bytes = size_bytes;
+        out_plan.current_frame = current_frame;
+        out_plan.start_page = 0u;
+        out_plan.stop_page = 0u;
+        out_plan.scan_complete = true;
+        out_plan.reached_end = true;
+        out_plan.skipped_dedup = true;
+        finish_time();
+        return true;
+    }
+
+    size_t page_index = static_cast<size_t>(state->next_scan_page);
+    if (page_index >= page_count) page_index = 0u;
+
+    out_plan.state = state;
+    out_plan.base_va = base_va;
+    out_plan.cpu_ptr = cpu_ptr;
+    out_plan.native_res = expected_native;
+    out_plan.size_bytes = size_bytes;
+    out_plan.current_frame = current_frame;
+    out_plan.start_page = static_cast<uint32_t>(page_index);
+    out_plan.stop_page = static_cast<uint32_t>(page_index);
+
+    const uint64_t capped_copy_bytes = (std::min<uint64_t>)(max_copy_bytes, kMaxUmaPlanCopyBytes);
+    const size_t capped_ranges = (std::min<size_t>)(max_ranges, kMaxUmaRangesPerPlan);
+    uint64_t remaining_budget = capped_copy_bytes;
+    uint64_t remaining_packed = (kMaxUmaPlanCopyBytes > 256ULL) ? (kMaxUmaPlanCopyBytes - 256ULL) : 0ULL;
+    size_t range_count = 0u;              // ops after multi-page coalescing (1 op per contiguous span)
+    uint64_t last_range_end = UINT64_MAX; // end offset of the last accumulated range across pages
+
+    const uintptr_t buf_end = cpu_base + static_cast<uintptr_t>(size_bytes);
+    alignas(16) std::array<uint8_t, static_cast<size_t>(kUmaPageBytes)> scratch{};
+
+    auto eval_page = [&](size_t p_idx,
+                         uint64_t page_off,
+                         uint64_t valid_bytes,
+                         uint64_t new_hash,
+                         uint64_t curr_nz_mask,
+                         uint64_t readable_lines_mask) -> bool {
+        ++out_plan.pages_scanned;
+        const uint64_t old_hash = state->page_hashes[p_idx];
+        if (new_hash == old_hash) {
+            return true; // O(1) unchanged page skip
+        }
+
+        const uint64_t old_bits = state->nonzero_bits64[p_idx];
+        uint64_t next_bits = old_bits;
+        uint64_t copy_mask = 0ULL;
+        uint64_t eval_mask = readable_lines_mask;
+        while (eval_mask != 0ULL) {
+            const uint64_t bit = eval_mask & (~eval_mask + 1ULL);
+            eval_mask ^= bit;
+            const bool curr_nz = (curr_nz_mask & bit) != 0ULL;
+            const bool prev_nz = (old_bits & bit) != 0ULL;
+            if (curr_nz) {
+                copy_mask |= bit;
+                next_bits |= bit;
+            } else {
+                next_bits &= ~bit;
+                if (prev_nz) {
+                    copy_mask |= bit; // non-zero -> zero sync
+                }
+            }
+        }
+
+        if (copy_mask == 0ULL) {
+            // Never copy curr_nonzero==0 && prev_nonzero==0 (preserves GPU-only 0x15FFD60).
+            out_plan.hash_only_pages.push_back({static_cast<uint32_t>(p_idx), new_hash, next_bits});
+            return true;
+        }
+
+        uint64_t page_copy_bytes = 0ULL;
+        uint64_t page_packed_bytes = 0ULL;
+        size_t page_ranges = 0u;
+        uint64_t first_range_off = 0ULL;
+        uint64_t last_range_off = 0ULL;
+        uint64_t last_range_size = 0ULL;
+        for (size_t line = 0; line < 64u;) {
+            if ((copy_mask & (1ULL << line)) == 0ULL) {
+                ++line;
+                continue;
+            }
+            const size_t first = line;
+            while (line < 64u && (copy_mask & (1ULL << line)) != 0ULL) ++line;
+            const uint64_t range_off = static_cast<uint64_t>(first) * kUmaLineBytes;
+            const uint64_t rsz = (std::min<uint64_t>)(
+                static_cast<uint64_t>(line - first) * kUmaLineBytes,
+                valid_bytes - range_off);
+            page_copy_bytes += rsz;
+            page_packed_bytes += (rsz + 63ULL) & ~63ULL;
+            if (page_ranges == 0u) first_range_off = range_off;
+            last_range_off = range_off;
+            last_range_size = rsz;
+            ++page_ranges;
+        }
+
+        // Multi-page coalescing (strict gap == 0): the first range of this page merges into the previous
+        // contiguous op ONLY when it starts exactly where the previous page's last range ended (exact 4 KiB
+        // border, no intermediate curr_nz==0 && prev_nz==0 line). Skipped (hash-equal) and hash-only pages
+        // never update last_range_end, so GPU-only lines are never bridged.
+        const bool coalesce_first = (last_range_end == (page_off + first_range_off));
+        const size_t added_ops = coalesce_first ? (page_ranges - 1u) : page_ranges;
+
+        if (page_copy_bytes > remaining_budget ||
+            page_packed_bytes > remaining_packed ||
+            range_count + added_ops > capped_ranges) {
+            out_plan.stop_page = static_cast<uint32_t>(p_idx);
+            out_plan.reached_end = false;
+            out_plan.scan_complete = false;
+            return false;
+        }
+
+        ++out_plan.pages_dirty;
+        Dx12UmaSyncPagePlan page_plan{};
+        page_plan.page_index = static_cast<uint32_t>(p_idx);
+        page_plan.new_hash = new_hash;
+        page_plan.new_nonzero_bits = next_bits;
+        page_plan.ranges.reserve(page_ranges);
+        for (size_t line = 0; line < 64u;) {
+            if ((copy_mask & (1ULL << line)) == 0ULL) {
+                ++line;
+                continue;
+            }
+            const size_t first = line;
+            while (line < 64u && (copy_mask & (1ULL << line)) != 0ULL) ++line;
+            const uint64_t range_off = static_cast<uint64_t>(first) * kUmaLineBytes;
+            const uint64_t rsz = (std::min<uint64_t>)(
+                static_cast<uint64_t>(line - first) * kUmaLineBytes,
+                valid_bytes - range_off);
+            page_plan.ranges.push_back({page_off + range_off, rsz});
+            for (size_t sel = first; sel < line; ++sel) {
+                ++out_plan.lines_copied;
+                const uint64_t b = (1ULL << sel);
+                if ((old_bits & b) != 0ULL && (next_bits & b) == 0ULL) {
+                    ++out_plan.lines_zeroed;
+                    ++page_plan.lines_zeroed;
+                }
+            }
+        }
+        remaining_budget -= page_copy_bytes;
+        remaining_packed -= page_packed_bytes;
+        out_plan.bytes_copied += page_copy_bytes;
+        out_plan.packed_bytes += page_packed_bytes;
+        range_count += added_ops;
+        last_range_end = page_off + last_range_off + last_range_size;
+        out_plan.pages.push_back(std::move(page_plan));
+        return true;
+    };
+
+    auto scan_border_page = [&](size_t p_idx, bool& out_seh_fail) -> bool {
+        out_seh_fail = false;
+        const uint64_t page_off = static_cast<uint64_t>(p_idx) * kUmaPageBytes;
+        const uint64_t valid_bytes = (std::min<uint64_t>)(kUmaPageBytes, size_bytes - page_off);
+        const uintptr_t p_start = cpu_base + static_cast<uintptr_t>(page_off);
+        const uintptr_t p_end = p_start + static_cast<uintptr_t>(valid_bytes);
+        scratch.fill(0);
+        std::array<uint8_t, 64> cov{};
+
+        uintptr_t pcur = p_start;
+        while (pcur < p_end) {
+            MEMORY_BASIC_INFORMATION pmbi{};
+            if (VirtualQuery(reinterpret_cast<const void*>(pcur), &pmbi, sizeof(pmbi)) == 0u) {
+                out_seh_fail = true;
+                return false;
+            }
+            const uintptr_t rb = reinterpret_cast<uintptr_t>(pmbi.BaseAddress);
+            const uintptr_t re_raw = rb + pmbi.RegionSize;
+            const uintptr_t re = (re_raw > rb && re_raw <= UINTPTR_MAX) ? re_raw : p_end;
+            uintptr_t pnext = (std::min<uintptr_t>)(p_end, re);
+            if (pnext <= pcur) {
+                out_seh_fail = true;
+                return false;
+            }
+            if (pmbi.State == MEM_COMMIT && uma_protection_readable(pmbi.Protect)) {
+                const size_t rel = static_cast<size_t>(pcur - p_start);
+                const size_t csz = static_cast<size_t>(pnext - pcur);
+                if (!seh_copy_uma_region(scratch.data() + rel,
+                                         reinterpret_cast<const void*>(pcur), csz)) {
+                    out_seh_fail = true;
+                    return false;
+                }
+                // Update per-line coverage in O(lines), never byte-by-byte.
+                const size_t first_line = rel >> 6u;
+                const size_t last_line = (rel + csz - 1u) >> 6u;
+                for (size_t ln = first_line; ln <= last_line && ln < 64u; ++ln) {
+                    const size_t ls = ln << 6u;
+                    const size_t le = (std::min<size_t>)(ls + 64u, static_cast<size_t>(valid_bytes));
+                    const size_t ov_s = (std::max<size_t>)(rel, ls);
+                    const size_t ov_e = (std::min<size_t>)(rel + csz, le);
+                    if (ov_e > ov_s) {
+                        cov[ln] = static_cast<uint8_t>((std::min<size_t>)(64u, cov[ln] + (ov_e - ov_s)));
+                    }
+                }
+            }
+            pcur = pnext;
+        }
+
+        uint64_t readable_mask = 0ULL;
+        for (size_t ln = 0; ln < 64u; ++ln) {
+            const size_t ls = ln << 6u;
+            if (ls >= valid_bytes) break;
+            const size_t need = static_cast<size_t>((std::min<uint64_t>)(kUmaLineBytes, valid_bytes - ls));
+            if (cov[ln] >= need) readable_mask |= (1ULL << ln);
+        }
+        uint64_t new_hash = 0ULL;
+        uint64_t curr_nz_mask = 0ULL;
+        hash_uma_buffer_u64(scratch.data(), static_cast<size_t>(valid_bytes), new_hash, curr_nz_mask);
+        return eval_page(p_idx, page_off, valid_bytes, new_hash, curr_nz_mask, readable_mask);
+    };
+
+    // Outer loop: ONE VirtualQuery() per MEMORY_BASIC_INFORMATION region.
+    while (page_index < page_count) {
+        const uint64_t page_off = static_cast<uint64_t>(page_index) * kUmaPageBytes;
+        const uintptr_t cur = cpu_base + static_cast<uintptr_t>(page_off);
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (VirtualQuery(reinterpret_cast<const void*>(cur), &mbi, sizeof(mbi)) == 0u) {
+            out_plan.stop_page = static_cast<uint32_t>(page_index);
+            out_plan.reached_end = false;
+            out_plan.scan_complete = false;
+            finish_time();
+            return true;
+        }
+        const uintptr_t region_base = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+        const uintptr_t raw_end = region_base + mbi.RegionSize;
+        const uintptr_t region_end = (raw_end > region_base && raw_end <= UINTPTR_MAX) ? raw_end : buf_end;
+        const uintptr_t seg_end = (std::min<uintptr_t>)(buf_end, region_end);
+        if (seg_end <= cur) {
+            out_plan.stop_page = static_cast<uint32_t>(page_index);
+            out_plan.reached_end = false;
+            out_plan.scan_complete = false;
+            finish_time();
+            return true;
+        }
+
+        const bool region_readable =
+            (mbi.State == MEM_COMMIT) && uma_protection_readable(mbi.Protect);
+
+        if (!region_readable) {
+            const uint64_t end_off = static_cast<uint64_t>(seg_end - cpu_base);
+            const size_t full_skip_end = (end_off >= size_bytes)
+                ? page_count
+                : static_cast<size_t>(end_off / kUmaPageBytes);
+            if (full_skip_end > page_index) {
+                page_index = full_skip_end;
+                continue;
+            }
+            // Region ends mid-page: process that single boundary page so readable tail isn't skipped.
+            bool seh_fail = false;
+            if (!scan_border_page(page_index, seh_fail)) {
+                if (seh_fail) {
+                    out_plan.stop_page = static_cast<uint32_t>(page_index);
+                    out_plan.reached_end = false;
+                    out_plan.scan_complete = false;
+                }
+                finish_time();
+                return true;
+            }
+            ++page_index;
+            continue;
+        }
+
+        // Fast path: iterate all pages within this committed readable region with zero extra VirtualQuery.
+        while (page_index < page_count) {
+            const uint64_t p_off = static_cast<uint64_t>(page_index) * kUmaPageBytes;
+            const uint64_t valid_bytes = (std::min<uint64_t>)(kUmaPageBytes, size_bytes - p_off);
+            const uintptr_t p_start = cpu_base + static_cast<uintptr_t>(p_off);
+            const uintptr_t p_end = p_start + static_cast<uintptr_t>(valid_bytes);
+            if (p_start >= seg_end) break;
+
+            if (p_end <= seg_end && valid_bytes == kUmaPageBytes) {
+                uint64_t new_hash = 0ULL;
+                uint64_t curr_nz_mask = 0ULL;
+                if (!seh_hash_uma_page_u64(reinterpret_cast<const void*>(p_start),
+                                           new_hash, curr_nz_mask)) {
+                    out_plan.stop_page = static_cast<uint32_t>(page_index);
+                    out_plan.reached_end = false;
+                    out_plan.scan_complete = false;
+                    finish_time();
+                    return true;
+                }
+                if (!eval_page(page_index, p_off, kUmaPageBytes, new_hash, curr_nz_mask, ~0ULL)) {
+                    finish_time();
+                    return true;
+                }
+                ++page_index;
+            } else {
+                // Boundary or final tail page (< 4096 B).
+                bool seh_fail = false;
+                if (!scan_border_page(page_index, seh_fail)) {
+                    if (seh_fail) {
+                        out_plan.stop_page = static_cast<uint32_t>(page_index);
+                        out_plan.reached_end = false;
+                        out_plan.scan_complete = false;
+                    }
+                    finish_time();
+                    return true;
+                }
+                ++page_index;
+            }
+        }
+    }
+
+    out_plan.stop_page = static_cast<uint32_t>(page_count);
+    out_plan.reached_end = true;
+    out_plan.scan_complete = true;
+    finish_time();
+    return true;
+}
+
+uint32_t Dx12ResourceTracker::commit_uma_sync_plan(const Dx12UmaSyncPlan& plan,
+                                                   uint32_t completed_prefix_count,
+                                                   bool stopped_early,
+                                                   uint32_t first_unemitted_page) {
+    if (!plan.state || plan.skipped_dedup) return 0u;
+
+    const uint32_t safe_prefix = (std::min<uint32_t>)(
+        completed_prefix_count, static_cast<uint32_t>(plan.pages.size()));
+    const bool all_emitted = (!stopped_early && safe_prefix == plan.pages.size());
+
+    bool should_clear_dirty_flags = false;
+    uint32_t resulting_next_page = 0u;
+    {
+        // Lock order invariant: NEVER acquire map_mtx_ while holding state->state_mtx.
+        std::lock_guard slk(plan.state->state_mtx);
+        if (plan.state->retired) return 0u;
+
+        const size_t page_count = plan.state->page_hashes.size();
+        for (const auto& hz : plan.hash_only_pages) {
+            if (!all_emitted && hz.page_index >= first_unemitted_page) continue;
+            if (hz.page_index < page_count) {
+                plan.state->page_hashes[hz.page_index] = hz.new_hash;
+                plan.state->nonzero_bits64[hz.page_index] = hz.new_nonzero_bits;
+            }
+        }
+        for (uint32_t i = 0u; i < safe_prefix; ++i) {
+            const auto& page = plan.pages[i];
+            if (page.page_index < page_count) {
+                plan.state->page_hashes[page.page_index] = page.new_hash;
+                plan.state->nonzero_bits64[page.page_index] = page.new_nonzero_bits;
+            }
+        }
+
+        if (all_emitted) {
+            if (plan.reached_end) {
+                plan.state->next_scan_page = 0u;
+                plan.state->last_synced_frame = plan.current_frame;
+                should_clear_dirty_flags = true;
+            } else {
+                plan.state->next_scan_page = plan.stop_page;
+            }
+        } else {
+            plan.state->next_scan_page = first_unemitted_page;
+        }
+        resulting_next_page = plan.state->next_scan_page;
+    }
+
+    if (should_clear_dirty_flags && plan.base_va != 0u && plan.native_res != nullptr) {
+        std::unique_lock lk(map_mtx_);
+        auto it = by_va_.find(plan.base_va);
+        if (it != by_va_.end() &&
+            it->second.native_res == plan.native_res &&
+            it->second.uma_state == plan.state) {
+            it->second.state_flags &= ~(kDx12ResFlagDirtyCpuWrite | kDx12ResFlagDirtyCpuSubRanges);
+            it->second.dirty_cpu_ranges.clear();
+            sync_dirty_sets_locked(plan.base_va, it->second);
+        }
+    }
+    return resulting_next_page;
+}
+
+Dx12UmaTelemetry Dx12ResourceTracker::get_uma_telemetry() const {
+    Dx12UmaTelemetry t{};
+    t.scans    = uma_scans_.load(std::memory_order_relaxed);
+    t.scan_us  = uma_scan_us_.load(std::memory_order_relaxed);
+    t.exec_us  = uma_exec_us_.load(std::memory_order_relaxed);
+    t.bytes    = uma_bytes_.load(std::memory_order_relaxed);
+    t.ops      = uma_ops_.load(std::memory_order_relaxed);
+    t.zeroed   = uma_zeroed_.load(std::memory_order_relaxed);
+    t.no_slice = uma_no_slice_.load(std::memory_order_relaxed);
+    t.meta_cap = uma_meta_cap_.load(std::memory_order_relaxed);
+    return t;
+}
+
+void Dx12ResourceTracker::note_uma_exec(uint64_t exec_us, uint64_t bytes,
+                                        uint64_t ops, uint64_t lines_zeroed) {
+    uma_exec_us_.fetch_add(exec_us, std::memory_order_relaxed);
+    uma_bytes_.fetch_add(bytes, std::memory_order_relaxed);
+    uma_ops_.fetch_add(ops, std::memory_order_relaxed);
+    uma_zeroed_.fetch_add(lines_zeroed, std::memory_order_relaxed);
+}
+
+void Dx12ResourceTracker::note_uma_no_slice() {
+    uma_no_slice_.fetch_add(1u, std::memory_order_relaxed);
+}
+
+std::string Dx12ResourceTracker::format_uma_telemetry(const Dx12UmaTelemetry& t) {
+    char buf[192];
+    std::snprintf(buf, sizeof(buf),
+                  "uma(sc=%llu ms=%.1f mb=%.1f ops=%llu z=%llu nosl=%llu mcap=%llu)",
+                  static_cast<unsigned long long>(t.scans),
+                  static_cast<double>(t.scan_us + t.exec_us) / 1000.0,
+                  static_cast<double>(t.bytes) / (1024.0 * 1024.0),
+                  static_cast<unsigned long long>(t.ops),
+                  static_cast<unsigned long long>(t.zeroed),
+                  static_cast<unsigned long long>(t.no_slice),
+                  static_cast<unsigned long long>(t.meta_cap));
+    return std::string(buf);
+}
+
+std::string Dx12ResourceTracker::format_uma_telemetry_since(Dx12UmaTelemetry& io_prev) const {
+    const Dx12UmaTelemetry cur = get_uma_telemetry();
+    const auto sat_sub = [](uint64_t a, uint64_t b) { return a - (std::min<uint64_t>)(a, b); };
+    Dx12UmaTelemetry delta{};
+    delta.scans    = sat_sub(cur.scans, io_prev.scans);
+    delta.scan_us  = sat_sub(cur.scan_us, io_prev.scan_us);
+    delta.exec_us  = sat_sub(cur.exec_us, io_prev.exec_us);
+    delta.bytes    = sat_sub(cur.bytes, io_prev.bytes);
+    delta.ops      = sat_sub(cur.ops, io_prev.ops);
+    delta.zeroed   = sat_sub(cur.zeroed, io_prev.zeroed);
+    delta.no_slice = sat_sub(cur.no_slice, io_prev.no_slice);
+    delta.meta_cap = sat_sub(cur.meta_cap, io_prev.meta_cap);
+    io_prev = cur;
+    return format_uma_telemetry(delta);
+}
+
 void Dx12ResourceTracker::begin_host_unmap(uint64_t va, uint64_t size_bytes) {
     if (va == 0 || size_bytes == 0) return;
     unmap_barriers_.fetch_add(1, std::memory_order_relaxed);
@@ -780,6 +1514,7 @@ void Dx12ResourceTracker::evict_host_imported_buffers_sync(uint64_t va, uint64_t
 
     const uint64_t end = va + size_bytes;
     std::vector<std::pair<uint64_t, ID3D12Resource*>> evicted;
+    std::vector<std::shared_ptr<UmaSyncState>> retired_uma;
     uint64_t evicted_vram = 0;
 
     {
@@ -792,6 +1527,9 @@ void Dx12ResourceTracker::evict_host_imported_buffers_sync(uint64_t va, uint64_t
                 if (e.native_res) {
                     evicted.emplace_back(e.base_va, e.native_res);
                     evicted_vram += e.native_vram_bytes;
+                    if (auto st = detach_uma_sync_state_locked(e)) {
+                        retired_uma.push_back(std::move(st));
+                    }
                     e.native_res = nullptr;
                     e.native_vram_bytes = 0;
                     e.state_flags &= ~(kDx12ResFlagPromotedDefault | kDx12ResFlagGpuWritten | kDx12ResFlagDirtyCpuSubRanges);
@@ -802,6 +1540,9 @@ void Dx12ResourceTracker::evict_host_imported_buffers_sync(uint64_t va, uint64_t
             }
             ++it;
         }
+    }
+    for (auto& st : retired_uma) {
+        retire_uma_sync_state(std::move(st));
     }
 
     if (!evicted.empty()) {
@@ -1008,6 +1749,7 @@ uint64_t Dx12ResourceTracker::evict_cold_resources_lru(uint64_t current_frame,
               [](const Candidate& a, const Candidate& b) { return a.last_frame < b.last_frame; });
 
     std::vector<std::pair<uint64_t, ID3D12Resource*>> to_release;
+    std::vector<std::shared_ptr<UmaSyncState>> retired_uma;
     uint64_t reclaimed = 0;
 
     {
@@ -1018,6 +1760,9 @@ uint64_t Dx12ResourceTracker::evict_cold_resources_lru(uint64_t current_frame,
             if (it == by_va_.end() || !it->second.native_res) continue;
             to_release.emplace_back(it->second.base_va, it->second.native_res);
             reclaimed += it->second.native_vram_bytes;
+            if (auto st = detach_uma_sync_state_locked(it->second)) {
+                retired_uma.push_back(std::move(st));
+            }
             it->second.native_res = nullptr;
             it->second.native_vram_bytes = 0;
             it->second.state_flags &= ~(kDx12ResFlagPromotedDefault | kDx12ResFlagGpuWritten | kDx12ResFlagDirtyCpuSubRanges);
@@ -1025,6 +1770,9 @@ uint64_t Dx12ResourceTracker::evict_cold_resources_lru(uint64_t current_frame,
             it->second.dirty_cpu_ranges.clear();
             sync_dirty_sets_locked(it->second.base_va, it->second);
         }
+    }
+    for (auto& st : retired_uma) {
+        retire_uma_sync_state(std::move(st));
     }
 
     if (!to_release.empty()) {

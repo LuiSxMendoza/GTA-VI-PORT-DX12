@@ -25,9 +25,7 @@
 #include <spdlog/spdlog.h>
 
 #include <intrin.h>
-#include <psapi.h>
 
-#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>

@@ -97,6 +97,9 @@ DecodedRawImgRsrc decode_raw_sq_img_rsrc(const uint32_t words[8]);
 /// and increment Dx12DescriptorManager::invalid_guest_desc_count().
 uint32_t resolve_guest_desc32_to_heap_idx(const uint32_t raw_dwords[8], bool is_sampler);
 
+/// Invalidate raw descriptor caches after an Upload Ring wrap in the active frame.
+void dx12_slot70_on_upload_ring_wrap();
+
 /// Invalidate persistent and dynamic descriptor caches referencing an evicted/retired resource.
 void dx12_slot70_on_resource_evicted(uint64_t base_va, ID3D12Resource* res);
 

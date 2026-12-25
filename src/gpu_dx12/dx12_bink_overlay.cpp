@@ -1078,8 +1078,14 @@ bool Dx12BinkOverlay::render_and_present(uint64_t present_frame,
             if (world3d_perf_samples_ >= 15u || world3d_frames_seen_ == 1u) {
                 const double inv = 1.0 / static_cast<double>(world3d_perf_samples_);
                 const auto ms = Dx12MemoryManager::instance().get_stats();
+                // Read-only telemetry appended to this log line only (no Bink2/PresentX/overlay logic touched).
+                static Dx12UmaTelemetry s_world3d_uma_prev{};
+                const std::string uma_win = Dx12ResourceTracker::instance().format_uma_telemetry_since(
+                    s_world3d_uma_prev);
+                const std::string skip_str = Dx12MemoryManager::format_promotion_telemetry(
+                    Dx12MemoryManager::instance().get_promotion_telemetry());
                 spdlog::info(
-                    "[World3D-Perf] frame={} w3d_f={} draws={} samples={} avg_ms(exec_batch={:.2f}[det={:.2f} wait={:.2f} dbuf={:.2f} ops={:.2f}] present={:.2f}) fps={:.1f} up(ov={} stalls={} wraps={})",
+                    "[World3D-Perf] frame={} w3d_f={} draws={} samples={} avg_ms(exec_batch={:.2f}[det={:.2f} wait={:.2f} dbuf={:.2f} ops={:.2f}] present={:.2f}) fps={:.1f} up(ov={} stalls={} wraps={}) {} {}",
                     present_frame, world3d_frames_seen_, st.dx12_draws, world3d_perf_samples_,
                     world3d_perf_exec_ms_ * inv,
                     world3d_perf_det_ms_ * inv,
@@ -1088,7 +1094,8 @@ bool Dx12BinkOverlay::render_and_present(uint64_t present_frame,
                     world3d_perf_ops_ms_ * inv,
                     world3d_perf_present_ms_ * inv,
                     fps,
-                    ms.upload_overflow_count, ms.upload_fence_stalls, ms.upload_wrap_count);
+                    ms.upload_overflow_count, ms.upload_fence_stalls, ms.upload_wrap_count,
+                    uma_win, skip_str);
                 world3d_perf_samples_    = 0;
                 world3d_perf_exec_ms_    = 0.0;
                 world3d_perf_det_ms_     = 0.0;

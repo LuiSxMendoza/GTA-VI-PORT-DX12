@@ -478,6 +478,16 @@ void dx12_slot70_begin_frame(uint64_t /*frame_id*/) {
     deferred_release_raw_refs(retired_refs, /*immediate=*/false);
 }
 
+void dx12_slot70_on_upload_ring_wrap() {
+    g_raw_cache_epoch.fetch_add(1, std::memory_order_release);
+    std::vector<ID3D12Resource*> retired_refs;
+    {
+        std::lock_guard lk(g_raw_cache_mtx);
+        retire_raw_cache_refs_locked(retired_refs);
+    }
+    deferred_release_raw_refs(retired_refs, /*immediate=*/false);
+}
+
 void dx12_slot70_shutdown() {
     g_raw_cache_epoch.fetch_add(1, std::memory_order_release);
     std::vector<ID3D12Resource*> retired_refs;
@@ -1361,7 +1371,9 @@ CachedRawDescEntry resolve_raw_desc32_cached(const uint32_t raw_dwords[8], bool 
                                         static_cast<uint32_t>(aligned_sz));
             if (srv_ok) {
                 CachedRawDescEntry entry{dyn_slot, GuestDescKind::RawBuf, out_w2, out_w3};
-                cache_store_raw(entry);
+                if (!slice.is_overflow) {
+                    cache_store_raw(entry);
+                }
                 dm.record_raw_fallback_hit(/*cache_hit=*/false);
                 return entry;
             }
@@ -1707,7 +1719,9 @@ bool resolve_guest_desc32_inplace(uint32_t dwords[8], bool is_sampler,
                         // w2 = copied bytes, mirroring resolve_raw_desc32_cached's RawBuf convention.
                         const uint32_t fb_w2 = static_cast<uint32_t>(
                             (std::min<size_t>)(aligned, 0xFFFFFFFFu));
-                        cache_store_lazy(CachedRawDescEntry{dyn_slot, GuestDescKind::RawBuf, fb_w2, 0u});
+                        if (!slice.is_overflow) {
+                            cache_store_lazy(CachedRawDescEntry{dyn_slot, GuestDescKind::RawBuf, fb_w2, 0u});
+                        }
                         dwords[0] = make_guest_desc_magic(GuestDescKind::RawBuf);
                         dwords[1] = dyn_slot;
                         dwords[2] = fb_w2;

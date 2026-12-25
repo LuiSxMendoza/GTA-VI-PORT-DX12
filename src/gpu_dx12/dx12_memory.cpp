@@ -10,6 +10,7 @@
 #include <spdlog/spdlog.h>
 
 #include <algorithm>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <psapi.h>
@@ -390,12 +391,13 @@ void Dx12MemoryManager::shutdown() {
     ring_tail_ = 0;
     ring_dirty_ = false;
 
-    spdlog::info("[Dx12Memory] Shutdown complete (upload_allocs={}, upload_MB={:.1f}, overflows={}, promoted={}, evictions={})",
+    spdlog::info("[Dx12Memory] Shutdown complete (upload_allocs={}, upload_MB={:.1f}, overflows={}, promoted={}, evictions={}) {}",
                  upload_alloc_count_.load(std::memory_order_relaxed),
                  static_cast<double>(upload_bytes_total_.load(std::memory_order_relaxed)) / (1024.0 * 1024.0),
                  upload_overflow_count_.load(std::memory_order_relaxed),
                  promoted_resource_count_.load(std::memory_order_relaxed),
-                 evicted_resources_.load(std::memory_order_relaxed));
+                 evicted_resources_.load(std::memory_order_relaxed),
+                 format_promotion_telemetry(get_promotion_telemetry()));
 }
 
 void Dx12MemoryManager::recycle_completed_locked(uint64_t completed_fence) {
@@ -608,6 +610,64 @@ Dx12UploadSlice Dx12MemoryManager::allocate_upload(size_t size_bytes, size_t ali
     return alloc_from_overflow_chunk_locked(req_size, req_align);
 }
 
+Dx12UploadSlice Dx12MemoryManager::try_allocate_upload_no_overflow(size_t size_bytes, size_t alignment) {
+    Dx12UploadSlice out{};
+    if (!initialized_.load(std::memory_order_acquire) || size_bytes == 0) return out;
+
+    const uint64_t req_align = (std::max<uint64_t>)(alignment, 256ULL);
+    const uint64_t req_size = align_up(static_cast<uint64_t>(size_bytes), 256ULL);
+
+    std::lock_guard lk(mtx_);
+    if (!upload_ring_ || !upload_mapped_) return out;
+    if (req_size > upload_ring_size_ / 2ULL) return out;
+
+    auto try_fit = [&](uint64_t& out_offset) -> bool {
+        if (ring_head_ >= ring_tail_) {
+            const uint64_t aligned = align_up(ring_head_, req_align);
+            if (aligned + req_size <= upload_ring_size_) {
+                out_offset = aligned;
+                ring_head_ = aligned + req_size;
+                return true;
+            }
+            if (req_size < ring_tail_) {
+                out_offset = 0;
+                ring_head_ = req_size;
+                upload_wrap_count_.fetch_add(1, std::memory_order_relaxed);
+                return true;
+            }
+            return false;
+        } else {
+            const uint64_t aligned = align_up(ring_head_, req_align);
+            if (aligned + req_size < ring_tail_) {
+                out_offset = aligned;
+                ring_head_ = aligned + req_size;
+                return true;
+            }
+            return false;
+        }
+    };
+
+    uint64_t off = 0;
+    bool fitted = try_fit(off);
+    if (!fitted && upload_fence_) {
+        recycle_completed_locked(upload_fence_->GetCompletedValue());
+        fitted = try_fit(off);
+    }
+    if (!fitted) return out;
+
+    ring_dirty_ = true;
+    upload_alloc_count_.fetch_add(1, std::memory_order_relaxed);
+    upload_bytes_total_.fetch_add(req_size, std::memory_order_relaxed);
+
+    out.resource = upload_ring_;
+    out.offset = off;
+    out.gpu_va = upload_gpu_va_base_ + off;
+    out.cpu_ptr = upload_mapped_ + off;
+    out.size = static_cast<size_t>(req_size);
+    out.is_overflow = false;
+    return out;
+}
+
 uint64_t Dx12MemoryManager::signal_upload_fence(ID3D12CommandQueue* queue) {
     if (!initialized_.load(std::memory_order_acquire)) return 0;
 
@@ -692,7 +752,8 @@ ID3D12Resource* Dx12MemoryManager::try_alloc_from_default_slab_locked(
     const D3D12_RESOURCE_DESC& native_desc,
     D3D12_RESOURCE_STATES initial_state,
     uint64_t alloc_size,
-    uint64_t alloc_align) {
+    uint64_t alloc_align,
+    bool allow_new_slab) {
     if (alloc_size == 0 || alloc_size > kMaxSlabResourceBytes) return nullptr;
 
     const D3D12_HEAP_FLAGS req_flags = D3D12_HEAP_FLAG_NONE;
@@ -710,7 +771,7 @@ ID3D12Resource* Dx12MemoryManager::try_alloc_from_default_slab_locked(
         }
     }
 
-    if (default_slabs_.size() >= kMaxDefaultSlabCount) return nullptr;
+    if (!allow_new_slab || default_slabs_.size() >= kMaxDefaultSlabCount) return nullptr;
 
     D3D12_HEAP_DESC hd{};
     hd.SizeInBytes = kDefaultSlabBytes;
@@ -772,11 +833,19 @@ ID3D12Resource* Dx12MemoryManager::create_default_resource(
     static std::atomic<uint64_t> s_vram_cache_ms{0};
     static std::atomic<uint64_t> s_vram_cache_mb{0};
     static std::atomic<uint64_t> s_priv_cache_mb{0};
-    constexpr uint64_t kPrivRamSoftPromoteMb   = 13200ULL;
-    constexpr uint64_t kPrivRamHardPromoteMb   = 14800ULL;
-    constexpr uint64_t kPrivRamRtHardPromoteMb = 15400ULL;
+    constexpr uint64_t kPrivRamSoftPromoteMb     = 13600ULL;
+    constexpr uint64_t kPrivRamHardPromoteMb     = 15500ULL;
+    constexpr uint64_t kPrivRamRtHardPromoteMb   = 15750ULL;
+    constexpr uint64_t kPrivRamSmallBufHardMb    = 15950ULL;
+    constexpr uint64_t kPrivRamUavBufHardMb      = 16050ULL;
     const uint64_t now_ms = GetTickCount64();
     const uint64_t req_mb = (info.SizeInBytes + (1024ULL * 1024ULL - 1ULL)) / (1024ULL * 1024ULL);
+    const auto note_priv_peak = [this](uint64_t mb) {
+        uint64_t cur = priv_peak_seen_mb_.load(std::memory_order_relaxed);
+        while (mb > cur &&
+               !priv_peak_seen_mb_.compare_exchange_weak(cur, mb, std::memory_order_relaxed, std::memory_order_relaxed)) {
+        }
+    };
     uint64_t cur_vram_mb = s_vram_cache_mb.load(std::memory_order_relaxed);
     uint64_t cur_priv_mb = s_priv_cache_mb.load(std::memory_order_relaxed);
     const uint64_t last_ms = s_vram_cache_ms.load(std::memory_order_relaxed);
@@ -793,46 +862,98 @@ ID3D12Resource* Dx12MemoryManager::create_default_resource(
         s_priv_cache_mb.store(cur_priv_mb, std::memory_order_relaxed);
         s_vram_cache_ms.store(now_ms, std::memory_order_relaxed);
     }
-    const bool over_vram = (cur_vram_mb + req_mb > vram_budget_mb_);
-    const bool over_priv = (cur_priv_mb + req_mb > kPrivRamHardPromoteMb);
-    const bool is_rt_or_ds =
-        (native_desc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
-                              D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) != 0;
-    if (over_vram || over_priv) {
-        check_vram_budget_and_evict(Dx12ResourceTracker::instance().latest_frame());
-        const uint64_t after_mb = Dx12ContextManager::instance().query_vram_usage_mb();
-        uint64_t after_priv_mb = cur_priv_mb;
-        PROCESS_MEMORY_COUNTERS_EX pmc{};
-        pmc.cb = sizeof(pmc);
-        if (GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof(pmc))) {
-            after_priv_mb = static_cast<uint64_t>(pmc.PrivateUsage / (1024ULL * 1024ULL));
-        }
-        s_vram_cache_mb.store(after_mb, std::memory_order_relaxed);
-        s_priv_cache_mb.store(after_priv_mb, std::memory_order_relaxed);
-        s_vram_cache_ms.store(GetTickCount64(), std::memory_order_relaxed);
-        const uint64_t eff_priv_cap = is_rt_or_ds ? kPrivRamRtHardPromoteMb : kPrivRamHardPromoteMb;
-        if (after_mb + req_mb > vram_budget_mb_ || after_priv_mb + req_mb > eff_priv_cap) {
-            static std::atomic<uint32_t> cap_warn{0};
-            if (cap_warn.fetch_add(1, std::memory_order_relaxed) < 12) {
-                spdlog::warn("[Dx12Memory] Skipping promotion ({} MB, rt_ds={}): VRAM {} / {} MB, PrivRAM {} / {} MB",
-                             req_mb, is_rt_or_ds ? 1 : 0, after_mb, vram_budget_mb_, after_priv_mb, eff_priv_cap);
-            }
-            return nullptr;
-        }
-    }
+    note_priv_peak(cur_priv_mb);
 
     ID3D12Resource* res = nullptr;
     const uint64_t align = (info.Alignment >= 65536ULL) ? info.Alignment : 65536ULL;
+    const bool is_rt_or_ds =
+        (native_desc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
+                              D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) != 0;
     const bool eligible_for_slab =
         (native_desc.SampleDesc.Count == 1) &&
         (info.SizeInBytes <= kMaxSlabResourceBytes) &&
-        ((native_desc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
-                               D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) == 0);
+        !is_rt_or_ds;
 
-    if (eligible_for_slab) {
+    const bool over_vram = (cur_vram_mb + req_mb > vram_budget_mb_);
+    const bool over_priv = (cur_priv_mb + req_mb > kPrivRamHardPromoteMb);
+    if (over_vram || over_priv) {
+        // Reutilizar espacio libre en slabs DEFAULT ya reservados no consume VRAM ni PrivRAM extra.
+        if (eligible_for_slab) {
+            std::lock_guard slk(slab_mtx_);
+            res = try_alloc_from_default_slab_locked(
+                ctx.device, native_desc, initial_state, info.SizeInBytes, align, /*allow_new_slab=*/false);
+            if (res) {
+                static std::atomic<uint32_t> s_slab_reuse_logs{0};
+                if (s_slab_reuse_logs.fetch_add(1u, std::memory_order_relaxed) < 8u) {
+                    spdlog::info("[Dx12Memory] Reused existing slab ({} MB, dim={}) under pressure (VRAM={} MB, PrivRAM={} MB)",
+                                 req_mb, static_cast<uint32_t>(native_desc.Dimension), cur_vram_mb, cur_priv_mb);
+                }
+            }
+        }
+        if (!res) {
+            check_vram_budget_and_evict(Dx12ResourceTracker::instance().latest_frame());
+            const uint64_t after_mb = Dx12ContextManager::instance().query_vram_usage_mb();
+            uint64_t after_priv_mb = cur_priv_mb;
+            PROCESS_MEMORY_COUNTERS_EX pmc{};
+            pmc.cb = sizeof(pmc);
+            if (GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof(pmc))) {
+                after_priv_mb = static_cast<uint64_t>(pmc.PrivateUsage / (1024ULL * 1024ULL));
+            }
+            s_vram_cache_mb.store(after_mb, std::memory_order_relaxed);
+            s_priv_cache_mb.store(after_priv_mb, std::memory_order_relaxed);
+            s_vram_cache_ms.store(GetTickCount64(), std::memory_order_relaxed);
+            const bool is_small_buf =
+                (native_desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) &&
+                (info.SizeInBytes <= 8ULL * 1024ULL * 1024ULL);
+            const bool is_uav_buf =
+                (native_desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) &&
+                ((native_desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0);
+            const uint64_t eff_priv_cap = is_rt_or_ds
+                ? kPrivRamRtHardPromoteMb
+                : (is_uav_buf ? kPrivRamUavBufHardMb
+                              : (is_small_buf ? kPrivRamSmallBufHardMb : kPrivRamHardPromoteMb));
+            note_priv_peak(after_priv_mb);
+            if (after_priv_mb + req_mb > kPrivRamUavBufHardMb || after_priv_mb > kPrivRamUavBufHardMb) {
+                priv_over_uav_cap_hits_.fetch_add(1u, std::memory_order_relaxed);
+            }
+            if (after_mb + req_mb > vram_budget_mb_ || after_priv_mb + req_mb > eff_priv_cap) {
+                // Cumulative per-category counters: ALWAYS incremented, never gated by the 12-warning cap.
+                if (is_rt_or_ds) {
+                    skip_rt_ds_.fetch_add(1u, std::memory_order_relaxed);
+                } else if (is_uav_buf) {
+                    skip_uav_.fetch_add(1u, std::memory_order_relaxed);
+                } else if (native_desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+                    skip_buf_.fetch_add(1u, std::memory_order_relaxed);
+                } else {
+                    skip_tex_.fetch_add(1u, std::memory_order_relaxed);
+                }
+                if (is_uav_buf) {
+                    // Dedicated rate-limited notice with its own quota (separate from the 12 rt_ds warnings).
+                    static std::atomic<uint32_t> s_skip_uav_logs{0};
+                    if (s_skip_uav_logs.fetch_add(1u, std::memory_order_relaxed) < 8u) {
+                        spdlog::warn("[Dx12Memory] SKIP_UAV_PROMOTE ({} MB): VRAM {} / {} MB, PrivRAM {} / {} MB (uav cap {} MB)",
+                                     req_mb, after_mb, vram_budget_mb_, after_priv_mb, eff_priv_cap, kPrivRamUavBufHardMb);
+                    }
+                }
+                static std::atomic<uint32_t> cap_warn{0};
+                if (cap_warn.fetch_add(1, std::memory_order_relaxed) < 12) {
+                    spdlog::warn("[Dx12Memory] Skipping promotion ({} MB, rt_ds={}, buf={}, uav={}): VRAM {} / {} MB, PrivRAM {} / {} MB",
+                                 req_mb, is_rt_or_ds ? 1 : 0, is_small_buf ? 1 : 0, is_uav_buf ? 1 : 0,
+                                 after_mb, vram_budget_mb_, after_priv_mb, eff_priv_cap);
+                }
+                return nullptr;
+            }
+            cur_vram_mb = after_mb;
+            cur_priv_mb = after_priv_mb;
+        }
+    }
+
+    if (!res && eligible_for_slab) {
+        const bool allow_new_slab = (cur_vram_mb + 64ULL <= vram_budget_mb_) &&
+                                    (cur_priv_mb + 64ULL <= kPrivRamHardPromoteMb);
         std::lock_guard slk(slab_mtx_);
         res = try_alloc_from_default_slab_locked(
-            ctx.device, native_desc, initial_state, info.SizeInBytes, align);
+            ctx.device, native_desc, initial_state, info.SizeInBytes, align, allow_new_slab);
     }
 
     if (!res) {
@@ -1017,6 +1138,36 @@ void Dx12MemoryManager::check_vram_budget_and_evict(uint64_t current_frame) {
 void Dx12MemoryManager::record_guest_upload_alloc(size_t bytes) {
     guest_upload_allocs_.fetch_add(1, std::memory_order_relaxed);
     guest_upload_bytes_.fetch_add(bytes, std::memory_order_relaxed);
+}
+
+void Dx12MemoryManager::note_alias_buf_create_fail() {
+    alias_buf_create_fails_.fetch_add(1u, std::memory_order_relaxed);
+}
+
+Dx12PromotionTelemetry Dx12MemoryManager::get_promotion_telemetry() const {
+    Dx12PromotionTelemetry t{};
+    t.skip_rt_ds             = skip_rt_ds_.load(std::memory_order_relaxed);
+    t.skip_uav               = skip_uav_.load(std::memory_order_relaxed);
+    t.skip_buf               = skip_buf_.load(std::memory_order_relaxed);
+    t.skip_tex               = skip_tex_.load(std::memory_order_relaxed);
+    t.priv_over_uav_cap_hits = priv_over_uav_cap_hits_.load(std::memory_order_relaxed);
+    t.priv_peak_seen_mb      = priv_peak_seen_mb_.load(std::memory_order_relaxed);
+    t.alias_buf_create_fails = alias_buf_create_fails_.load(std::memory_order_relaxed);
+    return t;
+}
+
+std::string Dx12MemoryManager::format_promotion_telemetry(const Dx12PromotionTelemetry& t) {
+    char buf[192];
+    std::snprintf(buf, sizeof(buf),
+                  "skip(rt=%llu uav=%llu buf=%llu tex=%llu priv_over16050=%llu priv_max=%llu) alias_fail=%llu",
+                  static_cast<unsigned long long>(t.skip_rt_ds),
+                  static_cast<unsigned long long>(t.skip_uav),
+                  static_cast<unsigned long long>(t.skip_buf),
+                  static_cast<unsigned long long>(t.skip_tex),
+                  static_cast<unsigned long long>(t.priv_over_uav_cap_hits),
+                  static_cast<unsigned long long>(t.priv_peak_seen_mb),
+                  static_cast<unsigned long long>(t.alias_buf_create_fails));
+    return std::string(buf);
 }
 
 Dx12MemoryStats Dx12MemoryManager::get_stats() const {

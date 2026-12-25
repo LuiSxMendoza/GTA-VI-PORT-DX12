@@ -187,6 +187,7 @@ struct Dx12ExecBatchSubTimes {
     uint64_t detile_us    = 0;
     uint64_t wait_us      = 0;
     uint64_t dirty_buf_us = 0;
+    uint64_t uma_us       = 0;
     uint64_t ops_us       = 0;
 };
 
@@ -263,6 +264,7 @@ private:
     uint64_t          persist_evict_epoch_     = 0;
     uint32_t          frame_detiles_used_     = 0;
     uint32_t          frame_dbufs_used_       = 0;
+    uint32_t          frame_uma_syncs_used_   = 0;   // UMA syncs are accounted apart from frame_dbufs_used_
     uint64_t          frame_dbuf_bytes_used_  = 0;
     uint8_t           last_op_kind_           = 0;
     uint64_t          last_pso_key_           = 0;
@@ -337,6 +339,7 @@ private:
     std::atomic<uint64_t> frame_exec_detile_us_{0};
     std::atomic<uint64_t> frame_exec_wait_us_{0};
     std::atomic<uint64_t> frame_exec_dirty_buf_us_{0};
+    std::atomic<uint64_t> frame_exec_uma_us_{0};
     std::atomic<uint64_t> frame_exec_ops_us_{0};
     std::atomic<uint64_t> submits_total_{0};
     std::atomic<uint64_t> dx12_draws_total_{0};
