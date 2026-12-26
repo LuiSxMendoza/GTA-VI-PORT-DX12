@@ -113,6 +113,7 @@ struct MendozaCommandListX : MendozaComObject {
     std::atomic<uint32_t>     recorded_draws{0};
     bool                      is_open           = true;
     uint64_t                  bound_cbv_heap    = 0;
+    uint32_t                  bound_cbv_heap_num_descs = 0;
     uint64_t                  bound_sampler_heap = 0;
     // Xbox Scarlett inline ID3D12GraphicsCommandList::SetPipelineState writes 32 bytes at
     // [cmdlist+0x544..+0x563] before checking [cmdlist+0x18] < [cmdlist+0x30] and falling

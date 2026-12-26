@@ -1,27 +1,20 @@
-# Siguiente Paso — Autopsia Binaria RDNA2/DXIL de `MSP=0` (`ANTIGRAVITY`) y Diseno de FASE 11 (`v0.13-dx12`)
+# Siguiente Paso - Auditoria de Cierre FASE 11 y Decision FASE 12 (-O3 en src/shader_dxil/)
 
-Estado actual verificado (`Ciclo 175`, turno en `ANTIGRAVITY`, `src/shader_dxil/` 100% congelado, `0` sondas `[TEMP-DIAG-*]` en `src/`, `#43` cerrado en `BLOQUEOS_SUPERADOS.md` y consolidado en checkpoint local FASES 8-10 sin `git push`): todas las compuertas limpias de la DLL `4EFF893A64F9D4488DEBDF2BDE3F189D25C0AF67AF5F4FA6D0F8AF9E30ABE95D` (`3 992 064 B`) estan en verde (`device_lost=0` en `5/5` corridas hasta `w3d_f=181`, `PrivRAM=15 891.0 MB` limpio / `16 017.3 MB` con `StageProbe <= 16 384 MB`, `RSS=15 850.3 MB <= 16 384 MB`, `VRAM=5 759-5 840 MB <= 7 054 MB`, Gate 1 `DEBUG=1` `0/0/0/0`, `microtest 13/13 PASS`).
+Estado actual (`Ciclo 177`, turno devuelto a `ANTIGRAVITY`, base `ec1a13c`, `src/shader_dxil/` 100% congelado): FASE 11 concluyo todas las implementaciones (`Eje 1.1-1.4` + Paso B, `Eje 3.1-3.3`), la prueba A/B definitiva Rama B `-O3` (`MSP=1016` en `0d14aa984faba179`), las compuertas limpias sobre la DLL unica `47E03AFCA37FB1CFA6A7A36221E1B9AA621C57E47B9146448D69EC899476E7CE` y la contra-auditoria final `@arquitecto` (`APTO PARA CERRAR FASE 11`).
 
-## 1. Accion inmediata (`ANTIGRAVITY` — modo solo lectura)
+## 1. Accion inmediata (`ANTIGRAVITY`)
 
-- Ejecutar desensamblado RDNA2 (`llvm-objdump --mcpu=gfx1030`) y volcado DXIL (`dxc -dumpbin`) sobre `ms_6_6_0d14aa984faba179_4d33000c.dxil` y 1-2 Mesh Shaders hermanos de `w3d_f=17` (`f53e81fca79f6b15`, `07b40d365e403eaf` / `122dbce224e2dc8e`) para identificar la causa raiz binaria exacta de `MSP=0` pese a `MSI > 0` y `s17 route=tracked eq=true`.
+1. Auditar evidencia primaria de FASE 11 entregada en `.agent_bridge/resultado_opencode.md` y `.agent_bridge/fase11_v013/` (`probe_f11/`, `o3_ab/`, `probe_f11mem/`, `gate2_clean/`, `gate1_debug/`) junto con el `git diff` en `src/gpu_dx12/`.
 
-- Entregar al usuario el resumen de 4 puntos con el hash del commit checkpoint, el diagnostico binario de `MSP=0` y la propuesta concreta para FASE 11 (evaluando incluir los 3 micro-ajustes higienicos diferidos), quedando en pausa antes de redactar `.agent_bridge/orden_antigravity.md` o ceder `.agent_bridge/turno.txt` a `OPENCODE`.
+2. Confirmar con el usuario si procede checkpoint Git de FASE 11 y abrir FASE 12 enfocada en:
+   - Descongelar `src/shader_dxil/` para habilitar `-O3` (y regeneracion controlada de `shader_cache/` / `dx12_pipeline_library.bin`) para desbloquear `MSP > 0` real en la DLL limpia y cerrar `#44` en `BLOQUEOS_SUPERADOS.md`.
+   - Aplicar los micro-ajustes no bloqueantes registrados por `@arquitecto` (`allow_promote` en cacheo negativo de `write_srv`, guarda de `mark_gpu_written` en barrido `s23`, `retire_frame + 1` en `alloc_or_reuse_persist_tex_slot`, limpieza de `bound_cbv_heap` en reset y retiro de `#include` sin uso).
+   - Revisar `KEYDRAW[1]` (`0x1AB3EEFA00` `route=none`) y vigilar presupuesto `RSS <= 16 384 MB` y `dyn_peak` al emitir geometria real.
 
-## 2. Mejoras menores diferidas candidatas a FASE 11
+## 2. Invariantes obligatorios
 
-- `src/gpu_dx12/dx12_context.cpp:729-753`: mover `UnregisterMessageCallback` despues de `ReportLiveDeviceObjects` para que Gate 1 `DEBUG=1` emita verificacion directa de `0` live objects en `mendoza_runtime.log`.
+- `src/shader_dxil/` permanece 100% congelado hasta orden explicita de FASE 12 (`MS=0x4D33000Cu`, `VS/PS/GS/CS=0x4D33000Bu`).
 
-- `src/gpu_dx12/dx12_slot70.cpp:498-506, 574`: alinear `latest_frame() + 3ULL` y el bucle `break` en `dx12_slot70_begin_frame()` con el criterio `frame + 1` sin HOL blocking de `dx12_resource_tracker.cpp`.
+- Conservar `D3D12_RAW_UAV_SRV_BYTE_ALIGNMENT = 16` (`write_raw_buffer_uav` con `byte_offset & ~15ULL`), Dynamic Descriptor Ring `[1..65 535]` con fence GPU, `local_tbl` anti-WC, `blk11a40_guard`, sin Page Heap global y politica fix-forward.
 
-- `src/gpu_dx12/dx12_cmdlist_draw.cpp:2704-2719, 3529`: promover `if (uploaded) emitted_copy_on_hit = true;` antes de la re-busqueda en cache y no sobrescribir `e.last_upload_frame = UINT64_MAX` si `dx12_alias_buf_mark_dirty_range()` corrio durante el upload.
-
-## 3. Invariantes obligatorios
-
-- `src/shader_dxil/`, `shader_cache/` e `isa_cache/` permanecen 100% congelados (`MS=0x4D33000Cu`, `VS/PS/GS/CS=0x4D33000Bu`) hasta autorizacion explicita del usuario basada en evidencia binaria.
-
-- Dynamic Descriptor Ring estrictamente en `[1..65 535]` con fence GPU, `local_tbl` anti-Write-Combined, sin omitir `Dispatch`/`Copy*`/barreras/`WriteBufferImmediate`/fences durante Bink2 fullscreen, `blk11a40_guard`, sin Page Heap global (`gflags`), sin `EmptyWorkingSet` global y politica fix-forward.
-
-- Conservar `#40-#43` (`!slice.is_overflow`, `kDirtySubRangeMergeGap = 0ULL`, `kPrivRamUavBufHardMb = 16050ULL`, `upload_ring_epoch_`, `deferred_native_unique_`, `drain_retired_deferred()`, `current_frame >= last_ef`, trampa permanente `post_exec_hr`/`post_sig_hr`, `--graceful-sec 45`).
-
-- Prohibido `git push` o escrituras Git no autorizadas explicitamente por el usuario.
+- Presupuestos estrictos: `VRAM <= 7 054 MB`, `PrivRAM <= 16 384 MB`, `RSS <= 16 384 MB`, `device_lost = 0`, `up(ov=0, stalls=0)`, cierre `graceful` (`--graceful-sec 45`).

@@ -32,6 +32,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -244,10 +245,65 @@ struct AliasGpuBufEntry {
     uint64_t              size_bytes        = 0;
     uint64_t              last_use_frame    = 0;
     uint64_t              last_upload_frame = 0;
+    uint64_t              dirty_gen         = 0;
     uint64_t              fingerprint       = 0;
     ID3D12Resource*       resource          = nullptr;
     D3D12_RESOURCE_STATES state             = D3D12_RESOURCE_STATE_COMMON;
 };
+
+struct AliasPromoteCtx {
+    ID3D12GraphicsCommandList* cl              = nullptr;
+    Dx12MemoryManager*         mem_mgr         = nullptr;
+    Dx12ResourceTracker*       tracker         = nullptr;
+    uint64_t                   cur_frame       = 0;
+    bool*                      used_upload_ring = nullptr;
+    void*                      keep_ref_user   = nullptr;
+    void                     (*keep_ref_fn)(void*, ID3D12Resource*) = nullptr;
+};
+
+thread_local AliasPromoteCtx* g_tls_alias_promote_ctx = nullptr;
+
+bool write_root_raw_srv_or_aligned_copy(Dx12DescriptorManager& desc_mgr,
+                                        Dx12MemoryManager& mem_mgr,
+                                        uint32_t dyn_slot,
+                                        ID3D12Resource* res,
+                                        uint64_t byte_off,
+                                        uint32_t span,
+                                        uint64_t readable_src_va,
+                                        D3D12_GPU_VIRTUAL_ADDRESS& out_gpu_va,
+                                        bool& out_used_backing_res,
+                                        bool& out_used_upload_ring) {
+    out_used_backing_res = false;
+    if (dyn_slot == 0u || span < 4u) return false;
+    if ((byte_off & 15ULL) != 0ULL && (byte_off & 3ULL) == 0ULL &&
+        readable_src_va >= 0x10000ULL && span <= 65536u && mem_mgr.is_initialized()) {
+        const auto* src = reinterpret_cast<const uint8_t*>(readable_src_va);
+        const size_t avail = com_probe_readable_bytes(src, static_cast<size_t>(span));
+        if (avail >= 4u) {
+            const size_t aligned = (avail + 15u) & ~size_t(15u);
+            Dx12UploadSlice slice = mem_mgr.allocate_upload(aligned, 256u);
+            if (slice.resource && slice.cpu_ptr) {
+                const size_t copied = com_safe_memcpy_from_guest(slice.cpu_ptr, src, avail);
+                if (aligned > copied) {
+                    std::memset(static_cast<uint8_t*>(slice.cpu_ptr) + copied, 0, aligned - copied);
+                }
+                if (copied >= 4u &&
+                    desc_mgr.write_raw_buffer_srv(dyn_slot, slice.resource, slice.offset,
+                                                  static_cast<uint32_t>(aligned))) {
+                    out_gpu_va = slice.gpu_va;
+                    out_used_upload_ring = true;
+                    return true;
+                }
+            }
+        }
+    }
+    if (res && desc_mgr.write_raw_buffer_srv(dyn_slot, res, byte_off, span)) {
+        out_gpu_va = res->GetGPUVirtualAddress() + byte_off;
+        out_used_backing_res = true;
+        return true;
+    }
+    return false;
+}
 
 constexpr size_t   kMaxAliasGpuBufEntries    = 256u;
 constexpr size_t   kMaxAliasNegFrameRanges   = 512u;
@@ -512,8 +568,309 @@ void dx12_alias_buf_mark_dirty_range(uint64_t va, uint64_t size_bytes) {
             ? UINT64_MAX : (e.readable_va + e.size_bytes);
         if (va < e_end && e.readable_va < end) {
             e.last_upload_frame = UINT64_MAX;
+            ++e.dirty_gen;
         }
     }
+}
+
+bool acquire_or_promote_alias_gpu_buf_impl(ID3D12GraphicsCommandList* cl,
+                                           Dx12MemoryManager& mem_mgr,
+                                           Dx12ResourceTracker& tracker,
+                                           uint64_t cur_frame,
+                                           uint64_t readable_va,
+                                           bool& used_upload_ring,
+                                           ID3D12Resource** out_res,
+                                           uint64_t& out_off,
+                                           uint64_t& out_span64,
+                                           bool& out_emitted_copy_on_hit,
+                                           bool& out_skip_neg) {
+    if (out_res) *out_res = nullptr;
+    out_off = 0;
+    out_span64 = 0;
+    out_emitted_copy_on_hit = false;
+    out_skip_neg = false;
+    if (!out_res || !cl || !mem_mgr.is_initialized() || readable_va < 0x10000ULL) return false;
+
+    ID3D12Resource* hit_res = nullptr;
+    uint64_t hit_off = 0;
+    uint64_t hit_span64 = 0;
+    bool emitted_copy_on_hit = false;
+    bool skip_neg = false;
+    bool can_try_create = false;
+    const bool priv_pressured = mem_mgr.is_small_buf_priv_pressured();
+    bool need_hit_upload = false;
+    uint64_t hit_upload_base = 0;
+    uint64_t hit_upload_size = 0;
+    uint64_t hit_prev_fp = 0;
+    uint64_t hit_prev_upload_frame = 0;
+    uint64_t hit_prev_dirty_gen = 0;
+    D3D12_RESOURCE_STATES hit_prev_state = D3D12_RESOURCE_STATE_COMMON;
+    {
+        std::lock_guard<std::mutex> lk(g_alias_gpu_buf_mtx);
+        sync_alias_frame_locked(cur_frame, priv_pressured);
+        for (auto& e : g_alias_gpu_buf_cache) {
+            if (e.resource && readable_va >= e.readable_va &&
+                (readable_va - e.readable_va) + 4ULL <= e.size_bytes) {
+                if (e.last_upload_frame != cur_frame &&
+                    g_alias_upload_frame_bytes < kMaxAliasGpuUploadFrame) {
+                    need_hit_upload = true;
+                    hit_upload_base = e.readable_va;
+                    hit_upload_size = e.size_bytes;
+                    hit_prev_fp = e.fingerprint;
+                    hit_prev_upload_frame = e.last_upload_frame;
+                    hit_prev_dirty_gen = e.dirty_gen;
+                    hit_prev_state = e.state;
+                }
+                e.last_use_frame = cur_frame;
+                e.resource->AddRef();
+                hit_res = e.resource;
+                hit_off = readable_va - e.readable_va;
+                hit_span64 = e.size_bytes - hit_off;
+                break;
+            }
+        }
+        if (!hit_res) {
+            const bool in_pressure_backoff =
+                priv_pressured && (cur_frame < g_alias_pressure_backoff_until_frame);
+            skip_neg = in_pressure_backoff || is_alias_neg_frame_range_locked(readable_va);
+            can_try_create = !skip_neg && (g_alias_upload_frame_bytes < kMaxAliasGpuUploadFrame);
+        }
+    }
+
+    if (hit_res && need_hit_upload) {
+        const uint64_t fp = alias_buf_fingerprint(hit_upload_base, hit_upload_size);
+        D3D12_RESOURCE_STATES next_state = hit_prev_state;
+        const bool need_data = (hit_prev_upload_frame == UINT64_MAX || fp != hit_prev_fp);
+        bool uploaded = false;
+        if (need_data) {
+            uploaded = upload_alias_buf_chunks(cl, mem_mgr, hit_res, next_state,
+                                               hit_upload_base, hit_upload_size, used_upload_ring);
+        }
+        if (uploaded) {
+            emitted_copy_on_hit = true;
+        }
+        const bool can_mark_fresh = (!need_data) || uploaded;
+        std::lock_guard<std::mutex> lk(g_alias_gpu_buf_mtx);
+        for (auto& e : g_alias_gpu_buf_cache) {
+            if (e.resource == hit_res && e.readable_va == hit_upload_base) {
+                if (uploaded) {
+                    e.state = next_state;
+                    e.fingerprint = fp;
+                    g_alias_upload_frame_bytes += hit_upload_size;
+                }
+                if (can_mark_fresh && e.dirty_gen == hit_prev_dirty_gen) {
+                    e.last_upload_frame = cur_frame;
+                }
+                break;
+            }
+        }
+    }
+
+    if (!hit_res && can_try_create) {
+        uint64_t chunk_base = 0;
+        uint64_t avail = 0;
+        if (compute_alias_chunk_range(readable_va, chunk_base, avail)) {
+            const uint64_t aligned_sz = (avail + 255ULL) & ~255ULL;
+            D3D12_RESOURCE_DESC bd{};
+            bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+            bd.Width = aligned_sz;
+            bd.Height = 1;
+            bd.DepthOrArraySize = 1;
+            bd.MipLevels = 1;
+            bd.Format = DXGI_FORMAT_UNKNOWN;
+            bd.SampleDesc = {1, 0};
+            bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+            uint64_t alloc_bytes = 0;
+            // Release g_alias_gpu_buf_mtx before create_default_resource() so
+            // trim_alias_gpu_buf_cache() (try_to_lock) can actually reclaim VRAM.
+            ID3D12Resource* res = mem_mgr.create_default_resource(
+                bd, D3D12_RESOURCE_STATE_COMMON, &alloc_bytes);
+            if (res) {
+                bool adopt_new = false;
+                bool did_upload_new = false;
+                bool existing_found = false;
+                bool can_create_pre = true;
+                D3D12_RESOURCE_STATES st = D3D12_RESOURCE_STATE_COMMON;
+                uint64_t new_fp = 0;
+                std::vector<ID3D12Resource*> evicted_res;
+                {
+                    std::lock_guard<std::mutex> lk(g_alias_gpu_buf_mtx);
+                    sync_alias_frame_locked(cur_frame, mem_mgr.is_small_buf_priv_pressured());
+                    for (auto& e : g_alias_gpu_buf_cache) {
+                        if (e.resource && readable_va >= e.readable_va &&
+                            (readable_va - e.readable_va) + 4ULL <= e.size_bytes) {
+                            e.last_use_frame = cur_frame;
+                            e.resource->AddRef();
+                            hit_res = e.resource;
+                            hit_off = readable_va - e.readable_va;
+                            hit_span64 = e.size_bytes - hit_off;
+                            existing_found = true;
+                            break;
+                        }
+                    }
+                    if (!existing_found &&
+                        (g_alias_gpu_buf_cache.size() >= kMaxAliasGpuBufEntries ||
+                         g_alias_gpu_total_bytes + aligned_sz > kMaxAliasGpuTotalBytes)) {
+                        can_create_pre = false;
+                        for (size_t vi = 0; vi < g_alias_gpu_buf_cache.size(); ++vi) {
+                            if (g_alias_gpu_buf_cache[vi].last_use_frame < cur_frame) {
+                                can_create_pre = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (!existing_found && can_create_pre) {
+                    new_fp = alias_buf_fingerprint(chunk_base, avail);
+                    did_upload_new = upload_alias_buf_chunks(
+                        cl, mem_mgr, res, st, chunk_base, avail, used_upload_ring);
+                    if (!did_upload_new) {
+                        static std::atomic<uint32_t> s_alias_up_fail{0};
+                        if (s_alias_up_fail.fetch_add(1, std::memory_order_relaxed) < 8u) {
+                            spdlog::warn("[Dx12AliasBuf] UPLOAD FAILED base=0x{:X} size={:.1f}MB",
+                                         chunk_base, static_cast<double>(avail) / (1024.0 * 1024.0));
+                        }
+                    } else {
+                        std::lock_guard<std::mutex> lk(g_alias_gpu_buf_mtx);
+                        sync_alias_frame_locked(cur_frame, mem_mgr.is_small_buf_priv_pressured());
+                        for (auto& e : g_alias_gpu_buf_cache) {
+                            if (e.resource && readable_va >= e.readable_va &&
+                                (readable_va - e.readable_va) + 4ULL <= e.size_bytes) {
+                                e.last_use_frame = cur_frame;
+                                e.resource->AddRef();
+                                hit_res = e.resource;
+                                hit_off = readable_va - e.readable_va;
+                                hit_span64 = e.size_bytes - hit_off;
+                                break;
+                            }
+                        }
+                        if (!hit_res) {
+                            bool can_create_entry = true;
+                            while ((g_alias_gpu_buf_cache.size() >= kMaxAliasGpuBufEntries ||
+                                    g_alias_gpu_total_bytes + aligned_sz > kMaxAliasGpuTotalBytes) &&
+                                   !g_alias_gpu_buf_cache.empty()) {
+                                size_t victim = g_alias_gpu_buf_cache.size();
+                                uint64_t best_frame = cur_frame;
+                                for (size_t vi = 0; vi < g_alias_gpu_buf_cache.size(); ++vi) {
+                                    if (g_alias_gpu_buf_cache[vi].last_use_frame < best_frame) {
+                                        best_frame = g_alias_gpu_buf_cache[vi].last_use_frame;
+                                        victim = vi;
+                                    }
+                                }
+                                if (victim >= g_alias_gpu_buf_cache.size()) {
+                                    can_create_entry = false;
+                                    break;
+                                }
+                                if (g_alias_gpu_buf_cache[victim].resource) {
+                                    evicted_res.push_back(g_alias_gpu_buf_cache[victim].resource);
+                                    g_alias_gpu_buf_cache[victim].resource = nullptr;
+                                }
+                                const uint64_t v_aligned = (g_alias_gpu_buf_cache[victim].size_bytes + 255ULL) & ~255ULL;
+                                g_alias_gpu_total_bytes = (g_alias_gpu_total_bytes >= v_aligned)
+                                    ? (g_alias_gpu_total_bytes - v_aligned) : 0ULL;
+                                g_alias_gpu_total_bytes_atomic.store(g_alias_gpu_total_bytes, std::memory_order_relaxed);
+                                g_alias_gpu_buf_cache.erase(g_alias_gpu_buf_cache.begin() + static_cast<ptrdiff_t>(victim));
+                            }
+                            if (can_create_entry) {
+                                AliasGpuBufEntry ne{};
+                                ne.readable_va = chunk_base;
+                                ne.size_bytes = avail;
+                                ne.last_use_frame = cur_frame;
+                                ne.last_upload_frame = cur_frame;
+                                ne.fingerprint = new_fp;
+                                ne.resource = res;
+                                ne.state = st;
+                                g_alias_gpu_buf_cache.push_back(ne);
+                                g_alias_gpu_total_bytes += aligned_sz;
+                                g_alias_gpu_total_bytes_atomic.store(g_alias_gpu_total_bytes, std::memory_order_relaxed);
+                                g_alias_upload_frame_bytes += avail;
+                                adopt_new = true;
+                                emitted_copy_on_hit = true;
+                                res->AddRef();
+                                hit_res = res;
+                                hit_off = readable_va - chunk_base;
+                                hit_span64 = avail - hit_off;
+                                static std::atomic<uint32_t> s_alias_new_logs{0};
+                                if (s_alias_new_logs.fetch_add(1, std::memory_order_relaxed) < 12u) {
+                                    spdlog::info("[Dx12AliasBuf] NEW base=0x{:X} size={:.1f}MB (req=0x{:X}, entries={}, total={:.1f}MB, frame_up={:.1f}MB)",
+                                                 chunk_base, static_cast<double>(avail) / (1024.0 * 1024.0),
+                                                 readable_va, g_alias_gpu_buf_cache.size(),
+                                                 static_cast<double>(g_alias_gpu_total_bytes) / (1024.0 * 1024.0),
+                                                 static_cast<double>(g_alias_upload_frame_bytes) / (1024.0 * 1024.0));
+                                }
+                            }
+                        }
+                    }
+                }
+                for (ID3D12Resource* r : evicted_res) {
+                    dx12_slot70_on_resource_evicted(0ULL, r);
+                    tracker.enqueue_deferred_native_release(r, cur_frame);
+                }
+                if (!adopt_new) {
+                    if (did_upload_new) {
+                        tracker.enqueue_deferred_native_release(res, cur_frame);
+                    } else {
+                        res->Release();
+                    }
+                }
+            } else {
+                {
+                    const bool pressured_now = mem_mgr.is_small_buf_priv_pressured();
+                    std::lock_guard<std::mutex> lk(g_alias_gpu_buf_mtx);
+                    sync_alias_frame_locked(cur_frame, pressured_now);
+                    record_alias_neg_frame_range_locked(chunk_base, avail);
+                    if (pressured_now) {
+                        g_alias_pressure_backoff_until_frame = cur_frame + 12ULL;
+                        g_alias_neg_expire_frame = cur_frame + 16ULL;
+                    }
+                }
+                static std::atomic<uint32_t> s_alias_res_fail{0};
+                mem_mgr.note_alias_buf_create_fail();
+                if (s_alias_res_fail.fetch_add(1, std::memory_order_relaxed) < 8u) {
+                    spdlog::warn("[Dx12AliasBuf] CREATE FAILED base=0x{:X} size={:.1f}MB (req=0x{:X})",
+                                 chunk_base, static_cast<double>(avail) / (1024.0 * 1024.0), readable_va);
+                }
+            }
+        }
+    } else if (!hit_res && !skip_neg) {
+        static std::atomic<uint32_t> s_alias_cap_logs{0};
+        if (s_alias_cap_logs.fetch_add(1, std::memory_order_relaxed) < 8u) {
+            std::lock_guard<std::mutex> lk(g_alias_gpu_buf_mtx);
+            spdlog::warn("[Dx12AliasBuf] FRAME CAP HIT req=0x{:X} frame_up={:.1f}MB cap={:.1f}MB",
+                         readable_va,
+                         static_cast<double>(g_alias_upload_frame_bytes) / (1024.0 * 1024.0),
+                         static_cast<double>(kMaxAliasGpuUploadFrame) / (1024.0 * 1024.0));
+        }
+    }
+
+    *out_res = hit_res;
+    out_off = hit_off;
+    out_span64 = hit_span64;
+    out_emitted_copy_on_hit = emitted_copy_on_hit;
+    out_skip_neg = skip_neg;
+    return hit_res != nullptr;
+}
+
+bool try_lookup_alias_gpu_buf_srv(uint64_t readable_va, ID3D12Resource** out_res, uint64_t& out_off, uint64_t& out_span);
+
+bool try_acquire_or_promote_alias_gpu_buf_srv(uint64_t readable_va, ID3D12Resource** out_res, uint64_t& out_off, uint64_t& out_span) {
+    if (out_res) *out_res = nullptr;
+    out_off = 0;
+    out_span = 0;
+    AliasPromoteCtx* ctx = g_tls_alias_promote_ctx;
+    if (!ctx || !ctx->cl || !ctx->mem_mgr || !ctx->tracker || !ctx->used_upload_ring) {
+        return try_lookup_alias_gpu_buf_srv(readable_va, out_res, out_off, out_span);
+    }
+    bool emitted_copy = false;
+    bool skip_neg = false;
+    const bool ok = acquire_or_promote_alias_gpu_buf_impl(
+        ctx->cl, *ctx->mem_mgr, *ctx->tracker, ctx->cur_frame, readable_va,
+        *ctx->used_upload_ring, out_res, out_off, out_span, emitted_copy, skip_neg);
+    if (ok && emitted_copy && out_res && *out_res && ctx->keep_ref_fn) {
+        (*out_res)->AddRef();
+        ctx->keep_ref_fn(ctx->keep_ref_user, *out_res);
+    }
+    return ok;
 }
 
 bool try_lookup_alias_gpu_buf_srv(uint64_t readable_va, ID3D12Resource** out_res, uint64_t& out_off, uint64_t& out_span) {
@@ -1159,6 +1516,8 @@ void Dx12CommandExecutor::shutdown() {
     frame_vb_ranges_.clear();
     frame_vb_exact_.clear();
     frame_ib_cache_.clear();
+    bindless_heap_caches_.fill(BindlessHeapPrefixCache{});
+    bindless_heap_cache_next_ = 0;
     release_alias_gpu_buf_cache();
     budget_frame_ = UINT64_MAX;
     frame_upload_wrap_epoch_ = 0;
@@ -1631,6 +1990,7 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
     // so each slot_refs_[slot] holds direct AddRefs for every referenced native resource.
     frame_root_cache_.clear();
     frame_table_by_hash_.clear();
+    bindless_heap_caches_.fill(BindlessHeapPrefixCache{});
     if (cur_persist_evict_epoch != persist_evict_epoch_) {
         if (!root_table_slots_.empty()) {
             root_table_slots_.assign(kRootTableCacheSlots, FixedRootTableSlot{});
@@ -1838,6 +2198,26 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
             r->Release();
         }
     };
+
+    AliasPromoteCtx alias_promote_ctx{};
+    alias_promote_ctx.cl = cmd_list_;
+    alias_promote_ctx.mem_mgr = &mem_mgr;
+    alias_promote_ctx.tracker = &tracker;
+    alias_promote_ctx.cur_frame = cur_frame;
+    alias_promote_ctx.used_upload_ring = &used_upload_ring;
+    alias_promote_ctx.keep_ref_user = &keep_ref;
+    alias_promote_ctx.keep_ref_fn = [](void* u, ID3D12Resource* r) {
+        (*static_cast<decltype(keep_ref)*>(u))(r);
+    };
+    struct ScopedAliasPromoteCtx {
+        AliasPromoteCtx* prev;
+        explicit ScopedAliasPromoteCtx(AliasPromoteCtx* cur) noexcept : prev(g_tls_alias_promote_ctx) {
+            g_tls_alias_promote_ctx = cur;
+        }
+        ~ScopedAliasPromoteCtx() {
+            g_tls_alias_promote_ctx = prev;
+        }
+    } alias_promote_guard(&alias_promote_ctx);
 
     // Incremental UMA CPU->GPU synchronization for promoted UAV buffers.
     // Uses a single non-overflow Upload Ring slice with contiguous 64 B packing and
@@ -2537,7 +2917,7 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
             out_consts[3] = op.start_inst;
         }
 
-        if (op.num_root_bindings == 0) return;
+        if (op.num_root_bindings > 0) {
 
         auto write_sgpr_pair = [&](RecordedRootKind kind, uint8_t sgpr_off, uint32_t slot) {
             const uint32_t target_sgpr = stage_sgpr_base + static_cast<uint32_t>(sgpr_off);
@@ -2568,10 +2948,16 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
             }
         };
 
+        // Pass 0: non-Table bindings (Cbv/Srv/Uav, e.g. s19:s20) so Dx12AliasBuf arenas
+        // are resident before Pass 1 patches descriptor tables (e.g. s17).
+        for (int pass = 0; pass < 2; ++pass) {
         for (uint8_t bi = 0; bi < op.num_root_bindings && bi < kMaxRecordedRootBindings; ++bi) {
             const RecordedRootBinding& b = op.root_bindings[bi];
             if (b.kind == RecordedRootKind::None || b.va_or_handle < 0x10000ULL ||
                 b.sgpr_offset >= (b.kind == RecordedRootKind::Table ? 32u : 31u)) {
+                continue;
+            }
+            if ((pass == 0) == (b.kind == RecordedRootKind::Table)) {
                 continue;
             }
 
@@ -2623,19 +3009,28 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
                         const uint32_t dyn_slot = desc_mgr.alloc_dynamic_slot();
                         const uint64_t avail = (rr.size_bytes > rr.offset) ? (rr.size_bytes - rr.offset) : 0;
                         const uint32_t span = static_cast<uint32_t>((std::min<uint64_t>)(avail, 0x3FFFFFFFULL));
-                        if (dyn_slot != 0u && desc_mgr.write_raw_buffer_srv(dyn_slot, nat, rr.offset, span)) {
-                            keep_ref(nat);
-                            const auto st = tracker.get_resource_state(rr.base_va);
-                            if (st != D3D12_RESOURCE_STATE_COMMON &&
-                                st != D3D12_RESOURCE_STATE_GENERIC_READ &&
-                                (st & (D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE |
-                                       D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)) == 0) {
-                                emit_transition(cmd_list_, nat, st, D3D12_RESOURCE_STATE_COMMON);
-                                tracker.set_resource_state(rr.base_va, D3D12_RESOURCE_STATE_COMMON);
+                        const uint64_t align_src_va = (!srv_gpu_written) ? readable_va : 0ULL;
+                        D3D12_GPU_VIRTUAL_ADDRESS srv_gpu_va = 0;
+                        bool used_backing = false;
+                        if (write_root_raw_srv_or_aligned_copy(
+                                desc_mgr, mem_mgr, dyn_slot, nat, rr.offset, span, align_src_va,
+                                srv_gpu_va, used_backing, used_upload_ring)) {
+                            if (used_backing) {
+                                keep_ref(nat);
+                                const auto st = tracker.get_resource_state(rr.base_va);
+                                if (st != D3D12_RESOURCE_STATE_COMMON &&
+                                    st != D3D12_RESOURCE_STATE_GENERIC_READ &&
+                                    (st & (D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE |
+                                           D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)) == 0) {
+                                    emit_transition(cmd_list_, nat, st, D3D12_RESOURCE_STATE_COMMON);
+                                    tracker.set_resource_state(rr.base_va, D3D12_RESOURCE_STATE_COMMON);
+                                }
+                            } else {
+                                nat->Release();
                             }
                             resolved.magic_kind = make_guest_desc_magic(GuestDescKind::RawBuf);
                             resolved.heap_slot  = dyn_slot;
-                            resolved.gpu_va     = nat->GetGPUVirtualAddress() + rr.offset;
+                            resolved.gpu_va     = srv_gpu_va;
                             bound_from_default  = true;
                         } else {
                             nat->Release();
@@ -2657,256 +3052,27 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
                     uint64_t hit_span64 = 0;
                     bool emitted_copy_on_hit = false;
                     bool skip_neg = false;
-                    bool can_try_create = false;
-                    const bool priv_pressured = mem_mgr.is_small_buf_priv_pressured();
-                    bool need_hit_upload = false;
-                    uint64_t hit_upload_base = 0;
-                    uint64_t hit_upload_size = 0;
-                    uint64_t hit_prev_fp = 0;
-                    uint64_t hit_prev_upload_frame = 0;
-                    D3D12_RESOURCE_STATES hit_prev_state = D3D12_RESOURCE_STATE_COMMON;
-                    {
-                        std::lock_guard<std::mutex> lk(g_alias_gpu_buf_mtx);
-                        sync_alias_frame_locked(cur_frame, priv_pressured);
-                        for (auto& e : g_alias_gpu_buf_cache) {
-                            if (e.resource && readable_va >= e.readable_va &&
-                                (readable_va - e.readable_va) + 4ULL <= e.size_bytes) {
-                                if (e.last_upload_frame != cur_frame &&
-                                    g_alias_upload_frame_bytes < kMaxAliasGpuUploadFrame) {
-                                    need_hit_upload = true;
-                                    hit_upload_base = e.readable_va;
-                                    hit_upload_size = e.size_bytes;
-                                    hit_prev_fp = e.fingerprint;
-                                    hit_prev_upload_frame = e.last_upload_frame;
-                                    hit_prev_state = e.state;
-                                }
-                                e.last_use_frame = cur_frame;
-                                e.resource->AddRef();
-                                hit_res = e.resource;
-                                hit_off = readable_va - e.readable_va;
-                                hit_span64 = e.size_bytes - hit_off;
-                                break;
-                            }
-                        }
-                        if (!hit_res) {
-                            const bool in_pressure_backoff =
-                                priv_pressured && (cur_frame < g_alias_pressure_backoff_until_frame);
-                            skip_neg = in_pressure_backoff || is_alias_neg_frame_range_locked(readable_va);
-                            can_try_create = !skip_neg && (g_alias_upload_frame_bytes < kMaxAliasGpuUploadFrame);
-                        }
-                    }
-
-                    if (hit_res && need_hit_upload) {
-                        const uint64_t fp = alias_buf_fingerprint(hit_upload_base, hit_upload_size);
-                        D3D12_RESOURCE_STATES next_state = hit_prev_state;
-                        bool uploaded = false;
-                        if (hit_prev_upload_frame == UINT64_MAX || fp != hit_prev_fp) {
-                            uploaded = upload_alias_buf_chunks(cmd_list_, mem_mgr, hit_res, next_state,
-                                                               hit_upload_base, hit_upload_size, used_upload_ring);
-                        }
-                        std::lock_guard<std::mutex> lk(g_alias_gpu_buf_mtx);
-                        for (auto& e : g_alias_gpu_buf_cache) {
-                            if (e.resource == hit_res && e.readable_va == hit_upload_base) {
-                                if (uploaded) {
-                                    e.state = next_state;
-                                    e.fingerprint = fp;
-                                    g_alias_upload_frame_bytes += hit_upload_size;
-                                    emitted_copy_on_hit = true;
-                                }
-                                e.last_upload_frame = cur_frame;
-                                break;
-                            }
-                        }
-                    }
-
-                    if (!hit_res && can_try_create) {
-                        uint64_t chunk_base = 0;
-                        uint64_t avail = 0;
-                        if (compute_alias_chunk_range(readable_va, chunk_base, avail)) {
-                            const uint64_t aligned_sz = (avail + 255ULL) & ~255ULL;
-                            D3D12_RESOURCE_DESC bd{};
-                            bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-                            bd.Width = aligned_sz;
-                            bd.Height = 1;
-                            bd.DepthOrArraySize = 1;
-                            bd.MipLevels = 1;
-                            bd.Format = DXGI_FORMAT_UNKNOWN;
-                            bd.SampleDesc = {1, 0};
-                            bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-                            uint64_t alloc_bytes = 0;
-                            // Release g_alias_gpu_buf_mtx before create_default_resource() so
-                            // trim_alias_gpu_buf_cache() (try_to_lock) can actually reclaim VRAM.
-                            ID3D12Resource* res = mem_mgr.create_default_resource(
-                                bd, D3D12_RESOURCE_STATE_COMMON, &alloc_bytes);
-                            if (res) {
-                                bool adopt_new = false;
-                                bool did_upload_new = false;
-                                bool existing_found = false;
-                                bool can_create_pre = true;
-                                D3D12_RESOURCE_STATES st = D3D12_RESOURCE_STATE_COMMON;
-                                uint64_t new_fp = 0;
-                                std::vector<ID3D12Resource*> evicted_res;
-                                {
-                                    std::lock_guard<std::mutex> lk(g_alias_gpu_buf_mtx);
-                                    sync_alias_frame_locked(cur_frame, mem_mgr.is_small_buf_priv_pressured());
-                                    for (auto& e : g_alias_gpu_buf_cache) {
-                                        if (e.resource && readable_va >= e.readable_va &&
-                                            (readable_va - e.readable_va) + 4ULL <= e.size_bytes) {
-                                            e.last_use_frame = cur_frame;
-                                            e.resource->AddRef();
-                                            hit_res = e.resource;
-                                            hit_off = readable_va - e.readable_va;
-                                            hit_span64 = e.size_bytes - hit_off;
-                                            existing_found = true;
-                                            break;
-                                        }
-                                    }
-                                    if (!existing_found &&
-                                        (g_alias_gpu_buf_cache.size() >= kMaxAliasGpuBufEntries ||
-                                         g_alias_gpu_total_bytes + aligned_sz > kMaxAliasGpuTotalBytes)) {
-                                        can_create_pre = false;
-                                        for (size_t vi = 0; vi < g_alias_gpu_buf_cache.size(); ++vi) {
-                                            if (g_alias_gpu_buf_cache[vi].last_use_frame < cur_frame) {
-                                                can_create_pre = true;
-                                                break;
-                                            }
-                                        }
-                                    }
-                                }
-                                if (!existing_found && can_create_pre) {
-                                    new_fp = alias_buf_fingerprint(chunk_base, avail);
-                                    did_upload_new = upload_alias_buf_chunks(
-                                        cmd_list_, mem_mgr, res, st, chunk_base, avail, used_upload_ring);
-                                    if (!did_upload_new) {
-                                        static std::atomic<uint32_t> s_alias_up_fail{0};
-                                        if (s_alias_up_fail.fetch_add(1, std::memory_order_relaxed) < 8u) {
-                                            spdlog::warn("[Dx12AliasBuf] UPLOAD FAILED base=0x{:X} size={:.1f}MB",
-                                                         chunk_base, static_cast<double>(avail) / (1024.0 * 1024.0));
-                                        }
-                                    } else {
-                                        std::lock_guard<std::mutex> lk(g_alias_gpu_buf_mtx);
-                                        sync_alias_frame_locked(cur_frame, mem_mgr.is_small_buf_priv_pressured());
-                                        for (auto& e : g_alias_gpu_buf_cache) {
-                                            if (e.resource && readable_va >= e.readable_va &&
-                                                (readable_va - e.readable_va) + 4ULL <= e.size_bytes) {
-                                                e.last_use_frame = cur_frame;
-                                                e.resource->AddRef();
-                                                hit_res = e.resource;
-                                                hit_off = readable_va - e.readable_va;
-                                                hit_span64 = e.size_bytes - hit_off;
-                                                break;
-                                            }
-                                        }
-                                        if (!hit_res) {
-                                            bool can_create_entry = true;
-                                            // Evict ONLY LRU entries from prior frames so we never thrash same-frame arenas.
-                                            while ((g_alias_gpu_buf_cache.size() >= kMaxAliasGpuBufEntries ||
-                                                    g_alias_gpu_total_bytes + aligned_sz > kMaxAliasGpuTotalBytes) &&
-                                                   !g_alias_gpu_buf_cache.empty()) {
-                                                size_t victim = g_alias_gpu_buf_cache.size();
-                                                uint64_t best_frame = cur_frame;
-                                                for (size_t vi = 0; vi < g_alias_gpu_buf_cache.size(); ++vi) {
-                                                    if (g_alias_gpu_buf_cache[vi].last_use_frame < best_frame) {
-                                                        best_frame = g_alias_gpu_buf_cache[vi].last_use_frame;
-                                                        victim = vi;
-                                                    }
-                                                }
-                                                if (victim >= g_alias_gpu_buf_cache.size()) {
-                                                    can_create_entry = false;
-                                                    break;
-                                                }
-                                                if (g_alias_gpu_buf_cache[victim].resource) {
-                                                    evicted_res.push_back(g_alias_gpu_buf_cache[victim].resource);
-                                                    g_alias_gpu_buf_cache[victim].resource = nullptr;
-                                                }
-                                                const uint64_t v_aligned = (g_alias_gpu_buf_cache[victim].size_bytes + 255ULL) & ~255ULL;
-                                                g_alias_gpu_total_bytes = (g_alias_gpu_total_bytes >= v_aligned)
-                                                    ? (g_alias_gpu_total_bytes - v_aligned) : 0ULL;
-                                                g_alias_gpu_total_bytes_atomic.store(g_alias_gpu_total_bytes, std::memory_order_relaxed);
-                                                g_alias_gpu_buf_cache.erase(g_alias_gpu_buf_cache.begin() + static_cast<ptrdiff_t>(victim));
-                                            }
-                                            if (can_create_entry) {
-                                                AliasGpuBufEntry ne{};
-                                                ne.readable_va = chunk_base;
-                                                ne.size_bytes = avail;
-                                                ne.last_use_frame = cur_frame;
-                                                ne.last_upload_frame = cur_frame;
-                                                ne.fingerprint = new_fp;
-                                                ne.resource = res;
-                                                ne.state = st;
-                                                g_alias_gpu_buf_cache.push_back(ne);
-                                                g_alias_gpu_total_bytes += aligned_sz;
-                                                g_alias_gpu_total_bytes_atomic.store(g_alias_gpu_total_bytes, std::memory_order_relaxed);
-                                                g_alias_upload_frame_bytes += avail;
-                                                adopt_new = true;
-                                                emitted_copy_on_hit = true;
-                                                res->AddRef();
-                                                hit_res = res;
-                                                hit_off = readable_va - chunk_base;
-                                                hit_span64 = avail - hit_off;
-                                                static std::atomic<uint32_t> s_alias_new_logs{0};
-                                                if (s_alias_new_logs.fetch_add(1, std::memory_order_relaxed) < 12u) {
-                                                    spdlog::info("[Dx12AliasBuf] NEW base=0x{:X} size={:.1f}MB (req=0x{:X}, entries={}, total={:.1f}MB, frame_up={:.1f}MB)",
-                                                                 chunk_base, static_cast<double>(avail) / (1024.0 * 1024.0),
-                                                                 readable_va, g_alias_gpu_buf_cache.size(),
-                                                                 static_cast<double>(g_alias_gpu_total_bytes) / (1024.0 * 1024.0),
-                                                                 static_cast<double>(g_alias_upload_frame_bytes) / (1024.0 * 1024.0));
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                                for (ID3D12Resource* r : evicted_res) {
-                                    dx12_slot70_on_resource_evicted(0ULL, r);
-                                    tracker.enqueue_deferred_native_release(r, cur_frame);
-                                }
-                                if (!adopt_new) {
-                                    if (did_upload_new) {
-                                        tracker.enqueue_deferred_native_release(res, cur_frame);
-                                    } else {
-                                        res->Release();
-                                    }
-                                }
-                            } else {
-                                {
-                                    const bool pressured_now = mem_mgr.is_small_buf_priv_pressured();
-                                    std::lock_guard<std::mutex> lk(g_alias_gpu_buf_mtx);
-                                    sync_alias_frame_locked(cur_frame, pressured_now);
-                                    record_alias_neg_frame_range_locked(chunk_base, avail);
-                                    if (pressured_now) {
-                                        g_alias_pressure_backoff_until_frame = cur_frame + 12ULL;
-                                        g_alias_neg_expire_frame = cur_frame + 16ULL;
-                                    }
-                                }
-                                static std::atomic<uint32_t> s_alias_res_fail{0};
-                                mem_mgr.note_alias_buf_create_fail();
-                                if (s_alias_res_fail.fetch_add(1, std::memory_order_relaxed) < 8u) {
-                                    spdlog::warn("[Dx12AliasBuf] CREATE FAILED base=0x{:X} size={:.1f}MB (req=0x{:X})",
-                                                 chunk_base, static_cast<double>(avail) / (1024.0 * 1024.0), readable_va);
-                                }
-                            }
-                        }
-                    } else if (!hit_res && !skip_neg) {
-                        static std::atomic<uint32_t> s_alias_cap_logs{0};
-                        if (s_alias_cap_logs.fetch_add(1, std::memory_order_relaxed) < 8u) {
-                            std::lock_guard<std::mutex> lk(g_alias_gpu_buf_mtx);
-                            spdlog::warn("[Dx12AliasBuf] FRAME CAP HIT req=0x{:X} frame_up={:.1f}MB cap={:.1f}MB",
-                                         readable_va,
-                                         static_cast<double>(g_alias_upload_frame_bytes) / (1024.0 * 1024.0),
-                                         static_cast<double>(kMaxAliasGpuUploadFrame) / (1024.0 * 1024.0));
-                        }
-                    }
+                    acquire_or_promote_alias_gpu_buf_impl(
+                        cmd_list_, mem_mgr, tracker, cur_frame, readable_va, used_upload_ring,
+                        &hit_res, hit_off, hit_span64, emitted_copy_on_hit, skip_neg);
+                    (void)skip_neg;
 
                     if (hit_res) {
                         const uint32_t span = static_cast<uint32_t>((std::min<uint64_t>)(hit_span64, 0x3FFFFFFFULL));
                         const uint32_t dyn_slot = desc_mgr.alloc_dynamic_slot();
-                        if (dyn_slot != 0u && span >= 4u &&
-                            desc_mgr.write_raw_buffer_srv(dyn_slot, hit_res, hit_off, span)) {
-                            const auto gpu_base = hit_res->GetGPUVirtualAddress();
-                            keep_ref(hit_res);
+                        D3D12_GPU_VIRTUAL_ADDRESS srv_gpu_va = 0;
+                        bool used_backing = false;
+                        if (write_root_raw_srv_or_aligned_copy(
+                                desc_mgr, mem_mgr, dyn_slot, hit_res, hit_off, span, readable_va,
+                                srv_gpu_va, used_backing, used_upload_ring)) {
+                            if (used_backing || emitted_copy_on_hit) {
+                                keep_ref(hit_res);
+                            } else {
+                                hit_res->Release();
+                            }
                             resolved.magic_kind = make_guest_desc_magic(GuestDescKind::RawBuf);
                             resolved.heap_slot  = dyn_slot;
-                            resolved.gpu_va     = gpu_base + hit_off;
+                            resolved.gpu_va     = srv_gpu_va;
                             bound_from_default  = true;
                         } else {
                             if (emitted_copy_on_hit) {
@@ -3478,7 +3644,9 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
                                     D3D12_RESOURCE_STATES state           = D3D12_RESOURCE_STATE_COMMON;
                                     uint64_t              prev_fp         = 0;
                                     uint64_t              prev_last_frame = 0;
+                                    uint64_t              prev_dirty_gen  = 0;
                                     uint64_t              new_fp          = 0;
+                                    bool                  need_data       = false;
                                     bool                  uploaded        = false;
                                 };
                                 std::vector<RefreshJob> jobs;
@@ -3495,7 +3663,8 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
                                             e.resource->AddRef();
                                             jobs.push_back(RefreshJob{
                                                 e.resource, e.readable_va, e.size_bytes,
-                                                e.state, e.fingerprint, e.last_upload_frame, 0, false
+                                                e.state, e.fingerprint, e.last_upload_frame,
+                                                e.dirty_gen, 0, false, false
                                             });
                                             break;
                                         }
@@ -3505,7 +3674,8 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
                                     if (budget_bytes >= kMaxAliasGpuUploadFrame) break;
                                     const uint64_t fp = alias_buf_fingerprint(job.base, job.size);
                                     job.new_fp = fp;
-                                    if (job.prev_last_frame == UINT64_MAX || fp != job.prev_fp) {
+                                    job.need_data = (job.prev_last_frame == UINT64_MAX || fp != job.prev_fp);
+                                    if (job.need_data) {
                                         if (upload_alias_buf_chunks(cmd_list_, mem_mgr, job.res, job.state,
                                                                     job.base, job.size, used_upload_ring)) {
                                             job.uploaded = true;
@@ -3526,7 +3696,10 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
                                                     e.last_use_frame = cur_frame;
                                                     g_alias_upload_frame_bytes += job.size;
                                                 }
-                                                e.last_upload_frame = cur_frame;
+                                                const bool can_mark_fresh = (!job.need_data) || job.uploaded;
+                                                if (can_mark_fresh && e.dirty_gen == job.prev_dirty_gen) {
+                                                    e.last_upload_frame = cur_frame;
+                                                }
                                                 break;
                                             }
                                         }
@@ -3593,6 +3766,167 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
                 out_cbv_vas[b.shader_reg - 1u] = resolved.gpu_va;
             } else if (b.kind == RecordedRootKind::Srv && b.shader_reg == 0u && resolved.gpu_va) {
                 out_srv_va = resolved.gpu_va;
+            }
+        }
+        } // for (pass)
+        } // if (op.num_root_bindings > 0)
+
+        // Eje 1.2: Populate Mesh Shader bindless descriptor heap SGPR (e.g. s23 = 16 + rs_total_sgprs)
+        // using a bounded sub-batch-cached patched prefix (<= 1024 descriptors = 32 KiB, matching
+        // (s21 & 0x3FF) << 5) in strictly non-promoting mode for ops that actually consume s23.
+        const bool is_ind_mesh_op = (op.kind == RecordedOpKind::ExecuteIndirect &&
+                                     op.indirect_kind == IndirectExecKind::DispatchMesh);
+        const bool mesh_uses_s23 = is_ind_mesh_op || (out_consts[21] != 0u);
+        if (is_mesh_op && mesh_uses_s23 && op.bound_cbv_heap >= 0x10000ULL && op.rs_total_sgprs > 0u) {
+            const uint32_t bindless_sgpr = stage_sgpr_base + static_cast<uint32_t>(op.rs_total_sgprs);
+            if (bindless_sgpr < 32u && out_consts[bindless_sgpr] == 0u) {
+                const uint32_t prefix_descs = (op.bound_cbv_heap_num_descs > 0u)
+                    ? (std::min<uint32_t>)(op.bound_cbv_heap_num_descs, 1024u)
+                    : 1024u;
+                const size_t max_bytes = static_cast<size_t>(prefix_descs) * 32u;
+                const uint64_t heap_rva = mendoza::os::resolve_gpu_alias_readable_va(
+                    static_cast<uintptr_t>(op.bound_cbv_heap));
+                thread_local std::vector<uint32_t> s_local_bindless_heap;
+                if (s_local_bindless_heap.size() < max_bytes / 4u) {
+                    s_local_bindless_heap.resize(max_bytes / 4u);
+                }
+                const size_t readable = com_safe_memcpy_from_guest(
+                    s_local_bindless_heap.data(), reinterpret_cast<const void*>(heap_rva), max_bytes);
+                const size_t desc_bytes = readable & ~size_t(31u);
+                if (desc_bytes >= 32u) {
+                    const uint64_t raw_hash = fnv1a_64_u32_fast(s_local_bindless_heap.data(), desc_bytes / 4u);
+                    const uint64_t cur_ue = mem_mgr.upload_ring_epoch();
+                    const uint64_t cur_de = desc_mgr.dynamic_wrap_epoch();
+                    const uint64_t cur_pe = dx12_slot70_persist_evict_epoch();
+                    uint32_t heap_slot = 0u;
+                    for (const auto& hc : bindless_heap_caches_) {
+                        if (hc.valid && hc.heap_slot != 0u &&
+                            hc.heap_va == op.bound_cbv_heap &&
+                            hc.num_descs == prefix_descs &&
+                            hc.desc_bytes == static_cast<uint32_t>(desc_bytes) &&
+                            hc.raw_hash == raw_hash &&
+                            hc.upload_epoch == cur_ue &&
+                            hc.dyn_epoch == cur_de &&
+                            hc.persist_epoch == cur_pe) {
+                            heap_slot = hc.heap_slot;
+                            used_upload_ring = true;
+                            break;
+                        }
+                    }
+                    if (heap_slot == 0u) {
+                        const size_t num_descs = desc_bytes / 32u;
+                        std::vector<ID3D12Resource*> pending_refs;
+                        auto keep_pva = [&](uint64_t gd_va) -> bool {
+                            if (gd_va < 0x10000ULL || gd_va >= 0x00007FFFFFFF0000ULL) return true;
+                            ID3D12Resource* nat = tracker.acquire_native_resource(
+                                gd_va, D3D12_RESOURCE_STATE_COMMON, /*allow_promote=*/false);
+                            if (!nat) {
+                                Dx12ResolvedResource rr{};
+                                if (tracker.resolve_va(gd_va, rr) && rr.base_va != 0ULL && rr.base_va != gd_va) {
+                                    nat = tracker.acquire_native_resource(
+                                        rr.base_va, D3D12_RESOURCE_STATE_COMMON, /*allow_promote=*/false);
+                                }
+                            }
+                            if (nat) {
+                                keep_ref(nat);
+                                return true;
+                            }
+                            return false;
+                        };
+                        auto drain_refs = [&]() {
+                            for (ID3D12Resource* r : pending_refs) keep_ref(r);
+                            pending_refs.clear();
+                        };
+                        auto maybe_rb4 = [](const uint32_t* q) noexcept -> bool {
+                            return (((q[3] >> 30) & 0x3u) == 0u) &&
+                                   ((q[3] & 0x0E000000u) == 0u) &&
+                                   ((q[3] & 0x00000FFFu) != 0u) &&
+                                   ((((q[3] >> 12) & 0x7Fu) != 0u) || ((q[3] & 0x30000000u) != 0u)) &&
+                                   ((q[1] & 0x8000u) == 0u) &&
+                                   (q[2] != 0u);
+                        };
+                        auto maybe_ri8 = [](const uint32_t* q) noexcept -> bool {
+                            return (((q[3] >> 28) & 0xFu) >= 8u) &&
+                                   ((q[3] & 0x00000FFFu) != 0u) &&
+                                   (((q[1] >> 20) & 0x1FFu) != 0u);
+                        };
+                        for (size_t di = 0; di < num_descs; ++di) {
+                            uint32_t* w = s_local_bindless_heap.data() + di * 8u;
+                            if ((w[0] | w[1] | w[2] | w[3] | w[4] | w[5] | w[6] | w[7]) == 0u) continue;
+                            if (has_valid_guest_desc_magic(w[0])) {
+                                if (w[1] != 0u) {
+                                    if (w[1] >= Dx12DescriptorManager::kPersistentSlotStart) {
+                                        if (!dx12_slot70_is_persist_slot_valid(w[1])) {
+                                            w[1] = 0u;
+                                        } else {
+                                            uint64_t gd_va = 0;
+                                            std::memcpy(&gd_va, w + 2, sizeof(gd_va));
+                                            if (!keep_pva(gd_va)) w[1] = 0u;
+                                            else continue;
+                                        }
+                                    } else {
+                                        continue;
+                                    }
+                                }
+                                uint64_t gd_va = 0;
+                                std::memcpy(&gd_va, w + 2, sizeof(gd_va));
+                                if (gd_va >= 0x10000ULL && gd_va < 0x00007FFFFFFF0000ULL) {
+                                    resolve_guest_desc32_inplace(w, false, &pending_refs, nullptr, /*allow_promote=*/false);
+                                    drain_refs();
+                                }
+                                continue;
+                            }
+                            bool lo_is_img = false;
+                            if (maybe_rb4(w) || maybe_ri8(w)) {
+                                if (resolve_guest_desc32_inplace(w, false, &pending_refs, nullptr, /*allow_promote=*/false)) {
+                                    lo_is_img = ((w[0] & 0xFu) == static_cast<uint32_t>(GuestDescKind::RawImg));
+                                }
+                            }
+                            drain_refs();
+                            if (!lo_is_img && !has_valid_guest_desc_magic(w[4]) && maybe_rb4(w + 4)) {
+                                uint32_t tmp[8]{w[4], w[5], w[6], w[7], 0u, 0u, 0u, 0u};
+                                if (resolve_guest_desc32_inplace(tmp, false, &pending_refs, nullptr, /*allow_promote=*/false) &&
+                                    ((tmp[0] & 0xFu) == static_cast<uint32_t>(GuestDescKind::RawBuf))) {
+                                    w[4] = tmp[0]; w[5] = tmp[1]; w[6] = tmp[2]; w[7] = tmp[3];
+                                }
+                                drain_refs();
+                            }
+                        }
+                        const size_t aligned_sz = (desc_bytes + 255u) & ~size_t(255u);
+                        Dx12UploadSlice slice = mem_mgr.allocate_upload(aligned_sz, 256u);
+                        if (slice.cpu_ptr && slice.resource) {
+                            std::memcpy(slice.cpu_ptr, s_local_bindless_heap.data(), desc_bytes);
+                            if (aligned_sz > desc_bytes) {
+                                std::memset(static_cast<uint8_t*>(slice.cpu_ptr) + desc_bytes, 0, aligned_sz - desc_bytes);
+                            }
+                            used_upload_ring = true;
+                            const uint32_t dyn_slot = desc_mgr.alloc_dynamic_slot();
+                            if (dyn_slot != 0u &&
+                                desc_mgr.write_raw_buffer_srv(dyn_slot, slice.resource, slice.offset,
+                                                              static_cast<uint32_t>(aligned_sz))) {
+                                heap_slot = dyn_slot;
+                                if (!slice.is_overflow &&
+                                    mem_mgr.upload_ring_epoch() == cur_ue &&
+                                    desc_mgr.dynamic_wrap_epoch() == cur_de &&
+                                    dx12_slot70_persist_evict_epoch() == cur_pe) {
+                                    auto& dst_hc = bindless_heap_caches_[bindless_heap_cache_next_++ % bindless_heap_caches_.size()];
+                                    dst_hc.heap_va = op.bound_cbv_heap;
+                                    dst_hc.num_descs = prefix_descs;
+                                    dst_hc.desc_bytes = static_cast<uint32_t>(desc_bytes);
+                                    dst_hc.raw_hash = raw_hash;
+                                    dst_hc.upload_epoch = cur_ue;
+                                    dst_hc.dyn_epoch = cur_de;
+                                    dst_hc.persist_epoch = cur_pe;
+                                    dst_hc.heap_slot = dyn_slot;
+                                    dst_hc.valid = true;
+                                }
+                            }
+                        }
+                    }
+                    if (heap_slot != 0u) {
+                        out_consts[bindless_sgpr] = make_packed_sgpr_buf_srv(heap_slot);
+                    }
+                }
             }
         }
         sync_ring_wrap_epochs();
@@ -3939,6 +4273,7 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
         dsv_handle_cache.clear();
         frame_root_cache_.clear();
         frame_table_by_hash_.clear();
+        bindless_heap_caches_.fill(BindlessHeapPrefixCache{});
         root_cache.clear();
         vb_ranges.clear();
         vb_tbl_cache.clear();

@@ -549,6 +549,8 @@ void cmd_record_draw_instanced(MendozaCommandListX* cl,
     op.stencil_ref = cl->rec_buf->stencil_ref;
     op.rs_total_sgprs = cl->rec_buf->gfx_rs_total_sgprs;
     op.rs_has_tables  = cl->rec_buf->gfx_rs_has_tables;
+    op.bound_cbv_heap = cl->bound_cbv_heap;
+    op.bound_cbv_heap_num_descs = cl->bound_cbv_heap_num_descs;
     op.vbv_mask = cl->rec_buf->vbv_mask;
     std::memcpy(op.vbvs, cl->rec_buf->vbvs, sizeof(op.vbvs));
     std::memcpy(op.consts, cl->rec_buf->gfx_consts, sizeof(op.consts));
@@ -591,6 +593,8 @@ void cmd_record_draw_indexed_instanced(MendozaCommandListX* cl,
     op.stencil_ref = cl->rec_buf->stencil_ref;
     op.rs_total_sgprs = cl->rec_buf->gfx_rs_total_sgprs;
     op.rs_has_tables  = cl->rec_buf->gfx_rs_has_tables;
+    op.bound_cbv_heap = cl->bound_cbv_heap;
+    op.bound_cbv_heap_num_descs = cl->bound_cbv_heap_num_descs;
     op.ibv = cl->rec_buf->ibv;
     op.vbv_mask = cl->rec_buf->vbv_mask;
     std::memcpy(op.vbvs, cl->rec_buf->vbvs, sizeof(op.vbvs));
@@ -652,6 +656,8 @@ void cmd_record_dispatch_mesh(MendozaCommandListX* cl, UINT gx, UINT gy, UINT gz
     op.stencil_ref = cl->rec_buf->stencil_ref;
     op.rs_total_sgprs = cl->rec_buf->gfx_rs_total_sgprs;
     op.rs_has_tables  = cl->rec_buf->gfx_rs_has_tables;
+    op.bound_cbv_heap = cl->bound_cbv_heap;
+    op.bound_cbv_heap_num_descs = cl->bound_cbv_heap_num_descs;
     std::memcpy(op.consts, cl->rec_buf->gfx_consts, sizeof(op.consts));
     snapshot_root_bindings(cl->rec_buf->gfx_root_bindings, op);
     cl->rec_buf->ops.push_back(op);
@@ -740,6 +746,8 @@ void cmd_record_execute_indirect(MendozaCommandListX* cl,
     } else {
         op.rs_total_sgprs = cl->rec_buf->gfx_rs_total_sgprs;
         op.rs_has_tables  = cl->rec_buf->gfx_rs_has_tables;
+        op.bound_cbv_heap = cl->bound_cbv_heap;
+        op.bound_cbv_heap_num_descs = cl->bound_cbv_heap_num_descs;
         op.topo = cl->rec_buf->topology;
         op.num_rtvs = cl->rec_buf->num_rtvs;
         std::memcpy(op.rtvs, cl->rec_buf->rtvs, sizeof(op.rtvs));

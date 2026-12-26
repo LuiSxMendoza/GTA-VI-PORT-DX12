@@ -12,6 +12,7 @@
 #include <Windows.h>
 #include <d3d12.h>
 
+#include <atomic>
 #include <cstdint>
 #include <vector>
 
@@ -119,8 +120,12 @@ uint64_t dx12_slot70_persist_evict_epoch();
 /// until the command list fence completes.
 /// If out_uav_vas is provided, appends base/guest VAs of resolved buffer UAVs so the caller can
 /// transition them to D3D12_RESOURCE_STATE_UNORDERED_ACCESS and preserve gpu_written tracking.
+/// When allow_promote is false (e.g. bindless s23 prefix scans), only already-resident native or
+/// alias GPU resources are bound without promoting, replacing textures, uploading 64 KiB fallbacks,
+/// or poisoning negative descriptor caches.
 bool resolve_guest_desc32_inplace(uint32_t dwords[8], bool is_sampler,
                                   std::vector<ID3D12Resource*>* out_keep_refs = nullptr,
-                                  std::vector<uint64_t>* out_uav_vas = nullptr);
+                                  std::vector<uint64_t>* out_uav_vas = nullptr,
+                                  bool allow_promote = true);
 
 } // namespace mendoza::gpu

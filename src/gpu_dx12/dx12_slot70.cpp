@@ -31,6 +31,7 @@
 namespace mendoza::gpu {
 
 extern bool try_lookup_alias_gpu_buf_srv(uint64_t readable_va, ID3D12Resource** out_res, uint64_t& out_off, uint64_t& out_span);
+extern bool try_acquire_or_promote_alias_gpu_buf_srv(uint64_t readable_va, ID3D12Resource** out_res, uint64_t& out_off, uint64_t& out_span);
 
 namespace {
 
@@ -60,7 +61,9 @@ void deferred_release_raw_refs(const std::vector<ID3D12Resource*>& refs, bool im
     auto& tracker = Dx12ResourceTracker::instance();
     const uint64_t cur_frame = tracker.latest_frame();
     for (ID3D12Resource* r : refs) {
-        if (r) tracker.enqueue_deferred_native_release(r, cur_frame);
+        if (r) {
+            tracker.enqueue_deferred_native_release(r, cur_frame);
+        }
     }
 }
 
@@ -487,7 +490,7 @@ void dx12_slot70_begin_frame(uint64_t frame_id) {
         retire_raw_cache_refs_locked(retired_refs);
         g_failed_promote_frame_cache.clear();
     }
-    deferred_release_raw_refs(retired_refs, /*immediate=*/false);
+    deferred_release_raw_refs(retired_refs);
 
     const uint64_t completed_fence = Dx12CommandExecutor::instance().completed_gpu_fence();
     const bool gpu_lost = (Dx12ContextManager::instance().device_lost_count() > 0u ||
@@ -496,14 +499,16 @@ void dx12_slot70_begin_frame(uint64_t frame_id) {
         std::vector<DeferredNullSlot> ready_slots;
         {
             std::lock_guard lk(g_persist_tex_mtx);
-            while (!g_deferred_null_slots.empty()) {
-                const auto& item = g_deferred_null_slots.front();
-                const bool ready = (item.retire_fence > 0ULL)
-                    ? (completed_fence >= item.retire_fence && frame_id >= item.retire_frame)
-                    : (frame_id >= item.retire_frame + 4ULL);
-                if (!ready) break;
-                ready_slots.push_back(item);
-                g_deferred_null_slots.pop_front();
+            for (auto it = g_deferred_null_slots.begin(); it != g_deferred_null_slots.end(); ) {
+                const bool ready = (it->retire_fence > 0ULL)
+                    ? (completed_fence >= it->retire_fence && frame_id >= it->retire_frame)
+                    : (frame_id >= it->retire_frame + 4ULL);
+                if (ready) {
+                    ready_slots.push_back(*it);
+                    it = g_deferred_null_slots.erase(it);
+                } else {
+                    ++it;
+                }
             }
         }
         if (!ready_slots.empty()) {
@@ -525,7 +530,7 @@ void dx12_slot70_on_upload_ring_wrap() {
         std::lock_guard lk(g_raw_cache_mtx);
         retire_raw_cache_refs_locked(retired_refs);
     }
-    deferred_release_raw_refs(retired_refs, /*immediate=*/false);
+    deferred_release_raw_refs(retired_refs);
 }
 
 void dx12_slot70_on_dynamic_ring_wrap() {
@@ -549,7 +554,7 @@ void dx12_slot70_on_dynamic_ring_wrap() {
             g_raw_cache_epoch.fetch_add(1, std::memory_order_release);
         }
     }
-    deferred_release_raw_refs(retired_refs, /*immediate=*/false);
+    deferred_release_raw_refs(retired_refs);
 }
 
 void dx12_slot70_shutdown() {
@@ -571,7 +576,7 @@ void dx12_slot70_shutdown() {
 void dx12_slot70_on_resource_evicted(uint64_t base_va, ID3D12Resource* res) {
     if (base_va == 0ULL && !res) return;
     const uint64_t retire_fence = Dx12CommandExecutor::instance().pending_or_next_gpu_fence();
-    const uint64_t retire_frame = Dx12ResourceTracker::instance().latest_frame() + 3ULL;
+    const uint64_t retire_frame = Dx12ResourceTracker::instance().latest_frame() + 1ULL;
     {
         std::lock_guard lk(g_persist_tex_mtx);
         bool any_evicted = false;
@@ -610,7 +615,7 @@ void dx12_slot70_on_resource_evicted(uint64_t base_va, ID3D12Resource* res) {
                 g_raw_cache_epoch.fetch_add(1, std::memory_order_release);
             }
         }
-        deferred_release_raw_refs(raw_refs, /*immediate=*/false);
+        deferred_release_raw_refs(raw_refs);
     }
 }
 
@@ -672,9 +677,17 @@ void guest_create_srv(void* pRes,
         if (is_valid_d3d12_shader4_mapping(desc_copy.Shader4ComponentMapping)) {
             swizzle = desc_copy.Shader4ComponentMapping;
         }
-        if (desc_copy.ViewDimension == D3D12_SRV_DIMENSION_BUFFER &&
-            desc_copy.Buffer.StructureByteStride > 0) {
-            stride_or_w = desc_copy.Buffer.StructureByteStride;
+        if (desc_copy.ViewDimension == D3D12_SRV_DIMENSION_BUFFER) {
+            const uint32_t elem_bytes = (desc_copy.Buffer.StructureByteStride > 0u)
+                ? desc_copy.Buffer.StructureByteStride
+                : dxgi_format_elem_bytes(fmt);
+            if (desc_copy.Buffer.StructureByteStride > 0) {
+                stride_or_w = desc_copy.Buffer.StructureByteStride;
+            }
+            if (d.gpu_va >= 0x10000ULL && elem_bytes > 0u &&
+                desc_copy.Buffer.FirstElement <= (UINT64_MAX - d.gpu_va) / static_cast<uint64_t>(elem_bytes)) {
+                d.gpu_va += desc_copy.Buffer.FirstElement * static_cast<uint64_t>(elem_bytes);
+            }
         }
     }
     d.aux_stride_fmt = pack_aux_stride_fmt(pack_fmt_with_swizzle(fmt, swizzle), stride_or_w);
@@ -749,9 +762,17 @@ void guest_create_uav(void* pRes,
         if (desc_copy.Format != DXGI_FORMAT_UNKNOWN) {
             fmt = static_cast<uint32_t>(desc_copy.Format);
         }
-        if (desc_copy.ViewDimension == D3D12_UAV_DIMENSION_BUFFER &&
-            desc_copy.Buffer.StructureByteStride > 0) {
-            stride_or_w = desc_copy.Buffer.StructureByteStride;
+        if (desc_copy.ViewDimension == D3D12_UAV_DIMENSION_BUFFER) {
+            const uint32_t elem_bytes = (desc_copy.Buffer.StructureByteStride > 0u)
+                ? desc_copy.Buffer.StructureByteStride
+                : dxgi_format_elem_bytes(fmt);
+            if (desc_copy.Buffer.StructureByteStride > 0) {
+                stride_or_w = desc_copy.Buffer.StructureByteStride;
+            }
+            if (d.gpu_va >= 0x10000ULL && elem_bytes > 0u &&
+                desc_copy.Buffer.FirstElement <= (UINT64_MAX - d.gpu_va) / static_cast<uint64_t>(elem_bytes)) {
+                d.gpu_va += desc_copy.Buffer.FirstElement * static_cast<uint64_t>(elem_bytes);
+            }
         }
     }
     d.aux_stride_fmt = pack_aux_stride_fmt(fmt, stride_or_w);
@@ -1234,8 +1255,52 @@ bool could_be_raw_sq_img_rsrc(const uint32_t words[8]) {
     return true;
 }
 
+enum class RawSrvWriteResult : uint8_t {
+    Failed = 0,
+    UsedBackingRes,
+    UsedUploadCopy,
+    UsedUploadCopyOverflow,
+};
+
+RawSrvWriteResult write_raw_srv_or_aligned_copy(Dx12DescriptorManager& dm,
+                                                uint32_t dyn_slot,
+                                                ID3D12Resource* res,
+                                                uint64_t byte_off,
+                                                uint32_t span,
+                                                uint64_t readable_src_va) {
+    if (dyn_slot == 0u || span < 4u) return RawSrvWriteResult::Failed;
+    const bool was_unaligned = ((byte_off & 15ULL) != 0ULL);
+    if (was_unaligned && (byte_off & 3ULL) == 0ULL &&
+        readable_src_va >= 0x10000ULL && span <= 65536u) {
+        auto& mem = Dx12MemoryManager::instance();
+        const auto* src = reinterpret_cast<const uint8_t*>(readable_src_va);
+        const size_t avail = com_probe_readable_bytes(src, static_cast<size_t>(span));
+        if (mem.is_initialized() && avail >= 4u) {
+            const size_t aligned = (avail + 15u) & ~size_t(15u);
+            const auto slice = mem.allocate_upload(aligned, 256u);
+            if (slice.resource && slice.cpu_ptr) {
+                const size_t copied = com_safe_memcpy_from_guest(slice.cpu_ptr, src, avail);
+                if (aligned > copied) {
+                    std::memset(static_cast<uint8_t*>(slice.cpu_ptr) + copied, 0, aligned - copied);
+                }
+                if (copied >= 4u &&
+                    dm.write_raw_buffer_srv(dyn_slot, slice.resource, slice.offset,
+                                            static_cast<uint32_t>(aligned))) {
+                    return slice.is_overflow ? RawSrvWriteResult::UsedUploadCopyOverflow
+                                             : RawSrvWriteResult::UsedUploadCopy;
+                }
+            }
+        }
+    }
+    if (res && dm.write_raw_buffer_srv(dyn_slot, res, byte_off, span)) {
+        return RawSrvWriteResult::UsedBackingRes;
+    }
+    return RawSrvWriteResult::Failed;
+}
+
 CachedRawDescEntry resolve_raw_desc32_cached(const uint32_t raw_dwords[8], bool record_invalid_stat,
-                                              std::vector<ID3D12Resource*>* out_keep_refs = nullptr) {
+                                              std::vector<ID3D12Resource*>* out_keep_refs = nullptr,
+                                              bool allow_promote = true) {
     auto& dm = Dx12DescriptorManager::instance();
     const bool maybe_img = could_be_raw_sq_img_rsrc(raw_dwords);
     const bool maybe_buf = could_be_raw_sq_buf_rsrc(raw_dwords);
@@ -1294,7 +1359,7 @@ CachedRawDescEntry resolve_raw_desc32_cached(const uint32_t raw_dwords[8], bool 
                 it->second = val;
             }
         }
-        deferred_release_raw_refs(retired_refs, /*immediate=*/false);
+        deferred_release_raw_refs(retired_refs);
     };
 
     // Single decode pass (avoids double decode between inplace & heap_idx)
@@ -1306,22 +1371,41 @@ CachedRawDescEntry resolve_raw_desc32_cached(const uint32_t raw_dwords[8], bool 
         return {};
     }
 
+    const uint64_t target_va = img.valid ? img.gpu_va : buf.gpu_va;
+    ID3D12Resource* native_res = try_acquire_existing_native(target_va, nullptr, allow_promote);
+    if (!allow_promote && img.valid && !native_res) {
+        return {};
+    }
+    ID3D12Resource* resident_alias_res = nullptr;
+    uint64_t resident_alias_off = 0;
+    uint64_t resident_alias_span64 = 0;
+    const uint64_t readable_target_va = (!img.valid && !native_res)
+        ? mendoza::os::resolve_gpu_alias_readable_va(target_va) : target_va;
+    if (!img.valid && !native_res && readable_target_va != target_va) {
+        if (!try_lookup_alias_gpu_buf_srv(readable_target_va, &resident_alias_res, resident_alias_off, resident_alias_span64)) {
+            resident_alias_res = nullptr;
+        }
+    }
+    if (!allow_promote && !native_res && !resident_alias_res) {
+        return {};
+    }
+
     const uint32_t dyn_slot = dm.alloc_dynamic_slot();
     if (dyn_slot == 0u) {
+        if (native_res) native_res->Release();
+        if (resident_alias_res) resident_alias_res->Release();
         if (record_invalid_stat) dm.record_invalid_guest_desc();
         return {};
     }
 
-    const uint64_t target_va = img.valid ? img.gpu_va : buf.gpu_va;
-    ID3D12Resource* native_res = try_acquire_existing_native(target_va);
     if (img.valid) {
-        if (native_res && img.dxgi_format != DXGI_FORMAT_UNKNOWN) {
+        if (allow_promote && native_res && img.dxgi_format != DXGI_FORMAT_UNKNOWN) {
             const D3D12_RESOURCE_DESC rdesc = native_res->GetDesc();
             if (rdesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
                 !same_dxgi_format_family(rdesc.Format, img.dxgi_format) &&
                 try_replace_incompatible_texture_va(target_va, img.dxgi_format, img.width, img.height)) {
                 native_res->Release();
-                native_res = try_acquire_existing_native(target_va);
+                native_res = try_acquire_existing_native(target_va, nullptr, true);
             }
         }
         D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
@@ -1373,44 +1457,64 @@ CachedRawDescEntry resolve_raw_desc32_cached(const uint32_t raw_dwords[8], bool 
         Dx12ResolvedResource rr{};
         uint64_t base_off = 0;
         uint64_t avail = byte_len;
-        if (Dx12ResourceTracker::instance().resolve_va(target_va, rr) && rr.size_bytes > rr.offset) {
+        const bool is_trk = Dx12ResourceTracker::instance().resolve_va(target_va, rr);
+        if (is_trk && rr.size_bytes > rr.offset) {
             base_off = rr.offset;
             avail = (std::min<uint64_t>)(byte_len, rr.size_bytes - rr.offset);
         }
         const uint32_t span = static_cast<uint32_t>((std::min<uint64_t>)(avail, 0x3FFFFFFFULL));
-        const bool ok = dm.write_raw_buffer_srv(dyn_slot, native_res, base_off, span);
-        if (!ok) {
+        const bool allow_cpu_align = (!is_trk || (rr.state_flags & kDx12ResFlagGpuWritten) == 0);
+        const uint64_t align_src_va = allow_cpu_align
+            ? mendoza::os::resolve_gpu_alias_readable_va(target_va) : 0ULL;
+        const auto wr = write_raw_srv_or_aligned_copy(
+            dm, dyn_slot, native_res, base_off, span, align_src_va);
+        if (wr == RawSrvWriteResult::Failed) {
             native_res->Release();
             cache_store_raw(CachedRawDescEntry{});
             if (record_invalid_stat) dm.record_invalid_guest_desc();
             return {};
         }
-        CachedRawDescEntry entry{dyn_slot, GuestDescKind::RawBuf, out_w2, out_w3, true, native_res};
-        cache_store_raw(entry);
+        if (wr == RawSrvWriteResult::UsedBackingRes) {
+            CachedRawDescEntry entry{dyn_slot, GuestDescKind::RawBuf, out_w2, out_w3, true, native_res};
+            cache_store_raw(entry);
+            dm.record_raw_fallback_hit(/*cache_hit=*/false);
+            return strip_raw_entry_for_tls(entry);
+        }
+        native_res->Release();
+        CachedRawDescEntry entry{dyn_slot, GuestDescKind::RawBuf, out_w2, out_w3};
+        if (wr == RawSrvWriteResult::UsedUploadCopy) {
+            cache_store_raw(entry);
+        }
         dm.record_raw_fallback_hit(/*cache_hit=*/false);
-        return strip_raw_entry_for_tls(entry);
+        return entry;
     }
 
     // Untracked CPU-side / dynamic ring V# buffer: reuse already-resident GPU alias arena
     // first (avoids 64 KiB truncation on large mesh/vertex/instance arenas), else upload
     // readable prefix via Upload Ring (capped at 64 KiB).
-    const uint64_t readable_target_va = mendoza::os::resolve_gpu_alias_readable_va(target_va);
-    if (readable_target_va != target_va) {
-        ID3D12Resource* alias_res = nullptr;
-        uint64_t alias_off = 0;
-        uint64_t alias_span64 = 0;
-        if (try_lookup_alias_gpu_buf_srv(readable_target_va, &alias_res, alias_off, alias_span64) && alias_res) {
-            const uint32_t span = static_cast<uint32_t>((std::min<uint64_t>)(
-                (std::min<uint64_t>)(byte_len, alias_span64), 0x3FFFFFFFULL));
-            const bool srv_ok = (span >= 4u) && dm.write_raw_buffer_srv(dyn_slot, alias_res, alias_off, span);
-            if (srv_ok) {
-                CachedRawDescEntry entry{dyn_slot, GuestDescKind::RawBuf, out_w2, out_w3, true, alias_res};
-                cache_store_raw(entry);
-                dm.record_raw_fallback_hit(/*cache_hit=*/false);
-                return strip_raw_entry_for_tls(entry);
-            }
-            alias_res->Release();
+    if (resident_alias_res) {
+        const uint32_t span = static_cast<uint32_t>((std::min<uint64_t>)(
+            (std::min<uint64_t>)(byte_len, resident_alias_span64), 0x3FFFFFFFULL));
+        const auto wr = write_raw_srv_or_aligned_copy(
+            dm, dyn_slot, resident_alias_res, resident_alias_off, span, readable_target_va);
+        if (wr == RawSrvWriteResult::UsedBackingRes) {
+            CachedRawDescEntry entry{dyn_slot, GuestDescKind::RawBuf, out_w2, out_w3, true, resident_alias_res};
+            cache_store_raw(entry);
+            dm.record_raw_fallback_hit(/*cache_hit=*/false);
+            return strip_raw_entry_for_tls(entry);
         }
+        resident_alias_res->Release();
+        if (wr != RawSrvWriteResult::Failed) {
+            CachedRawDescEntry entry{dyn_slot, GuestDescKind::RawBuf, out_w2, out_w3};
+            if (wr == RawSrvWriteResult::UsedUploadCopy) {
+                cache_store_raw(entry);
+            }
+            dm.record_raw_fallback_hit(/*cache_hit=*/false);
+            return entry;
+        }
+    }
+    if (!allow_promote) {
+        return {};
     }
     auto& mem = Dx12MemoryManager::instance();
     const size_t max_upload = static_cast<size_t>((std::min<uint64_t>)(byte_len, 64ULL * 1024ULL));
@@ -1536,7 +1640,8 @@ uint32_t resolve_guest_desc32_to_heap_idx(const uint32_t raw_dwords[8], bool is_
 
 bool resolve_guest_desc32_inplace(uint32_t dwords[8], bool is_sampler,
                                   std::vector<ID3D12Resource*>* out_keep_refs,
-                                  std::vector<uint64_t>* out_uav_vas) {
+                                  std::vector<uint64_t>* out_uav_vas,
+                                  bool allow_promote) {
     if (!dwords) return false;
     if (has_valid_guest_desc_magic(dwords[0])) {
         if (dwords[1] != 0u) {
@@ -1604,7 +1709,7 @@ bool resolve_guest_desc32_inplace(uint32_t dwords[8], bool is_sampler,
                     it->second = val;
                 }
             }
-            deferred_release_raw_refs(retired_refs, /*immediate=*/false);
+            deferred_release_raw_refs(retired_refs);
         };
 
         auto& dm = Dx12DescriptorManager::instance();
@@ -1632,8 +1737,9 @@ bool resolve_guest_desc32_inplace(uint32_t dwords[8], bool is_sampler,
 
         uint64_t off = 0;
         uint64_t resolved_base_va = 0;
-        ID3D12Resource* native_res = try_acquire_existing_native(gd.gpu_va, &off, true, &resolved_base_va, want_uav);
-        if (!native_res && !want_uav && orig_kind == GuestDescKind::Slot70) {
+        ID3D12Resource* native_res = try_acquire_existing_native(
+            gd.gpu_va, &off, allow_promote, &resolved_base_va, allow_promote && want_uav);
+        if (allow_promote && !native_res && !want_uav && orig_kind == GuestDescKind::Slot70) {
             // Lazy untracked registration if memory was not yet readable or was skipped during Slot70.
             const uint32_t packed_lo = static_cast<uint32_t>(gd.aux_stride_fmt & 0xFFFFFFFFULL);
             const uint32_t saved_fmt = packed_lo & 0xFFFFu;
@@ -1675,9 +1781,33 @@ bool resolve_guest_desc32_inplace(uint32_t dwords[8], bool is_sampler,
             if (dyn_slot != 0u) {
                 const D3D12_RESOURCE_DESC rdesc = native_res->GetDesc();
                 if (rdesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
-                    const bool ok = want_uav
-                        ? dm.write_raw_buffer_uav(dyn_slot, native_res, off, 0u)
-                        : dm.write_raw_buffer_srv(dyn_slot, native_res, off, 0u);
+                    const uint64_t total_bytes = (rdesc.Width > off) ? (rdesc.Width - off) : 0ULL;
+                    uint64_t span = total_bytes;
+                    if (orig_kind == GuestDescKind::Cbv && gd_packed_hi > 0u) {
+                        span = (std::min<uint64_t>)(total_bytes, static_cast<uint64_t>(gd_packed_hi));
+                    }
+                    bool srv_used_upload_copy = false;
+                    bool srv_skip_cache = false;
+                    bool ok = false;
+                    if (want_uav) {
+                        ok = dm.write_raw_buffer_uav(dyn_slot, native_res, off, 0u);
+                    } else {
+                        uint64_t align_src_va = 0ULL;
+                        if ((off & 15ULL) != 0ULL && (off & 3ULL) == 0ULL && span <= 65536ULL) {
+                            Dx12ResolvedResource trr{};
+                            const bool is_trk = Dx12ResourceTracker::instance().resolve_va(gd.gpu_va, trr);
+                            if (!is_trk || (trr.state_flags & kDx12ResFlagGpuWritten) == 0) {
+                                align_src_va = mendoza::os::resolve_gpu_alias_readable_va(gd.gpu_va);
+                            }
+                        }
+                        const uint32_t req_span = static_cast<uint32_t>((std::min<uint64_t>)(span, 0x3FFFFFFFULL));
+                        const auto wr = write_raw_srv_or_aligned_copy(
+                            dm, dyn_slot, native_res, off, req_span, align_src_va);
+                        ok = (wr != RawSrvWriteResult::Failed);
+                        srv_used_upload_copy = (wr == RawSrvWriteResult::UsedUploadCopy ||
+                                                wr == RawSrvWriteResult::UsedUploadCopyOverflow);
+                        srv_skip_cache = (wr == RawSrvWriteResult::UsedUploadCopyOverflow);
+                    }
                     if (ok) {
                         written = want_uav ? GuestDescKind::Uav : GuestDescKind::RawBuf;
                         if (want_uav && resolved_base_va != 0ULL) {
@@ -1692,13 +1822,19 @@ bool resolve_guest_desc32_inplace(uint32_t dwords[8], bool is_sampler,
                         // the frozen HLSL emitter derives _bstride from _bdesc.w (bit 31 = explicit stride)
                         // and indexes _baddr = idx * _bstride. Leaving the original gpu_va in w2/w3 makes
                         // bit 31 == 0 -> stride 0 -> byte indexing instead of element indexing.
-                        const uint64_t total_bytes = (rdesc.Width > off) ? (rdesc.Width - off) : 0ULL;
-                        uint64_t span = total_bytes;
-                        if (orig_kind == GuestDescKind::Cbv && gd_packed_hi > 0u) {
-                            span = (std::min<uint64_t>)(total_bytes, static_cast<uint64_t>(gd_packed_hi));
-                        }
                         lazy_w2 = static_cast<uint32_t>((std::min<uint64_t>)(span, 0xFFFFFFFFULL));
                         lazy_w3 = compute_buf_stride_w3(rdesc.Width);
+                        if (srv_used_upload_copy && native_res) {
+                            native_res->Release();
+                            native_res = nullptr;
+                        }
+                        if (srv_skip_cache) {
+                            dwords[0] = make_guest_desc_magic(written);
+                            dwords[1] = dyn_slot;
+                            dwords[2] = lazy_w2;
+                            dwords[3] = lazy_w3;
+                            return true;
+                        }
                     }
                 } else {
                     if (want_uav) {
@@ -1710,7 +1846,7 @@ bool resolve_guest_desc32_inplace(uint32_t dwords[8], bool is_sampler,
                         const bool has_saved_fmt = (saved_fmt != 0u && saved_fmt != 0x1688u);
                         const bool has_custom_swz = is_valid_d3d12_shader4_mapping(saved_swz) &&
                             saved_swz != D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-                        if (has_saved_fmt && rdesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
+                        if (allow_promote && has_saved_fmt && rdesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
                             !same_dxgi_format_family(rdesc.Format, static_cast<DXGI_FORMAT>(saved_fmt))) {
                             uint32_t hw = 0u, hh = 0u;
                             if (orig_kind == GuestDescKind::Slot70) {
@@ -1762,7 +1898,7 @@ bool resolve_guest_desc32_inplace(uint32_t dwords[8], bool is_sampler,
             return false;
         }
 
-        // Untracked CPU-side CBV/Slot70/Srv/RawBuf fallback: try resident Dx12AliasBuf first,
+        // Untracked CPU-side CBV/Slot70/Srv/RawBuf fallback: try resident or promote Dx12AliasBuf first,
         // then Upload Ring prefix fallback.
         if (!want_uav &&
             (orig_kind == GuestDescKind::Cbv || orig_kind == GuestDescKind::RawBuf ||
@@ -1772,68 +1908,87 @@ bool resolve_guest_desc32_inplace(uint32_t dwords[8], bool is_sampler,
                 ID3D12Resource* alias_res = nullptr;
                 uint64_t alias_off = 0;
                 uint64_t alias_span64 = 0;
-                if (try_lookup_alias_gpu_buf_srv(readable_va, &alias_res, alias_off, alias_span64) && alias_res) {
+                const bool got_alias = allow_promote
+                    ? try_acquire_or_promote_alias_gpu_buf_srv(readable_va, &alias_res, alias_off, alias_span64)
+                    : try_lookup_alias_gpu_buf_srv(readable_va, &alias_res, alias_off, alias_span64);
+                if (got_alias && alias_res) {
                     uint64_t span64 = (std::min<uint64_t>)(alias_span64, 0x3FFFFFFFULL);
                     if (orig_kind == GuestDescKind::Cbv && gd_packed_hi > 0u) {
                         span64 = (std::min<uint64_t>)(span64, static_cast<uint64_t>(gd_packed_hi));
                     }
                     const uint32_t span = static_cast<uint32_t>(span64);
                     const uint32_t dyn_slot = dm.alloc_dynamic_slot();
-                    if (dyn_slot != 0u && span >= 4u &&
-                        dm.write_raw_buffer_srv(dyn_slot, alias_res, alias_off, span)) {
-                        const uint32_t alias_w2 = static_cast<uint32_t>((std::min<uint64_t>)(span64, 0xFFFFFFFFULL));
-                        const uint32_t alias_w3 = compute_buf_stride_w3(alias_span64);
-                        cache_store_lazy(CachedRawDescEntry{dyn_slot, GuestDescKind::RawBuf,
-                                                            alias_w2, alias_w3, true, alias_res});
-                        dwords[0] = make_guest_desc_magic(GuestDescKind::RawBuf);
-                        dwords[1] = dyn_slot;
-                        dwords[2] = alias_w2;
-                        dwords[3] = alias_w3;
-                        return true;
+                    if (dyn_slot != 0u && span >= 4u) {
+                        const auto wr = write_raw_srv_or_aligned_copy(
+                            dm, dyn_slot, alias_res, alias_off, span, readable_va);
+                        if (wr != RawSrvWriteResult::Failed) {
+                            const uint32_t alias_w2 = static_cast<uint32_t>((std::min<uint64_t>)(span64, 0xFFFFFFFFULL));
+                            const uint32_t alias_w3 = compute_buf_stride_w3(alias_span64);
+                            if (wr == RawSrvWriteResult::UsedBackingRes) {
+                                cache_store_lazy(CachedRawDescEntry{dyn_slot, GuestDescKind::RawBuf,
+                                                                    alias_w2, alias_w3, true, alias_res});
+                            } else {
+                                alias_res->Release();
+                                if (wr == RawSrvWriteResult::UsedUploadCopy) {
+                                    cache_store_lazy(CachedRawDescEntry{dyn_slot, GuestDescKind::RawBuf,
+                                                                        alias_w2, alias_w3});
+                                }
+                            }
+                            dwords[0] = make_guest_desc_magic(GuestDescKind::RawBuf);
+                            dwords[1] = dyn_slot;
+                            dwords[2] = alias_w2;
+                            dwords[3] = alias_w3;
+                            return true;
+                        }
                     }
                     alias_res->Release();
                 }
             }
-            auto& mem = Dx12MemoryManager::instance();
-            const uint32_t hint_sz = gd_packed_hi;
-            const size_t want_sz = (orig_kind != GuestDescKind::Cbv && hint_sz < 16u)
-                ? 65536u
-                : ((hint_sz >= 16u && hint_sz <= 65536u) ? hint_sz : 4096u);
-            const auto* src = reinterpret_cast<const uint8_t*>(readable_va);
-            const size_t avail = com_probe_readable_bytes(src, want_sz);
-            if (mem.is_initialized() && avail > 0u) {
-                const size_t aligned = (avail + 255u) & ~size_t(255u);
-                const auto slice = mem.allocate_upload(aligned, 256u);
-                const uint32_t dyn_slot = dm.alloc_dynamic_slot();
-                if (slice.resource && slice.cpu_ptr && dyn_slot != 0u) {
-                    const size_t copied = com_safe_memcpy_from_guest(slice.cpu_ptr, src, avail);
-                    if (aligned > copied) {
-                        std::memset(static_cast<uint8_t*>(slice.cpu_ptr) + copied, 0, aligned - copied);
-                    }
-                    if (copied > 0u &&
-                        dm.write_raw_buffer_srv(dyn_slot, slice.resource, slice.offset,
-                                                static_cast<uint32_t>(aligned))) {
-                        const uint32_t fb_w2 = static_cast<uint32_t>(
-                            (std::min<size_t>)(aligned, 0xFFFFFFFFu));
-                        const uint32_t fb_w3 = compute_buf_stride_w3(want_sz);
-                        if (!slice.is_overflow) {
-                            cache_store_lazy(CachedRawDescEntry{dyn_slot, GuestDescKind::RawBuf, fb_w2, fb_w3});
+            if (allow_promote) {
+                auto& mem = Dx12MemoryManager::instance();
+                const uint32_t hint_sz = gd_packed_hi;
+                const size_t want_sz = (orig_kind != GuestDescKind::Cbv && hint_sz < 16u)
+                    ? 65536u
+                    : ((hint_sz >= 16u && hint_sz <= 65536u) ? hint_sz : ((hint_sz > 65536u) ? 65536u : 4096u));
+                const auto* src = reinterpret_cast<const uint8_t*>(readable_va);
+                const size_t avail = com_probe_readable_bytes(src, want_sz);
+                if (mem.is_initialized() && avail > 0u) {
+                    const size_t aligned = (avail + 255u) & ~size_t(255u);
+                    const auto slice = mem.allocate_upload(aligned, 256u);
+                    const uint32_t dyn_slot = dm.alloc_dynamic_slot();
+                    if (slice.resource && slice.cpu_ptr && dyn_slot != 0u) {
+                        const size_t copied = com_safe_memcpy_from_guest(slice.cpu_ptr, src, avail);
+                        if (aligned > copied) {
+                            std::memset(static_cast<uint8_t*>(slice.cpu_ptr) + copied, 0, aligned - copied);
                         }
-                        dwords[0] = make_guest_desc_magic(GuestDescKind::RawBuf);
-                        dwords[1] = dyn_slot;
-                        dwords[2] = fb_w2;
-                        dwords[3] = fb_w3;
-                        return true;
+                        if (copied > 0u &&
+                            dm.write_raw_buffer_srv(dyn_slot, slice.resource, slice.offset,
+                                                    static_cast<uint32_t>(aligned))) {
+                            const uint32_t fb_w2 = static_cast<uint32_t>(
+                                (std::min<size_t>)(aligned, 0xFFFFFFFFu));
+                            const uint32_t fb_w3 = compute_buf_stride_w3(want_sz);
+                            if (!slice.is_overflow) {
+                                cache_store_lazy(CachedRawDescEntry{dyn_slot, GuestDescKind::RawBuf, fb_w2, fb_w3});
+                            }
+                            dwords[0] = make_guest_desc_magic(GuestDescKind::RawBuf);
+                            dwords[1] = dyn_slot;
+                            dwords[2] = fb_w2;
+                            dwords[3] = fb_w3;
+                            return true;
+                        }
                     }
                 }
             }
         }
-        cache_store_lazy(CachedRawDescEntry{});
+        if (allow_promote) {
+            cache_store_lazy(CachedRawDescEntry{});
+        }
         return false;
     }
     if (is_sampler) return false;
 
-    const CachedRawDescEntry entry = resolve_raw_desc32_cached(dwords, /*record_invalid_stat=*/false, out_keep_refs);
+    const CachedRawDescEntry entry = resolve_raw_desc32_cached(
+        dwords, /*record_invalid_stat=*/false, out_keep_refs, allow_promote);
     if (entry.slot == 0u) return false;
 
     dwords[0] = make_guest_desc_magic(entry.kind);

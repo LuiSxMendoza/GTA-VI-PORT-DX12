@@ -136,6 +136,8 @@ struct RecordedOp {
     float                    blend_factor[4]  = {1.f, 1.f, 1.f, 1.f};
     bool                     has_stencil_ref  = false;
     uint32_t                 stencil_ref      = 0u;
+    uint64_t                 bound_cbv_heap   = 0u;
+    uint32_t                 bound_cbv_heap_num_descs = 0u;
 };
 
 struct GuestCmdRecordBuffer {

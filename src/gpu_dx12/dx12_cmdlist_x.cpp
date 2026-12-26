@@ -642,6 +642,7 @@ void __stdcall cmd_set_descriptor_heaps(void* self, UINT numHeaps, void* const* 
         if (dh->kind != ComObjKind::DescriptorHeap) continue;
         if (dh->desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) {
             cl->bound_cbv_heap = dh->gpu_start ? dh->gpu_start : dh->cpu_start;
+            cl->bound_cbv_heap_num_descs = dh->desc.NumDescriptors;
         } else if (dh->desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER) {
             cl->bound_sampler_heap = dh->gpu_start ? dh->gpu_start : dh->cpu_start;
         }

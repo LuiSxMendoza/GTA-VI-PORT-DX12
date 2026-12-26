@@ -282,6 +282,19 @@ private:
     std::unordered_map<uint64_t, size_t>                   frame_vb_exact_;
     std::unordered_map<uint64_t, D3D12_GPU_VIRTUAL_ADDRESS> frame_ib_cache_;
     std::vector<uint64_t>                                   frame_stencil_cleared_dsvs_;
+    struct BindlessHeapPrefixCache {
+        uint64_t heap_va       = 0;
+        uint32_t num_descs     = 0;
+        uint32_t desc_bytes    = 0;
+        uint64_t raw_hash      = 0;
+        uint64_t upload_epoch  = 0;
+        uint64_t dyn_epoch     = 0;
+        uint64_t persist_epoch = 0;
+        uint32_t heap_slot     = 0;
+        bool     valid         = false;
+    };
+    std::array<BindlessHeapPrefixCache, 8>                  bindless_heap_caches_{};
+    size_t                                                  bindless_heap_cache_next_ = 0;
     uint64_t          budget_frame_           = UINT64_MAX;
     uint64_t          frame_upload_wrap_epoch_ = 0;
     uint64_t          frame_dyn_wrap_epoch_    = 0;

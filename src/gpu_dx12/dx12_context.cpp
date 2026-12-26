@@ -726,12 +726,6 @@ void Dx12ContextManager::shutdown_locked() {
         wait_for_gpu_idle();
     }
 
-    if (ctx_.info_queue1 && ctx_.info_cookie != 0) {
-        ctx_.info_queue1->UnregisterMessageCallback(ctx_.info_cookie);
-        ctx_.info_cookie = 0;
-    }
-    safe_release(ctx_.info_queue1);
-
     if (ctx_.idle_event) {
         CloseHandle(ctx_.idle_event);
         ctx_.idle_event = nullptr;
@@ -751,6 +745,12 @@ void Dx12ContextManager::shutdown_locked() {
             debug_dev->Release();
         }
     }
+
+    if (ctx_.info_queue1 && ctx_.info_cookie != 0) {
+        ctx_.info_queue1->UnregisterMessageCallback(ctx_.info_cookie);
+        ctx_.info_cookie = 0;
+    }
+    safe_release(ctx_.info_queue1);
 
     safe_release(ctx_.device);
     safe_release(ctx_.adapter);
