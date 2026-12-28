@@ -170,6 +170,7 @@ private:
     struct DeferredRelease {
         ID3D12Resource* res          = nullptr;
         uint64_t        retire_frame = 0;
+        uint64_t        retire_fence = 0;
     };
 
     bool ensure_pipeline();

@@ -1,6 +1,6 @@
 # Reglas Permanentes del Proyecto — PortGtaVI_C++Mendoza
 
-> Contrato operativo especifico del repositorio para el duo `ANTIGRAVITY` (Director/Auditor) y `OPENCODE` (Ejecutor via `.agent_bridge/`). En OpenCode, este archivo complementa al `AGENTS.md` global con arquitectura, rutas, gates, documentacion y barandillas del proyecto; nunca anula ni redefine las reglas globales (delegacion a `@arquitecto`, edicion exclusiva con `edit`/`write`, formato limpio sin asteriscos y con espaciado, trazabilidad visible ni el ciclo de compactacion `0/4 -> 4/4`). Los ABIs activos, conteos de cache y metricas vivas NO se fijan aqui: viven siempre en `SESION_ACTUAL.md`.
+> Contrato operativo especifico del repositorio para el duo `ANTIGRAVITY` (Director/Auditor) y `OPENCODE` (Ejecutor via `.agent_bridge/`). En OpenCode, este archivo complementa al `AGENTS.md` global con arquitectura, rutas, gates, documentacion y barandillas del proyecto; nunca anula ni redefine las reglas globales (delegacion inteligente a `@arquitecto`, edicion exclusiva con `edit`/`write`, formato limpio sin asteriscos y con espaciado, trazabilidad visible ni el ciclo de compactacion `0/4 -> 4/4`). Los ABIs activos, conteos de cache y metricas vivas NO se fijan aqui: viven siempre en `SESION_ACTUAL.md`.
 
 ---
 
@@ -13,10 +13,10 @@
   - Tras auditar cada entrega de `OPENCODE`, entrega su resumen de 4 puntos y queda en pausa esperando luz verde del usuario antes de ceder el turno o realizar operaciones de Git.
 - Ejecutor (`OPENCODE` / `Build`):
   - Implementa codigo en `src/` y `tools/` (usando exclusivamente `edit`/`write` nativos), compila `build-relwithdebinfo`, ejecuta pruebas y precompilacion, anuncia cada corrida del juego con `[CORRIDA INICIO]`/`[CORRIDA FIN]` y entrega evidencia exacta en `.agent_bridge/resultado_opencode.md`.
-  - Autonomia acotada al alcance de la orden: trabaja de principio a fin sin pedir permiso intermedio para leer, editar, compilar y validar lo dictado en `orden_antigravity.md`. Limite estricto: esta autonomia NO autoriza a `Build` a autodiagnosticar ni encadenar prueba y error ante crashes, bugs de bajo nivel o GPU (DX12, UMA, barreras, shaders, ABI) ni a saltarse la delegacion obligatoria a `@arquitecto` fijada en el `AGENTS.md` global.
+  - Autonomia acotada al alcance de la orden: trabaja de principio a fin sin pedir permiso intermedio para leer, editar, compilar y validar lo dictado en `orden_antigravity.md`. Ante crashes, `device_lost` o bugs de bajo nivel, aplica primero analisis propio y hasta 1 intento de fix bien fundamentado conforme al `AGENTS.md` global; si ese primer intento falla o el bug esta profundamente arraigado, detente y escala a `@arquitecto` con evidencia solida (prohibido encadenar 2 o mas intentos a ciegas).
 - Protocolo Estricto por Fases (alcance cerrado — NO NEGOCIABLE):
   - Cada fase en `.agent_bridge/orden_antigravity.md` tiene alcance cerrado y criterios exactos de cierre.
-  - Al cumplir los criterios de la fase (o tras completar la contra-auditoria obligatoria via `@arquitecto`), `OPENCODE` cierra la ronda de inmediato sin abrir correcciones extra fuera de alcance, AUNQUE aparezcan errores nuevos en la corrida de prueba, y devuelve `.agent_bridge/turno.txt` a `ANTIGRAVITY`.
+  - Al cumplir los criterios de la fase (y la contra-auditoria via `@arquitecto` unicamente si `orden_antigravity.md` la solicito explicitamente), `OPENCODE` cierra la ronda de inmediato sin abrir correcciones extra fuera de alcance, AUNQUE aparezcan errores nuevos en la corrida de prueba, y devuelve `.agent_bridge/turno.txt` a `ANTIGRAVITY`.
   - PROHIBIDO que `OPENCODE` o `ANTIGRAVITY` abran correcciones extra fuera de alcance dentro de la misma fase. `ANTIGRAVITY` audita evidencia primaria, documenta lo cumplido y cualquier error nuevo, y espera autorizacion del usuario para la siguiente fase o para `git commit`/`git push`.
 - Prohibicion de parada seca en `OPENCODE` (cierre de turno obligatorio):
   - Mientras `.agent_bridge/turno.txt` diga `OPENCODE`, `OPENCODE` tiene PROHIBIDO detenerse a mitad de la ronda esperando respuesta del usuario, ya sea por una reconciliacion `4/4` o por un dictamen de `@arquitecto`.
@@ -31,7 +31,7 @@
 
 ## 2. Regla Permanente de Auditoria Adversarial (EXCLUSIVA para `ANTIGRAVITY`)
 
-> Nota de rol: Esta seccion gobierna a `ANTIGRAVITY` (Director/Auditor y Antigravity CLI). `Build` (`OPENCODE`) NO ejecuta esta investigacion por su cuenta; la solicita mediante `@arquitecto` conforme al `AGENTS.md` global.
+> Nota de rol: Esta seccion gobierna a `ANTIGRAVITY` (Director/Auditor y Antigravity CLI). `Build` (`OPENCODE`) NO ejecuta esta auditoria adversarial completa por su cuenta; cuando se requiera escalado profundo la solicita mediante `@arquitecto` conforme al `AGENTS.md` global.
 
 1. PROHIBIDO parafrasear o dar por bueno `resultado_opencode.md`: Nunca redactes una auditoria ni una nueva ronda basandote unicamente en el resumen de `OPENCODE`.
 2. Apertura obligatoria de evidencia primaria: Verifica directamente:
@@ -39,7 +39,7 @@
    - Binarios y artefactos graficos cuando haya sintomas visuales o de shader: desensamblado RDNA2 (`llvm-objdump --mcpu=gfx1030` sobre `isa_cache/`), IR compilado (`dxc -dumpbin` sobre `shader_cache/`), JSON de `RenderPassGraph` / `StageInspector`, logs completos y capturas PNG inspeccionadas visualmente (`verify_*.png`, `stage_*.png`, `cold_progress/*.png`).
 3. Hipotesis alternativa ("abogado del diablo"): Ante cualquier explicacion aparentemente limpia, formula y comprueba al menos una explicacion alternativa o contradiccion en los datos.
 4. Prohibido descartar banderas rojas sin prueba directa: Nunca marques un sintoma, aviso, pico de RAM/VRAM, `DepthEnable=FALSE`, 0 audio o regresion visual como "descartado" o "menor" sin comprobarlo en codigo, log o captura en el escenario real.
-5. Verificacion obligatoria de cierre documental y limpieza: Auditar siempre 0 sondas `[TEMP-DIAG-*]` en `src/`, actualizacion real y formato limpio (sin asteriscos de enfasis y con espaciado) en `BLOQUEOS_SUPERADOS.md` (append-only), `ESTADO_PROYECTO.md`, `SIGUIENTE_PASO.md` y `SESION_ACTUAL.md`, paridad SHA-256 de binarios y cumplimiento del formato de 4 puntos.
+5. Verificacion obligatoria de cierre documental y limpieza: Auditar siempre 0 sondas `[TEMP-DIAG-*]` en `src/`, actualizacion real y formato limpio (sin asteriscos de enfasis y con espaciado) en `BLOQUEOS_SUPERADOS.md` (append-only), `ESTADO_PROYECTO.md`, `SIGUIENTE_PASO.md` y `SESION_ACTUAL.md`, paridad SHA-256 de binarios, cumplimiento de retencion en `.agent_bridge/` y formato de 4 puntos.
 
 ---
 
@@ -99,7 +99,7 @@ Primera accion obligatoria al arrancar cualquier sesion: antes de leer codigo o 
   - Que hice: auditoria, cambios aplicados, decision u orden redactada.
   - Que vi: evidencia real medida (FPS, VRAM/RAM, errores/warnings D3D12, microtests, capturas).
   - Que vamos a hacer: siguiente paso exacto y criterio de exito verificable.
-- Formato de 5 puntos (contra-auditorias de `@arquitecto`): Reservado a las respuestas de Antigravity CLI invocadas desde OpenCode segun el `AGENTS.md` global; se incluye integro debajo del resumen de 4 puntos.
+- Formato de 5 puntos (consultas o contra-auditorias de `@arquitecto`): Reservado a las respuestas de Antigravity CLI invocadas desde OpenCode segun el `AGENTS.md` global; cuando se haya invocado a `@arquitecto` en la fase, su salida integra se incluye debajo del resumen de 4 puntos.
 
 ### 4.2 Anuncio estructurado de corridas del juego (`OPENCODE`)
 
@@ -108,11 +108,16 @@ Manten la trazabilidad breve del `AGENTS.md` global para bloques rutinarios (`cm
 - Antes: `[CORRIDA INICIO] Tipo: <...> | Timeout: <Xs> | Flags/Env clave: <...> | Objetivo / Que espera capturar: <...>`
 - Al terminar: `[CORRIDA FIN] Estatus: <OK/EARLY_EXIT/TIMEOUT> | Exit: <0x...> | Duracion: <Xs> | Frame/FPS: <...> | Errores: <...> | Avisos: <...> | VRAM/RAM pico: <X / Y MB> | Captura obtenida: <...>`
 
-### 4.3 Turnos y blindaje de `.agent_bridge/`
+### 4.3 Turnos, retencion de logs y blindaje de `.agent_bridge/`
 
 - Archivos del puente activo DX12: `.agent_bridge/turno.txt` (`ANTIGRAVITY` | `OPENCODE`), `.agent_bridge/wait_turn.ps1` (y compatibilidad con `.agent_bridge/esperar_turno.ps1`), `.agent_bridge/orden_antigravity.md`, `.agent_bridge/resultado_opencode.md`.
 - Operacion continua por turno (regla anti-muerte): `OPENCODE` nunca finaliza una ronda dejando `.agent_bridge/turno.txt` en `OPENCODE`. Al concluir la fase (o al documentar un bloqueo que impida avanzar dentro de la orden), entrega evidencia completa en `.agent_bridge/resultado_opencode.md`, actualiza `SESION_ACTUAL.md`, cambia `.agent_bridge/turno.txt` a `ANTIGRAVITY` y entra en espera con `.agent_bridge/wait_turn.ps1`. Si el shell corta `wait_turn.ps1` por timeout sin cambio de turno, releer `turno.txt`, escribir 1 linea breve de estado y relanzar `wait_turn.ps1` sin cerrar la sesion.
 - Cierre obligatorio de cada `.agent_bridge/orden_antigravity.md`: exigir a `OPENCODE` (1) actualizar `BLOQUEOS_SUPERADOS.md` (solo si el bloqueo quedo verificado), `ESTADO_PROYECTO.md`, `SIGUIENTE_PASO.md` y `SESION_ACTUAL.md`, (2) entregar el resumen de 4 puntos al inicio de `resultado_opencode.md` y consola, y (3) verificar 0 sondas `[TEMP-DIAG-*]` en `src/`.
+- Retencion obligatoria y control de peso en `.agent_bridge/` (solo 2 ultimas fases con logs pesados):
+  - Conservar completos (logs, dumps y artefactos pesados) unicamente las 2 ultimas fases (`faseN` y `faseN-1`).
+  - Al abrir una fase nueva (o antes de cerrar turno si existen carpetas mas antiguas), purgar en las fases anteriores a las 2 mas recientes todos los archivos pesados (`*.log`, `*.dmp`, `*.bin`, `*.dll`, `*.exe`, `*.pdb`, dumps crudos de ISA/DXIL y capturas PNG redundantes), conservando intactos los archivos ligeros de trazabilidad (`*.json`, `*.md`, `sha256*.txt` y capturas PNG finales clave).
+  - PROHIBIDO copiar binarios pesados o caches completos (`mendoza_gtavi.dll`, `dx12_pipeline_library.bin`, `shader_cache/`, `isa_cache/`) dentro de `.agent_bridge/`; registrar unicamente rutas, tamanos y hashes SHA-256.
+  - Esta politica de retencion respeta siempre el blindaje anti-borrado de los archivos permanentes de infraestructura.
 - Blindaje anti-borrado: Queda PROHIBIDO borrar la carpeta `.agent_bridge/` completa ni eliminar archivos permanentes de infraestructura (`wait_turn.ps1`, `esperar_turno.ps1`, `turno.txt`, `TURNO.txt`, `DUO_*.md`, `ROADMAP_MAESTRO_V1.md`, `plan_ronda*_pendiente.md`).
 
 ---

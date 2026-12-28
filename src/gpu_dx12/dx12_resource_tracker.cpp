@@ -484,8 +484,9 @@ void Dx12ResourceTracker::enqueue_deferred_native_release(ID3D12Resource* res, u
         res->Release();
         return;
     }
+    const uint64_t cur_frame = (frame != 0ULL) ? frame : latest_frame_.load(std::memory_order_relaxed);
     const uint64_t sub_fence = Dx12CommandExecutor::instance().pending_or_next_gpu_fence();
-    const uint64_t retire_frame = (sub_fence > 0ULL) ? (frame + 1ULL) : (frame + kDeferredRetireLatencyFrames);
+    const uint64_t retire_frame = (sub_fence > 0ULL) ? (cur_frame + 1ULL) : (cur_frame + kDeferredRetireLatencyFrames);
     {
         std::lock_guard lk(defer_mtx_);
         auto uit = deferred_native_unique_.find(res);

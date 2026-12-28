@@ -197,6 +197,10 @@ public:
         return library_map_size_atomic_.load(std::memory_order_relaxed);
     }
 
+    /// Releases cold read-only pages of the mapped pipeline library view from the process
+    /// working set via VirtualUnlock. Returns bytes trimmed.
+    uint64_t trim_pipeline_library_working_set() noexcept;
+
 private:
     Dx12PipelineManager() = default;
     ~Dx12PipelineManager() = default;
@@ -256,6 +260,8 @@ private:
         uint32_t ms_bytes = 0;
         uint32_t ps_bytes = 0;
         uint32_t cs_bytes = 0;
+        /// Cached total DXIL byte size preserved after releasing vs/ms/ps/cs_dxil vectors.
+        uint32_t cached_dxil_bytes = 0;
         /// Total RDNA2 bytes whose DXIL is still missing (0 = only PSO creation left).
         size_t pending_cost_bytes(const std::unordered_set<uint64_t>& completed) const {
             size_t sz = 0;

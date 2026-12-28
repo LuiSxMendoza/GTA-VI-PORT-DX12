@@ -1,20 +1,19 @@
-# Siguiente Paso - Auditoria de Cierre FASE 11 y Decision FASE 12 (-O3 en src/shader_dxil/)
+# Siguiente Paso - Autopsia Binaria RDNA2/DXIL y Diseno de FASE 15 (`v0.13-dx12`)
 
-Estado actual (`Ciclo 177`, turno devuelto a `ANTIGRAVITY`, base `ec1a13c`, `src/shader_dxil/` 100% congelado): FASE 11 concluyo todas las implementaciones (`Eje 1.1-1.4` + Paso B, `Eje 3.1-3.3`), la prueba A/B definitiva Rama B `-O3` (`MSP=1016` en `0d14aa984faba179`), las compuertas limpias sobre la DLL unica `47E03AFCA37FB1CFA6A7A36221E1B9AA621C57E47B9146448D69EC899476E7CE` y la contra-auditoria final `@arquitecto` (`APTO PARA CERRAR FASE 11`).
+Estado actual (`Ciclo 184`, `.agent_bridge/turno.txt = ANTIGRAVITY`, `#44` cerrado en `BLOQUEOS_SUPERADOS.md`, checkpoint local FASES 12-14 consolidado sin `git push`): las 4 compuertas de FASE 14 estan aprobadas al 100% sobre la misma DLL limpia (`SHA-256 = CA08179662B9FD4D6C6CFD46098638FAE0664E45CA45368E772577CB1C2171B0`, `0` `[TEMP-DIAG-*]`, `device_lost=0`, `up(ov=0 stalls=0)`, `invalid_desc=0`, `VRAM <= 6 003.0 MB`, `PrivRAM <= 16 146.9 MB`, `RSS <= 13 404.8 MB`).
 
-## 1. Accion inmediata (`ANTIGRAVITY`)
+## 1. Accion inmediata (`ANTIGRAVITY`, modo solo lectura)
 
-1. Auditar evidencia primaria de FASE 11 entregada en `.agent_bridge/resultado_opencode.md` y `.agent_bridge/fase11_v013/` (`probe_f11/`, `o3_ab/`, `probe_f11mem/`, `gate2_clean/`, `gate1_debug/`) junto con el `git diff` en `src/gpu_dx12/`.
+1. Ejecutar autopsia binaria directa en primario (RDNA2 `llvm-objdump --mcpu=gfx1030` vs DXIL `dxc -dumpbin` vs `src/shader_dxil/`) sobre `122dbce224e2dc8e` (`GBUF0`) y `0d14aa984faba179` (`DEPTH dir_mesh`), contrastando tambien `f53e81fca79f6b15` y compute culling aguas arriba para diagnosticar con certeza la causa raiz de `CP > 0 -> PSI = 0`:
+   - Bug confirmado de `_out_tris` (`threads_x=128` vs `max_prims=256`) y `MeshAllocReq` / `SetMeshOutputCounts`.
+   - Empaquetado y extraccion de `exp prim` (indices, winding/backface, flags de descarte o `SV_CullPrimitive`).
+   - Calculo y exportacion de `exp pos0` (`SV_Position x, y, z, w`, signos, `W <= 0` / `NaN`, Reversed-Z, lecturas de vertices y matrices).
+   - Posible efecto espejo del lifter en compute culling aguas arriba de `0x1C634AC000` / `s23[0x93]`.
 
-2. Confirmar con el usuario si procede checkpoint Git de FASE 11 y abrir FASE 12 enfocada en:
-   - Descongelar `src/shader_dxil/` para habilitar `-O3` (y regeneracion controlada de `shader_cache/` / `dx12_pipeline_library.bin`) para desbloquear `MSP > 0` real en la DLL limpia y cerrar `#44` en `BLOQUEOS_SUPERADOS.md`.
-   - Aplicar los micro-ajustes no bloqueantes registrados por `@arquitecto` (`allow_promote` en cacheo negativo de `write_srv`, guarda de `mark_gpu_written` en barrido `s23`, `retire_frame + 1` en `alloc_or_reuse_persist_tex_slot`, limpieza de `bound_cbv_heap` en reset y retiro de `#include` sin uso).
-   - Revisar `KEYDRAW[1]` (`0x1AB3EEFA00` `route=none`) y vigilar presupuesto `RSS <= 16 384 MB` y `dyn_peak` al emitir geometria real.
+2. Entregar reporte de 4 puntos al usuario con el hash del checkpoint local, el veredicto de la autopsia y la propuesta cerrada de FASE 15 (incluyendo micro-higiene diferida de FASE 14), manteniendo `.agent_bridge/turno.txt = ANTIGRAVITY` en pausa hasta luz verde explicita.
 
 ## 2. Invariantes obligatorios
 
-- `src/shader_dxil/` permanece 100% congelado hasta orden explicita de FASE 12 (`MS=0x4D33000Cu`, `VS/PS/GS/CS=0x4D33000Bu`).
+- Conservar `device_lost = 0`, `up(ov<=2, stalls=0)`, `invalid_desc = 0`, `VRAM <= 7 054 MB`, `PrivRAM <= 16 384 MB` y `RSS <= 16 384 MB`.
 
-- Conservar `D3D12_RAW_UAV_SRV_BYTE_ALIGNMENT = 16` (`write_raw_buffer_uav` con `byte_offset & ~15ULL`), Dynamic Descriptor Ring `[1..65 535]` con fence GPU, `local_tbl` anti-WC, `blk11a40_guard`, sin Page Heap global y politica fix-forward.
-
-- Presupuestos estrictos: `VRAM <= 7 054 MB`, `PrivRAM <= 16 384 MB`, `RSS <= 16 384 MB`, `device_lost = 0`, `up(ov=0, stalls=0)`, cierre `graceful` (`--graceful-sec 45`).
+- Mantener `src/shader_dxil/` congelado hasta aprobacion explicita de FASE 15 y cero `git push`.

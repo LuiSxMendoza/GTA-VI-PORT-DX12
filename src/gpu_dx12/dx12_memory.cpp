@@ -328,6 +328,7 @@ bool Dx12MemoryManager::initialize(uint64_t vram_budget_mb, uint64_t upload_ring
     ring_head_ = 0;
     ring_tail_ = 0;
     ring_dirty_ = false;
+    upload_unflushed_bytes_.store(0, std::memory_order_relaxed);
 
     hr = ctx.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&upload_fence_));
     if (FAILED(hr) || !upload_fence_) {
@@ -375,6 +376,7 @@ void Dx12MemoryManager::shutdown() {
     deferred_overflows_.clear();
     in_flight_spans_.clear();
     last_timed_out_fence_ = 0;
+    upload_unflushed_bytes_.store(0, std::memory_order_relaxed);
 
     {
         std::lock_guard slk(slab_mtx_);
@@ -630,6 +632,7 @@ Dx12UploadSlice Dx12MemoryManager::allocate_upload(size_t size_bytes, size_t ali
                 ring_dirty_ = true;
                 upload_alloc_count_.fetch_add(1, std::memory_order_relaxed);
                 upload_bytes_total_.fetch_add(req_size, std::memory_order_relaxed);
+                upload_unflushed_bytes_.fetch_add(req_size, std::memory_order_relaxed);
 
                 out.resource = upload_ring_;
                 out.offset = off;
@@ -700,6 +703,7 @@ Dx12UploadSlice Dx12MemoryManager::try_allocate_upload_no_overflow(size_t size_b
             ring_dirty_ = true;
             upload_alloc_count_.fetch_add(1, std::memory_order_relaxed);
             upload_bytes_total_.fetch_add(req_size, std::memory_order_relaxed);
+            upload_unflushed_bytes_.fetch_add(req_size, std::memory_order_relaxed);
 
             out.resource = upload_ring_;
             out.offset = off;
@@ -738,6 +742,7 @@ uint64_t Dx12MemoryManager::signal_upload_fence(ID3D12CommandQueue* queue) {
             in_flight_spans_.push_back({ring_head_, fv});
             ring_dirty_ = false;
         }
+        upload_unflushed_bytes_.store(0, std::memory_order_relaxed);
         if (overflow_chunk_) {
             if (overflow_chunk_mapped_) {
                 overflow_chunk_->Unmap(0, nullptr);
@@ -752,6 +757,20 @@ uint64_t Dx12MemoryManager::signal_upload_fence(ID3D12CommandQueue* queue) {
         return fv;
     }
     return 0;
+}
+
+void Dx12MemoryManager::recycle_completed_uploads() {
+    if (!initialized_.load(std::memory_order_acquire)) return;
+    bool head_reset = false;
+    {
+        std::lock_guard lk(mtx_);
+        if (upload_fence_) {
+            head_reset = recycle_completed_locked(upload_fence_->GetCompletedValue());
+        }
+    }
+    if (head_reset) {
+        dx12_slot70_on_upload_ring_wrap();
+    }
 }
 
 void Dx12MemoryManager::flush_uploads_sync() {
@@ -769,6 +788,7 @@ void Dx12MemoryManager::flush_uploads_sync() {
                         in_flight_spans_.push_back({ring_head_, fv});
                         ring_dirty_ = false;
                     }
+                    upload_unflushed_bytes_.store(0, std::memory_order_relaxed);
                     if (overflow_chunk_) {
                         if (overflow_chunk_mapped_) {
                             overflow_chunk_->Unmap(0, nullptr);
@@ -1195,11 +1215,47 @@ uint64_t Dx12MemoryManager::check_vram_budget_and_evict(uint64_t current_frame) 
     const uint64_t threshold_mb = (vram_budget_mb_ * 85ULL) / 100ULL;
     uint64_t priv_mb = 0ULL;
     uint64_t rss_mb = 0ULL;
-    PROCESS_MEMORY_COUNTERS_EX pmc{};
-    pmc.cb = sizeof(pmc);
-    if (GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof(pmc))) {
-        priv_mb = static_cast<uint64_t>(pmc.PrivateUsage / (1024ULL * 1024ULL));
-        rss_mb  = static_cast<uint64_t>(pmc.WorkingSetSize / (1024ULL * 1024ULL));
+    uint64_t priv_ws_mb = 0ULL;
+    uint64_t shared_commit_mb = 0ULL;
+    bool has_ex2_ws = false;
+    struct MendozaProcessMemoryCountersEx2 {
+        DWORD  cb;
+        DWORD  PageFaultCount;
+        SIZE_T PeakWorkingSetSize;
+        SIZE_T WorkingSetSize;
+        SIZE_T QuotaPeakPagedPoolUsage;
+        SIZE_T QuotaPagedPoolUsage;
+        SIZE_T QuotaPeakNonPagedPoolUsage;
+        SIZE_T QuotaNonPagedPoolUsage;
+        SIZE_T PagefileUsage;
+        SIZE_T PeakPagefileUsage;
+        SIZE_T PrivateUsage;
+        SIZE_T PrivateWorkingSetSize;
+        SIZE_T SharedCommitUsage;
+    };
+    MendozaProcessMemoryCountersEx2 pmc2{};
+    pmc2.cb = sizeof(pmc2);
+    if (GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc2), sizeof(pmc2))) {
+        priv_mb          = static_cast<uint64_t>(pmc2.PrivateUsage / (1024ULL * 1024ULL));
+        rss_mb           = static_cast<uint64_t>(pmc2.WorkingSetSize / (1024ULL * 1024ULL));
+        priv_ws_mb       = static_cast<uint64_t>(pmc2.PrivateWorkingSetSize / (1024ULL * 1024ULL));
+        shared_commit_mb = static_cast<uint64_t>(pmc2.SharedCommitUsage / (1024ULL * 1024ULL));
+        has_ex2_ws       = true;
+    } else {
+        PROCESS_MEMORY_COUNTERS_EX pmc{};
+        pmc.cb = sizeof(pmc);
+        if (GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof(pmc))) {
+            priv_mb = static_cast<uint64_t>(pmc.PrivateUsage / (1024ULL * 1024ULL));
+            rss_mb  = static_cast<uint64_t>(pmc.WorkingSetSize / (1024ULL * 1024ULL));
+        }
+    }
+    MEMORYSTATUSEX ms_now{};
+    ms_now.dwLength = sizeof(ms_now);
+    uint64_t avail_pf_mb = 0ULL;
+    uint64_t avail_phys_mb = 0ULL;
+    if (GlobalMemoryStatusEx(&ms_now)) {
+        avail_pf_mb   = ms_now.ullAvailPageFile / (1024ULL * 1024ULL);
+        avail_phys_mb = ms_now.ullAvailPhys / (1024ULL * 1024ULL);
     }
     g_vram_cache_mb.store(used_mb, std::memory_order_relaxed);
     if (priv_mb > 0ULL) {
@@ -1214,7 +1270,10 @@ uint64_t Dx12MemoryManager::check_vram_budget_and_evict(uint64_t current_frame) 
 
     // Cooldown prevents thrashing deferred-retired resources every frame while in-flight frames drain.
     static std::atomic<uint64_t> s_last_evict_frame{0};
-    const bool rss_high = (rss_mb > 15200ULL);
+    static std::atomic<uint64_t> s_last_ws_trim_ms{0};
+    static std::atomic<uint64_t> s_last_emergency_ws_ms{0};
+    const bool low_phys = (avail_phys_mb > 0ULL && avail_phys_mb < 3072ULL);
+    const bool rss_high = (rss_mb > 15200ULL) || low_phys;
     const bool critical_pressure = (used_mb > (vram_budget_mb_ * 92ULL) / 100ULL) ||
                                    (eff_ram_mb > 14400ULL) ||
                                    rss_high;
@@ -1222,6 +1281,46 @@ uint64_t Dx12MemoryManager::check_vram_budget_and_evict(uint64_t current_frame) 
     const uint64_t last_ef = s_last_evict_frame.load(std::memory_order_relaxed);
     if (last_ef != 0 && current_frame >= last_ef && (current_frame - last_ef) < cooldown_frames) {
         return 0ULL;
+    }
+
+    // Controlled working-set trim on duplicate/cold views (canonical 16 GiB view + ro pipeline cache)
+    // with rate-limiting to avoid page-fault storms.
+    uint64_t ws_trimmed_mb = 0ULL;
+    uint64_t rss_after_trim_mb = rss_mb;
+    if (rss_high) {
+        const uint64_t now_ms = GetTickCount64();
+        const uint64_t prev_ms = s_last_ws_trim_ms.load(std::memory_order_relaxed);
+        if (prev_ms == 0ULL || (now_ms >= prev_ms && (now_ms - prev_ms) >= 5000ULL)) {
+            s_last_ws_trim_ms.store(now_ms, std::memory_order_relaxed);
+            const uint64_t t_canon = mendoza::os::trim_phys_canon_working_set();
+            const uint64_t t_pipe  = Dx12PipelineManager::instance().trim_pipeline_library_working_set();
+            ws_trimmed_mb = (t_canon + t_pipe) / (1024ULL * 1024ULL);
+            PROCESS_MEMORY_COUNTERS_EX pmc_post{};
+            pmc_post.cb = sizeof(pmc_post);
+            if (GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc_post), sizeof(pmc_post))) {
+                rss_after_trim_mb = static_cast<uint64_t>(pmc_post.WorkingSetSize / (1024ULL * 1024ULL));
+            }
+            if (GlobalMemoryStatusEx(&ms_now)) {
+                avail_pf_mb   = ms_now.ullAvailPageFile / (1024ULL * 1024ULL);
+                avail_phys_mb = ms_now.ullAvailPhys / (1024ULL * 1024ULL);
+            }
+            // Last-resort host physical RAM safety valve only when host AvailPhys drops below 2 GiB
+            // (rate-limited to once every 15 s so normal rendering never hits page-fault storms).
+            if (avail_phys_mb > 0ULL && avail_phys_mb < 2048ULL) {
+                const uint64_t prev_em = s_last_emergency_ws_ms.load(std::memory_order_relaxed);
+                if (prev_em == 0ULL || (now_ms >= prev_em && (now_ms - prev_em) >= 15000ULL)) {
+                    s_last_emergency_ws_ms.store(now_ms, std::memory_order_relaxed);
+                    EmptyWorkingSet(GetCurrentProcess());
+                    if (GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc_post), sizeof(pmc_post))) {
+                        rss_after_trim_mb = static_cast<uint64_t>(pmc_post.WorkingSetSize / (1024ULL * 1024ULL));
+                    }
+                    if (GlobalMemoryStatusEx(&ms_now)) {
+                        avail_pf_mb   = ms_now.ullAvailPageFile / (1024ULL * 1024ULL);
+                        avail_phys_mb = ms_now.ullAvailPhys / (1024ULL * 1024ULL);
+                    }
+                }
+            }
+        }
     }
 
     Dx12ResourceTracker::instance().drain_retired_deferred(current_frame);
@@ -1256,7 +1355,7 @@ uint64_t Dx12MemoryManager::check_vram_budget_and_evict(uint64_t current_frame) 
         evicted_resources_.fetch_add(freed_count, std::memory_order_relaxed);
         evicted_bytes_.fetch_add(total_freed, std::memory_order_relaxed);
     }
-    const bool emit_breakdown = (priv_mb > 15500ULL || rss_mb > 15500ULL);
+    const bool emit_breakdown = (priv_mb > 15500ULL || rss_mb > 15500ULL || low_phys || ws_trimmed_mb > 0ULL);
     if (freed_count > 0 || alias_freed_bytes > 0 || emit_breakdown) {
         if (emit_breakdown) {
             const auto tb = Dx12ResourceTracker::instance().get_memory_breakdown_snapshot();
@@ -1264,14 +1363,14 @@ uint64_t Dx12MemoryManager::check_vram_budget_and_evict(uint64_t current_frame) 
             const uint64_t alias_mb = get_alias_gpu_total_bytes() / (1024ULL * 1024ULL);
             const uint64_t nonlocal_mb = Dx12ContextManager::instance().query_nonlocal_vram_usage_mb();
             const uint64_t pipe_mb = Dx12PipelineManager::instance().pipeline_cache_bytes() / (1024ULL * 1024ULL);
-            MEMORYSTATUSEX ms{};
-            ms.dwLength = sizeof(ms);
-            uint64_t avail_pf_mb = 0;
-            if (GlobalMemoryStatusEx(&ms)) {
-                avail_pf_mb = ms.ullAvailPageFile / (1024ULL * 1024ULL);
-            }
-            spdlog::info("[Dx12Memory] Pressure VRAM={} MB (thr={} MB) PrivRAM={} MB RSS={} MB (age={}f) -> LRU deferred-evicted {} resources ({:.1f} MB) + alias ({:.1f} MB) | deferred_native({}/{:.1f}MB) deferred_free({}/{:.1f}MB) uma_state({:.1f}MB) alias({}MB) nonlocal_vram({}MB) guest_phys({}MB[alloc={}MB map={}MB uni={}MB]) pipeline_cache({}MB) avail_pf({}MB)",
-                         used_mb, threshold_mb, priv_mb, rss_mb, cold_age, freed_count,
+            const uint64_t shared_ws_mb = (has_ex2_ws && rss_mb >= priv_ws_mb) ? (rss_mb - priv_ws_mb) : 0ULL;
+            spdlog::info("[Dx12Memory] Pressure VRAM={} MB (thr={} MB) PrivRAM={} MB RSS={} MB (post={} MB priv_ws={} MB sh_ws={} MB sh_cmt={} MB ws_trim={} MB age={}f) -> LRU deferred-evicted {} resources ({:.1f} MB) + alias ({:.1f} MB) | deferred_native({}/{:.1f}MB) deferred_free({}/{:.1f}MB) uma_state({:.1f}MB) alias({}MB) nonlocal_vram({}MB) guest_phys({}MB[alloc={}MB map={}MB uni={}MB]) pipeline_cache({}MB) avail_pf({}MB) AvailPhys={}MB",
+                         used_mb, threshold_mb, priv_mb, rss_mb, rss_after_trim_mb,
+                         static_cast<unsigned long long>(priv_ws_mb),
+                         static_cast<unsigned long long>(shared_ws_mb),
+                         static_cast<unsigned long long>(shared_commit_mb),
+                         static_cast<unsigned long long>(ws_trimmed_mb),
+                         cold_age, freed_count,
                          static_cast<double>(freed_bytes) / (1024.0 * 1024.0),
                          static_cast<double>(alias_freed_bytes) / (1024.0 * 1024.0),
                          static_cast<unsigned long long>(tb.deferred_native_count),
@@ -1286,10 +1385,13 @@ uint64_t Dx12MemoryManager::check_vram_budget_and_evict(uint64_t current_frame) 
                          static_cast<unsigned long long>(gb.phys_mapped_bytes / (1024ULL * 1024ULL)),
                          static_cast<unsigned long long>(gb.unified_allocated_bytes / (1024ULL * 1024ULL)),
                          static_cast<unsigned long long>(pipe_mb),
-                         static_cast<unsigned long long>(avail_pf_mb));
+                         static_cast<unsigned long long>(avail_pf_mb),
+                         static_cast<unsigned long long>(avail_phys_mb));
         } else {
-            spdlog::info("[Dx12Memory] Pressure VRAM={} MB (thr={} MB) PrivRAM={} MB RSS={} MB (age={}f) -> LRU deferred-evicted {} resources ({:.1f} MB) + alias ({:.1f} MB)",
-                         used_mb, threshold_mb, priv_mb, rss_mb, cold_age, freed_count,
+            spdlog::info("[Dx12Memory] Pressure VRAM={} MB (thr={} MB) PrivRAM={} MB RSS={} MB AvailPhys={} MB (age={}f) -> LRU deferred-evicted {} resources ({:.1f} MB) + alias ({:.1f} MB)",
+                         used_mb, threshold_mb, priv_mb, rss_mb,
+                         static_cast<unsigned long long>(avail_phys_mb),
+                         cold_age, freed_count,
                          static_cast<double>(freed_bytes) / (1024.0 * 1024.0),
                          static_cast<double>(alias_freed_bytes) / (1024.0 * 1024.0));
         }

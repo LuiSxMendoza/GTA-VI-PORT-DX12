@@ -95,6 +95,14 @@ public:
     /// the current frame's upload span so it can be recycled once GPU finishes.
     uint64_t signal_upload_fence(ID3D12CommandQueue* queue = nullptr);
 
+    /// Non-blocking recycle of completed upload ring spans and overflow chunks.
+    void recycle_completed_uploads();
+
+    /// Bytes allocated from the persistent Upload Ring since the last signal_upload_fence().
+    [[nodiscard]] uint64_t upload_unflushed_bytes() const noexcept {
+        return upload_unflushed_bytes_.load(std::memory_order_relaxed);
+    }
+
     /// Synchronously wait until all pending upload ring fences have completed.
     void flush_uploads_sync();
 
@@ -217,6 +225,7 @@ private:
     // Telemetry
     std::atomic<uint64_t> upload_alloc_count_{0};
     std::atomic<uint64_t> upload_bytes_total_{0};
+    std::atomic<uint64_t> upload_unflushed_bytes_{0};
     std::atomic<uint64_t> upload_overflow_count_{0};
     std::atomic<uint64_t> upload_wrap_count_{0};
     std::atomic<uint64_t> upload_idle_reset_count_{0};

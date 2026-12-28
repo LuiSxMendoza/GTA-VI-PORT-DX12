@@ -429,12 +429,14 @@ bool DxilCompiler::compile(const DxilCompileRequest& req, DxilCompileResult& out
     const std::wstring w_entry = utf8_to_wide(req.entry_point.empty() ? "main" : req.entry_point);
     const std::wstring w_prof  = utf8_to_wide(req.target_profile);
 
-    const bool use_od = !req.offline_o3 && (req.is_mega_shader || req.hlsl_source.size() >= 48u * 1024u);
+    const bool is_mesh_profile = (req.target_profile == "ms_6_6");
+    const bool use_o3 = req.offline_o3 || is_mesh_profile;
+    const bool use_od = !use_o3 && (req.is_mega_shader || req.hlsl_source.size() >= 48u * 1024u);
     LPCWSTR args[] = {
         w_src.c_str(),
         L"-E", w_entry.c_str(),
         L"-T", w_prof.c_str(),
-        req.offline_o3 ? L"-O3" : (use_od ? L"-Od" : L"-O1"),
+        use_o3 ? L"-O3" : (use_od ? L"-Od" : L"-O1"),
         L"-enable-16bit-types",
         L"-HV", L"2021",
         L"-Wno-ignored-attributes",

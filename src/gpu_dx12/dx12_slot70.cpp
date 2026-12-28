@@ -50,7 +50,8 @@ CachedRawDescEntry strip_raw_entry_for_tls(CachedRawDescEntry e) noexcept {
     return e;
 }
 
-void deferred_release_raw_refs(const std::vector<ID3D12Resource*>& refs, bool immediate = false) {
+void deferred_release_raw_refs(const std::vector<ID3D12Resource*>& refs, bool immediate = false,
+                               uint64_t frame_override = 0ULL) {
     if (refs.empty()) return;
     if (immediate) {
         for (ID3D12Resource* r : refs) {
@@ -59,13 +60,16 @@ void deferred_release_raw_refs(const std::vector<ID3D12Resource*>& refs, bool im
         return;
     }
     auto& tracker = Dx12ResourceTracker::instance();
-    const uint64_t cur_frame = tracker.latest_frame();
+    const uint64_t cur_frame = (frame_override != 0ULL) ? frame_override : tracker.latest_frame();
     for (ID3D12Resource* r : refs) {
         if (r) {
             tracker.enqueue_deferred_native_release(r, cur_frame);
         }
     }
 }
+
+constexpr uint32_t kAuxFmtLoHasBufStride = 0x40000000u;
+constexpr uint32_t kAuxFmtLoIsBufferFlag = 0x80000000u;
 
 std::mutex g_raw_cache_mtx;
 std::unordered_map<uint64_t, CachedRawDescEntry> g_raw_desc_frame_cache;
@@ -406,7 +410,7 @@ GuestDescKind alloc_or_reuse_persist_tex_slot(Dx12DescriptorManager& dm,
             if (old_slot >= Dx12DescriptorManager::kPersistentSlotStart &&
                 dx12_slot70_is_persist_slot_valid(old_slot)) {
                 const uint64_t retire_fence = Dx12CommandExecutor::instance().pending_or_next_gpu_fence();
-                const uint64_t retire_frame = Dx12ResourceTracker::instance().latest_frame() + 3ULL;
+                const uint64_t retire_frame = Dx12ResourceTracker::instance().latest_frame() + 1ULL;
                 mark_persist_slot_evicted(old_slot);
                 g_deferred_null_slots.push_back(DeferredNullSlot{
                     old_slot, old_is_uav, retire_fence, retire_frame});
@@ -490,7 +494,7 @@ void dx12_slot70_begin_frame(uint64_t frame_id) {
         retire_raw_cache_refs_locked(retired_refs);
         g_failed_promote_frame_cache.clear();
     }
-    deferred_release_raw_refs(retired_refs);
+    deferred_release_raw_refs(retired_refs, false, frame_id);
 
     const uint64_t completed_fence = Dx12CommandExecutor::instance().completed_gpu_fence();
     const bool gpu_lost = (Dx12ContextManager::instance().device_lost_count() > 0u ||
@@ -524,13 +528,23 @@ void dx12_slot70_begin_frame(uint64_t frame_id) {
 }
 
 void dx12_slot70_on_upload_ring_wrap() {
-    g_raw_cache_epoch.fetch_add(1, std::memory_order_release);
-    std::vector<ID3D12Resource*> retired_refs;
+    bool erased_any = false;
     {
         std::lock_guard lk(g_raw_cache_mtx);
-        retire_raw_cache_refs_locked(retired_refs);
+        for (auto it = g_raw_desc_frame_cache.begin(); it != g_raw_desc_frame_cache.end(); ) {
+            // Only entries backed by Upload Ring slices (slot != 0 && res == nullptr) are invalidated
+            // by an upload ring wrap/reset; DEFAULT/AliasBuf entries keep their backing ID3D12Resource.
+            if (it->second.slot != 0u && it->second.res == nullptr) {
+                it = g_raw_desc_frame_cache.erase(it);
+                erased_any = true;
+            } else {
+                ++it;
+            }
+        }
+        if (erased_any) {
+            g_raw_cache_epoch.fetch_add(1, std::memory_order_release);
+        }
     }
-    deferred_release_raw_refs(retired_refs);
 }
 
 void dx12_slot70_on_dynamic_ring_wrap() {
@@ -668,6 +682,8 @@ void guest_create_srv(void* pRes,
     D3D12_SHADER_RESOURCE_VIEW_DESC desc_copy{};
     const D3D12_SHADER_RESOURCE_VIEW_DESC* valid_desc = nullptr;
     UINT swizzle = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    bool is_buf_view = false;
+    bool has_buf_stride = false;
     if (pDesc && com_is_mem_readable(pDesc, sizeof(*pDesc))) {
         desc_copy = *pDesc;
         valid_desc = &desc_copy;
@@ -678,11 +694,21 @@ void guest_create_srv(void* pRes,
             swizzle = desc_copy.Shader4ComponentMapping;
         }
         if (desc_copy.ViewDimension == D3D12_SRV_DIMENSION_BUFFER) {
+            is_buf_view = true;
+            const bool is_raw_buf =
+                (desc_copy.Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW) != 0u ||
+                (desc_copy.Buffer.StructureByteStride == 0u &&
+                 (fmt == static_cast<uint32_t>(DXGI_FORMAT_UNKNOWN) ||
+                  fmt == static_cast<uint32_t>(DXGI_FORMAT_R32_TYPELESS)));
             const uint32_t elem_bytes = (desc_copy.Buffer.StructureByteStride > 0u)
                 ? desc_copy.Buffer.StructureByteStride
                 : dxgi_format_elem_bytes(fmt);
-            if (desc_copy.Buffer.StructureByteStride > 0) {
+            if (desc_copy.Buffer.StructureByteStride > 0u) {
                 stride_or_w = desc_copy.Buffer.StructureByteStride;
+                has_buf_stride = true;
+            } else if (!is_raw_buf && elem_bytes > 0u && elem_bytes <= 0x3FFFu) {
+                stride_or_w = elem_bytes;
+                has_buf_stride = true;
             }
             if (d.gpu_va >= 0x10000ULL && elem_bytes > 0u &&
                 desc_copy.Buffer.FirstElement <= (UINT64_MAX - d.gpu_va) / static_cast<uint64_t>(elem_bytes)) {
@@ -690,7 +716,10 @@ void guest_create_srv(void* pRes,
             }
         }
     }
-    d.aux_stride_fmt = pack_aux_stride_fmt(pack_fmt_with_swizzle(fmt, swizzle), stride_or_w);
+    const uint32_t packed_fmt_lo = pack_fmt_with_swizzle(fmt, swizzle) |
+                                   (has_buf_stride ? kAuxFmtLoHasBufStride : 0u) |
+                                   (is_buf_view ? kAuxFmtLoIsBufferFlag : 0u);
+    d.aux_stride_fmt = pack_aux_stride_fmt(packed_fmt_lo, stride_or_w);
 
     d.heap_idx = 0u;
     uint64_t srv_base_va = 0ULL;
@@ -756,6 +785,8 @@ void guest_create_uav(void* pRes,
 
     D3D12_UNORDERED_ACCESS_VIEW_DESC desc_copy{};
     const D3D12_UNORDERED_ACCESS_VIEW_DESC* valid_desc = nullptr;
+    bool is_buf_view = false;
+    bool has_buf_stride = false;
     if (pDesc && com_is_mem_readable(pDesc, sizeof(*pDesc))) {
         desc_copy = *pDesc;
         valid_desc = &desc_copy;
@@ -763,11 +794,21 @@ void guest_create_uav(void* pRes,
             fmt = static_cast<uint32_t>(desc_copy.Format);
         }
         if (desc_copy.ViewDimension == D3D12_UAV_DIMENSION_BUFFER) {
+            is_buf_view = true;
+            const bool is_raw_buf =
+                (desc_copy.Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW) != 0u ||
+                (desc_copy.Buffer.StructureByteStride == 0u &&
+                 (fmt == static_cast<uint32_t>(DXGI_FORMAT_UNKNOWN) ||
+                  fmt == static_cast<uint32_t>(DXGI_FORMAT_R32_TYPELESS)));
             const uint32_t elem_bytes = (desc_copy.Buffer.StructureByteStride > 0u)
                 ? desc_copy.Buffer.StructureByteStride
                 : dxgi_format_elem_bytes(fmt);
-            if (desc_copy.Buffer.StructureByteStride > 0) {
+            if (desc_copy.Buffer.StructureByteStride > 0u) {
                 stride_or_w = desc_copy.Buffer.StructureByteStride;
+                has_buf_stride = true;
+            } else if (!is_raw_buf && elem_bytes > 0u && elem_bytes <= 0x3FFFu) {
+                stride_or_w = elem_bytes;
+                has_buf_stride = true;
             }
             if (d.gpu_va >= 0x10000ULL && elem_bytes > 0u &&
                 desc_copy.Buffer.FirstElement <= (UINT64_MAX - d.gpu_va) / static_cast<uint64_t>(elem_bytes)) {
@@ -775,7 +816,9 @@ void guest_create_uav(void* pRes,
             }
         }
     }
-    d.aux_stride_fmt = pack_aux_stride_fmt(fmt, stride_or_w);
+    d.aux_stride_fmt = pack_aux_stride_fmt(
+        fmt | (has_buf_stride ? kAuxFmtLoHasBufStride : 0u) | (is_buf_view ? kAuxFmtLoIsBufferFlag : 0u),
+        stride_or_w);
 
     d.heap_idx = 0u;
     uint64_t uav_base_va = 0ULL;
@@ -1430,7 +1473,9 @@ CachedRawDescEntry resolve_raw_desc32_cached(const uint32_t raw_dwords[8], bool 
         const GuestDescKind written = dm.write_srv(dyn_slot, native_res, srv_ptr);
         if (written == GuestDescKind::Null) {
             if (native_res) native_res->Release();
-            cache_store_raw(CachedRawDescEntry{});
+            if (allow_promote) {
+                cache_store_raw(CachedRawDescEntry{});
+            }
             if (record_invalid_stat) dm.record_invalid_guest_desc();
             return {};
         }
@@ -1653,6 +1698,10 @@ bool resolve_guest_desc32_inplace(uint32_t dwords[8], bool is_sampler,
         MendozaGuestDesc gd{};
         std::memcpy(&gd, dwords, sizeof(gd));
         if (!is_plausible_guest_va(gd.gpu_va)) return false;
+        const auto orig_kind = static_cast<GuestDescKind>(gd.magic_kind & 0xFu);
+        const bool want_uav = (orig_kind == GuestDescKind::Uav || orig_kind == GuestDescKind::ImgUav);
+        // Skip UAV resolution in speculative bindless scans (s23) that neither promote nor collect UAV barrier VAs.
+        if (want_uav && (!allow_promote || !out_uav_vas)) return false;
 
         const uint64_t lazy_hash = fnv1a_64_dwords(dwords, 8u) ^ 0x40ULL;
         {
@@ -1713,11 +1762,15 @@ bool resolve_guest_desc32_inplace(uint32_t dwords[8], bool is_sampler,
         };
 
         auto& dm = Dx12DescriptorManager::instance();
-        const auto orig_kind = static_cast<GuestDescKind>(gd.magic_kind & 0xFu);
-        const bool want_uav = (orig_kind == GuestDescKind::Uav || orig_kind == GuestDescKind::ImgUav);
         const uint32_t gd_packed_lo = static_cast<uint32_t>(gd.aux_stride_fmt & 0xFFFFFFFFULL);
+        const bool gd_is_buf_flag = (gd_packed_lo & kAuxFmtLoIsBufferFlag) != 0u;
         const uint32_t gd_saved_fmt = gd_packed_lo & 0xFFFFu;
         const uint32_t gd_packed_hi = static_cast<uint32_t>(gd.aux_stride_fmt >> 32);
+        const bool guest_wants_buf =
+            (orig_kind == GuestDescKind::Cbv || orig_kind == GuestDescKind::RawBuf) ||
+            gd_is_buf_flag ||
+            (orig_kind == GuestDescKind::Slot70 &&
+             (gd_saved_fmt == 0x1688u || ((gd_packed_hi >> 16) == 0u && gd_packed_hi > 0u)));
         auto compute_buf_stride_w3 = [&](uint64_t res_width) -> uint32_t {
             uint32_t stride = 0u;
             if (orig_kind == GuestDescKind::Slot70) {
@@ -1726,9 +1779,14 @@ bool resolve_guest_desc32_inplace(uint32_t dwords[8], bool is_sampler,
                     stride = gd_packed_hi;
                 }
             } else if (orig_kind == GuestDescKind::Srv || orig_kind == GuestDescKind::Uav) {
-                // guest_create_srv/uav: high32 = StructureByteStride if >0, else r->desc.Width (bytes).
-                if (gd_packed_hi > 0u && gd_packed_hi <= 0x3FFFu &&
-                    gd_packed_hi != static_cast<uint32_t>(res_width & 0xFFFFFFFFULL)) {
+                // guest_create_srv/uav: high32 = explicit stride (StructureByteStride or typed elem_bytes)
+                // when kAuxFmtLoHasBufStride is set; otherwise legacy r->desc.Width (bytes) for RAW views.
+                if ((gd_packed_lo & kAuxFmtLoHasBufStride) != 0u) {
+                    if (gd_packed_hi > 0u && gd_packed_hi <= 0x3FFFu) {
+                        stride = gd_packed_hi;
+                    }
+                } else if (gd_packed_hi > 0u && gd_packed_hi <= 0x3FFFu &&
+                           gd_packed_hi != static_cast<uint32_t>(res_width & 0xFFFFFFFFULL)) {
                     stride = gd_packed_hi;
                 }
             }
@@ -1773,6 +1831,13 @@ bool resolve_guest_desc32_inplace(uint32_t dwords[8], bool is_sampler,
                 }
             }
         }
+        if (native_res && guest_wants_buf &&
+            native_res->GetDesc().Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
+            native_res->Release();
+            native_res = nullptr;
+            off = 0;
+            resolved_base_va = 0;
+        }
         if (native_res) {
             const uint32_t dyn_slot = dm.alloc_dynamic_slot();
             GuestDescKind written = GuestDescKind::Null;
@@ -1810,11 +1875,9 @@ bool resolve_guest_desc32_inplace(uint32_t dwords[8], bool is_sampler,
                     }
                     if (ok) {
                         written = want_uav ? GuestDescKind::Uav : GuestDescKind::RawBuf;
-                        if (want_uav && resolved_base_va != 0ULL) {
+                        if (want_uav && allow_promote && out_uav_vas && resolved_base_va != 0ULL) {
                             Dx12ResourceTracker::instance().mark_gpu_written(resolved_base_va);
-                            if (out_uav_vas) {
-                                out_uav_vas->push_back(resolved_base_va);
-                            }
+                            out_uav_vas->push_back(resolved_base_va);
                         }
                     }
                     if (written != GuestDescKind::Null) {
@@ -1842,7 +1905,7 @@ bool resolve_guest_desc32_inplace(uint32_t dwords[8], bool is_sampler,
                     } else {
                         const uint32_t packed_lo = static_cast<uint32_t>(gd.aux_stride_fmt & 0xFFFFFFFFULL);
                         const uint32_t saved_fmt = packed_lo & 0xFFFFu;
-                        const uint32_t saved_swz = (packed_lo >> 16) & 0xFFFFu;
+                        const uint32_t saved_swz = (packed_lo >> 16) & 0x1FFFu;
                         const bool has_saved_fmt = (saved_fmt != 0u && saved_fmt != 0x1688u);
                         const bool has_custom_swz = is_valid_d3d12_shader4_mapping(saved_swz) &&
                             saved_swz != D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
@@ -1892,7 +1955,7 @@ bool resolve_guest_desc32_inplace(uint32_t dwords[8], bool is_sampler,
                 return true;
             }
             if (native_res) native_res->Release();
-            if (dyn_slot != 0u) {
+            if (dyn_slot != 0u && allow_promote) {
                 cache_store_lazy(CachedRawDescEntry{});
             }
             return false;
@@ -1946,7 +2009,7 @@ bool resolve_guest_desc32_inplace(uint32_t dwords[8], bool is_sampler,
             }
             if (allow_promote) {
                 auto& mem = Dx12MemoryManager::instance();
-                const uint32_t hint_sz = gd_packed_hi;
+                const uint32_t hint_sz = ((gd_packed_lo & kAuxFmtLoHasBufStride) != 0u) ? 0u : gd_packed_hi;
                 const size_t want_sz = (orig_kind != GuestDescKind::Cbv && hint_sz < 16u)
                     ? 65536u
                     : ((hint_sz >= 16u && hint_sz <= 65536u) ? hint_sz : ((hint_sz > 65536u) ? 65536u : 4096u));

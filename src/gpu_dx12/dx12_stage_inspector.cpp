@@ -4,6 +4,7 @@
 
 #include "dx12_stage_inspector.h"
 
+#include "dx12_cmdlist_draw.h"
 #include "dx12_context.h"
 #include "dx12_resource_tracker.h"
 #include "dx12_swapchain.h"
@@ -865,12 +866,20 @@ void Dx12StageInspector::arm_probe_for_frame(uint64_t frame) {
 
 void Dx12StageInspector::retire_deferred_releases_locked(uint64_t frame) {
     if (deferred_releases_.empty()) return;
+    const uint64_t completed_fence = Dx12CommandExecutor::instance().completed_gpu_fence();
+    const bool gpu_lost = (Dx12ContextManager::instance().device_lost_count() > 0u ||
+                           completed_fence == UINT64_MAX);
+    if (gpu_lost) return;
     size_t write_idx = 0;
     for (size_t i = 0; i < deferred_releases_.size(); ++i) {
-        if (frame >= deferred_releases_[i].retire_frame) {
-            if (deferred_releases_[i].res) deferred_releases_[i].res->Release();
+        const auto& d = deferred_releases_[i];
+        const bool ready = (d.retire_fence != 0ULL)
+            ? (frame >= d.retire_frame && completed_fence >= d.retire_fence)
+            : (frame >= d.retire_frame);
+        if (ready) {
+            if (d.res) d.res->Release();
         } else {
-            deferred_releases_[write_idx++] = deferred_releases_[i];
+            deferred_releases_[write_idx++] = d;
         }
     }
     deferred_releases_.resize(write_idx);
@@ -1134,7 +1143,8 @@ bool Dx12StageInspector::ensure_stage_texture_locked(StageSlot slot, uint32_t w,
 
     // Defer release of old texture so in-flight GPU work referencing it completes cleanly.
     if (st.tex) {
-        deferred_releases_.push_back({st.tex, current_frame_ + 4u});
+        const uint64_t retire_fence = Dx12CommandExecutor::instance().pending_or_next_gpu_fence();
+        deferred_releases_.push_back({st.tex, current_frame_ + 4u, retire_fence});
         st.tex = nullptr;
     }
 
@@ -1212,7 +1222,8 @@ bool Dx12StageInspector::copy_into_stage_locked(ID3D12GraphicsCommandList* cmd, 
 
     // Keep source resource alive while the batch command list executes on GPU.
     src_res->AddRef();
-    deferred_releases_.push_back({src_res, current_frame_ + 4u});
+    const uint64_t retire_fence = Dx12CommandExecutor::instance().pending_or_next_gpu_fence();
+    deferred_releases_.push_back({src_res, current_frame_ + 4u, retire_fence});
 
     // Strict barrier discipline: prev -> COPY_SOURCE -> prev; dst: PSR -> COPY_DEST -> PSR.
     emit_barrier_all(cmd, src_res, prev_state, D3D12_RESOURCE_STATE_COPY_SOURCE);

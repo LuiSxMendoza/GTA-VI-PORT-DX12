@@ -32,7 +32,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
-#include <fstream>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -4078,6 +4077,7 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
 
     constexpr uint32_t kMaxOpsPerSubBatch = 1024u;
     constexpr uint32_t kMaxDynSlotsPerSubBatch = 16384u;
+    constexpr uint64_t kMaxUploadBytesPerSubBatch = 48ULL * 1024ULL * 1024ULL;
     uint32_t sub_batch_start_ops = 0u;
     uint32_t sub_batches_submitted = 0u;
 
@@ -4140,7 +4140,9 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
                 const HRESULT sig_hr = ctx.direct_queue->Signal(fence_, fv);
                 const HRESULT post_sig_hr = ctx.device->GetDeviceRemovedReason();
                 last_submitted_fence_.store(fv, std::memory_order_release);
-                cmd_list_recording_.store(false, std::memory_order_release);
+                if (is_final) {
+                    cmd_list_recording_.store(false, std::memory_order_release);
+                }
                 desc_mgr.commit_dynamic_span(fv);
                 if (FAILED(sig_hr) &&
                     (sig_hr == DXGI_ERROR_DEVICE_REMOVED || sig_hr == DXGI_ERROR_DEVICE_RESET)) {
@@ -4261,6 +4263,7 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
             return false;
         }
         cmd_list_recording_.store(true, std::memory_order_release);
+        mem_mgr.recycle_completed_uploads();
         desc_mgr.recycle_completed_dynamic(completed_gpu_fence());
         desc_mgr.bind_global_heaps(cmd_list_);
         rtv_cursor_ = slot * kRtvSlotsPerInFlight;
@@ -4295,7 +4298,8 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
 
     for (size_t op_idx = 0; op_idx < batch.size(); ++op_idx) {
         if ((executed_ops - sub_batch_start_ops) >= kMaxOpsPerSubBatch ||
-            desc_mgr.dynamic_open_count() >= kMaxDynSlotsPerSubBatch) {
+            desc_mgr.dynamic_open_count() >= kMaxDynSlotsPerSubBatch ||
+            mem_mgr.upload_unflushed_bytes() >= kMaxUploadBytesPerSubBatch) {
             if (!flush_sub_batch(/*is_final=*/false)) {
                 finish_ops_timer();
                 if (rpg_submit && sub_batches_submitted > 0u) Dx12RenderPassGraph::instance().on_submit_end();
@@ -5682,6 +5686,7 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
             D3D12_GPU_VIRTUAL_ADDRESS exec_cs_srv = dummy_va;
             D3D12_GPU_VIRTUAL_ADDRESS exec_gfx_cbvs[4]{dummy_va, dummy_va, dummy_va, dummy_va};
             D3D12_GPU_VIRTUAL_ADDRESS exec_gfx_srv = dummy_va;
+            uint32_t exec_gfx_consts[32]{};
 
             if (ik == IndirectExecKind::Dispatch) {
                 transition_stale_rts_to_srv(nullptr, 0);
@@ -5871,6 +5876,7 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
                 D3D12_GPU_VIRTUAL_ADDRESS cbv_vas[4]{dummy_va, dummy_va, dummy_va, dummy_va};
                 D3D12_GPU_VIRTUAL_ADDRESS root_srv_va = dummy_va;
                 resolve_op_roots(op, resolved_consts, cbv_vas, root_srv_va);
+                std::memcpy(exec_gfx_consts, resolved_consts, sizeof(exec_gfx_consts));
                 for (int ci = 0; ci < 4; ++ci) exec_gfx_cbvs[ci] = cbv_vas[ci];
                 exec_gfx_srv = root_srv_va;
 

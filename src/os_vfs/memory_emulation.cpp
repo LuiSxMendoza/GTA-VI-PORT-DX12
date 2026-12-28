@@ -1405,6 +1405,27 @@ GuestMemoryBreakdown get_guest_memory_breakdown() noexcept {
     return b;
 }
 
+uint64_t trim_phys_canon_working_set() noexcept {
+    uint8_t* base = nullptr;
+    uint64_t span = 0ULL;
+    {
+        PhysLockGuard lock;
+        if (!g_phys_canon_base || g_pfn_bump == 0) return 0ULL;
+        base = g_phys_canon_base;
+        span = static_cast<uint64_t>(g_pfn_bump) * kPhysPageSize;
+    }
+    constexpr uint64_t kChunkBytes = 64ULL * 1024ULL * 1024ULL;
+    uint64_t off = 0ULL;
+    while (off < span) {
+        const SIZE_T len = static_cast<SIZE_T>((std::min<uint64_t>)(kChunkBytes, span - off));
+        // Documented Windows behavior: VirtualUnlock on unlocked pages removes them from
+        // the process working set without discarding backing data.
+        VirtualUnlock(base + off, len);
+        off += len;
+    }
+    return span;
+}
+
 uintptr_t resolve_gpu_alias_readable_va(uintptr_t va) {
     const uintptr_t gpu_base = g_phys_alias_gpu_base.load(std::memory_order_acquire);
     const size_t    sz       = g_phys_alias_size.load(std::memory_order_acquire);

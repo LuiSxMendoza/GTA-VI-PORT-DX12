@@ -1,4 +1,4 @@
-# Estado del Proyecto — Mendoza | GTA VI (`v0.13-dx12` — FASE 11 Entregada para Auditoria, `src/shader_dxil/` Congelado)
+# Estado del Proyecto - Mendoza | GTA VI (`v0.13-dx12` - FASES 12-14 Aprobadas y Consolidadas, `#44`, `MS=0x4D33000Du` `-O3`)
 
 ## Entorno y Especificaciones
 
@@ -7,9 +7,9 @@
 - RAM: 24 GB en host (cap emulador 16 384 MB).
 - Almacenamiento: SSD.
 - Stack: Windows 11 x64, C++20, DirectX 12 nativo + DXC (`dxc/dxcompiler.dll` + `dxc/dxil.dll 1.8.2505.32`), SDL3, ImGui DX12, build `RelWithDebInfo` (0 errores).
-- ABIs granulares: `MS=0x4D33000Cu`, `VS/PS/GS/CS=0x4D33000Bu`.
+- ABIs granulares: `MS=0x4D33000Du` (`-O3`), `VS/PS/GS/CS=0x4D33000Bu`.
 
-## Hito y Alcance Actual (`v0.13-dx12` — FASES 5-10 Consolidadas, `#40-#43` Cerrados, `src/shader_dxil/` 100% Congelado)
+## Hito y Alcance Actual (`v0.13-dx12` - FASES 1-14 Consolidadas, `#01-#44` Cerrados, 4/4 Compuertas PASS)
 
 - Fases 1-3 (`v0.12-dx12`, `97e5814`, `BLOQUEOS_SUPERADOS.md` #34-#36):
   - Guardado atomico, cierre ordenado y Watchdog Adaptativo.
@@ -57,7 +57,7 @@
   - `raw_get_file_attributes_w()` en sondeos centinela.
 
 - Traductor RDNA2 -> IR SSA -> HLSL SM 6.6 -> DXIL (`src/shader_dxil/`):
-  - `rdna2_decoder`, `rdna2_cfg`, `rdna2_ir`, `rdna2_pso_parser`, `hlsl_emitter`, `hlsl_emitter_mesh`, `isa_cache`, `dxil_compiler` (`MS=0x4D33000Cu`, `VS/PS/GS/CS=0x4D33000Bu`).
+  - `rdna2_decoder`, `rdna2_cfg`, `rdna2_ir`, `rdna2_pso_parser`, `hlsl_emitter`, `hlsl_emitter_mesh`, `isa_cache`, `dxil_compiler` (`MS=0x4D33000Du` con `-O3`, `VS/PS/GS/CS=0x4D33000Bu`).
   - `mendoza_dxil_microtest.exe` (`13/13 PASS`).
 
 - Compilacion de PSOs, Prelaunch y UI (`src/gpu_dx12/` + `tools/`):
@@ -70,19 +70,23 @@
   - Audio Windows Spatial + Opus (`xapu.dll`) + `chad.dll` + XMA2 (`AudioTelemetry` verificado).
   - `MendozaDStorageQueue` (`BCPack` rANS), `XGameSave` (`S_OK` en RAM) e `InputBridge` (`13/13` pasos + `--subtitles`).
 
+- FASE 11 (`v0.13-dx12`, checkpoint `742eb75`, `src/shader_dxil/` congelado):
+  - `FirstElement * elem_bytes` anti-overflow en `guest_create_srv`/`guest_create_uav`, propagacion acotada `bound_cbv_heap` -> `s23` (`<= 1024`, ops consumidoras, `allow_promote=false`), 2 pasadas `resolve_op_roots` + promocion `Dx12AliasBuf` + copia alineada 16 B para RAW SRV read-only `<= 64 KiB`.
+  - `ReportLiveDeviceObjects` visible en log con 0 fugas hijas, drenaje `latest_frame() + 1ULL` sin HOL en `dx12_slot70.cpp`, proteccion `emitted_copy_on_hit` / `dirty_gen` en `Dx12AliasBuf` y prueba A/B aislada `-O3` (`MSP=1016`, `CI=1016`, `CP=964` en `0d14aa984faba179`).
+
+- FASES 12-14 (`v0.13-dx12`, `BLOQUEOS_SUPERADOS.md` #44, auditadas al 100% en evidencia primaria, 4/4 compuertas PASS):
+  - `src/shader_dxil/dxil_compiler.{h,cpp}` (FASE 12, congelado en FASES 13-14): `kLifterAbiHashMs = 0x4D33000Du` con `-O3` forzado exclusivamente para `ms_6_6` (`VS/PS/GS/CS = 0x4D33000Bu` intacto), `654` MS `4d33000d` y `3 189` PSOs limpios en `cache/dx12_pipeline_library.bin` (`M5_4D33000C = 0`, `0` fallos).
+  - Estabilizacion `src/gpu_dx12/` + `src/os_vfs/`: offload asincrono `Load*Pipeline` con guarda `!is_bink_video_active()` y throttle de cold compile bajo `PrivRAM >= 15 500 MB || AvailPhys < 2 048 MB`; piso seguro `frame_id >= retire_frame && completed_fence >= retire_fence` con `retire_frame = cur_frame + 1` y `cmd_list_recording_` intacto en sub-lotes internos; `kMaxUploadBytesPerSubBatch = 48 MiB` + `recycle_completed_uploads()` + `dx12_slot70_on_upload_ring_wrap()` selectivo; recorte controlado de Working Set (`VirtualUnlock` sobre `g_phys_canon_base` y `library_map_view_` + valvula `EmptyWorkingSet` cuando `AvailPhys < 2 048 MB`) + telemetria `PROCESS_MEMORY_COUNTERS_EX2`; `guest_wants_buf` rechazando no-buffers y `kAuxFmtLoHasBufStride` (`0x40000000u`) propagando stride en buffers tipados (`S23[0x93]` -> `w3 = 0x80000004`); `retire_fence` en `Dx12StageInspector`; limpieza de `#include <fstream>` en `dx12_cmdlist_draw.cpp`.
+  - Retencion `.agent_bridge/`: purgados `145` `verify_frame_*.png` intermedios de `fase12_v013/` y `0` archivos `.bin`/`.dll`/`.dmp` dentro de `.agent_bridge/`.
+  - Binario unico limpio (`0` `[TEMP-DIAG-*]` en `src/` y `tools/`, `build-relwithdebinfo` `0` errores, `mendoza_dxil_microtest.exe` `13/13 PASS` + `4` fallbacks firmados `MICROTEST_RC=0`): `mendoza_gtavi.dll` (`4 004 864 B`), SHA-256 verificado antes y despues de las 3 corridas (`raiz == build-relwithdebinfo\bin\`): `CA08179662B9FD4D6C6CFD46098638FAE0664E45CA45368E772577CB1C2171B0`.
+  - Corrida A `gate2_clean` (`.agent_bridge/fase14_v013/gate2_clean/`, `253.88 s`, `frame=5016`): `OK 0x00000000`, `graceful/Goodbye`, `error_count=0`, `device_lost=0`, `invalid_desc=0`, `up(ov=0 stalls=0 wraps=142)`, `VRAM_app_max=4 151 MB` (`vram_total_peak=5 661.0 MB <= 7 054`), `PrivRAM_peak=15 950.4 MB <= 16 384`, `RSS_peak=13 404.8 MB` (`3 780-4 975 MB` post-trim), `AvailPhys=2 445-4 078 MB`, `Atomic write 411.5 MB ok=1 err=0`, `subtitle_check` (`frames_overlapped=1` verificado visualmente como falso positivo sobre FMV Bink2 Art Deco `verify_frame_005008.png`).
+  - Corrida B `gate2_stage_probe` (`.agent_bridge/fase14_v013/gate2_stage_probe/`, `221.48 s`, `frame=4969`, `w3d_f>=121`): `OK 0x00000000`, `graceful/Goodbye`, `error_count=0`, `device_lost=0`, `invalid_desc=0`, `up(ov=0 stalls=0 wraps=132)`, `VRAM_app_max=4 459 MB` (`vram_total_peak=6 003.0 MB <= 7 054`), `PrivRAM_peak=16 146.9 MB <= 16 384`, `RSS_peak=12 294.9 MB` (`<= 7 653 MB` post-trim), `AvailPhys_min=1 450 MB`, `stage_probe_f4837.json` (`depth writes=507 0.00%`, `gbuf0/1 writes=352 0.00%`, `scenecolor 2.40% nan=447`, `post0 0.00%`), `subtitle_check` (`present=true`, `frames_with_text=5`, `frames_overlapped=0`).
+  - Corrida C `gate1_debug` (`.agent_bridge/fase14_v013/gate1_debug/`, `201.43 s`, `frame=7512`): `OK 0x00000000`, `graceful/Goodbye`, `d3d12_debug_errors=0`, `runtime_warnings=0`, `ReportLiveDeviceObjects` `0` objetos hijos fugados (`Live ID3D12Device Refcount=3`), `device_lost=0`, `invalid_desc=0`, `VRAM_app_max=378 MB` (`vram_total_peak=1 801.0 MB`), `PrivRAM_peak=7 608.2 MB`, `RSS_peak=4 402.5 MB`, Bink2 4K `450/450` en `15.95 s` a `61.98 FPS` (`max=62.4 FPS`, `sk=0/0`), audio intacto (`pk=0.295..0.299`, `sa err=0`, `xapu enq=150 deq=150`), `verify_frame_007380.png` limpio.
+
 ## Bloqueos Activos (Resumen)
 
-- FASE 11 entregada por `OPENCODE` (pendiente de auditoria `ANTIGRAVITY`, base `ec1a13c`, `src/shader_dxil/` 100% congelado, 0 `[TEMP-DIAG-*]` en `src/`):
-  - Eje 1 (1.1-1.4) + Paso B en `src/gpu_dx12/`: `FirstElement * elem_bytes` anti-overflow en `guest_create_srv`/`guest_create_uav`, propagacion `bound_cbv_heap` -> `s23` acotada a `<= 1024` descriptores solo en ops consumidoras (`ExecuteIndirect DispatchMesh` o `out_consts[21] != 0`) en modo `allow_promote=false`, dos pasadas en `resolve_op_roots` + promocion coherente de `Dx12AliasBuf` + fallback Upload Ring 64 KiB, y copia alineada a 16 B para RAW SRV read-only `<= 64 KiB`.
-  - Eje 3 (3.1-3.3) completado: `ReportLiveDeviceObjects` antes de `UnregisterMessageCallback`/`safe_release(info_queue1)`, drenaje `latest_frame() + 1ULL` sin HOL blocking en `dx12_slot70.cpp`, y proteccion `emitted_copy_on_hit` / `dirty_gen` en `Dx12AliasBuf`.
-  - DLL limpia final verificada (`0` errores de build, paridad SHA-256 raiz == `build-relwithdebinfo\bin\`): `47E03AFCA37FB1CFA6A7A36221E1B9AA621C57E47B9146448D69EC899476E7CE` (4 000 256 B); `mendoza_dxil_microtest.exe` 13/13 PASS + 4 fallbacks firmados.
-  - Gate 2 limpio (`.agent_bridge/fase11_v013/gate2_clean/`, 181.62 s, `frame=5156`): `OK 0x00000000`, `graceful/Goodbye`, `device_lost=0`, `VRAM_total_peak=5 382.0 MB <= 7 054`, `PrivRAM_peak=15 839.4 MB <= 16 384` (`priv_over16050=0`), `RSS_peak=16 144.0 MB <= 16 384`, `up(ov=0 stalls=0 wraps=96)`, `dyn_peak=37 823`, `dyn_fence_waits=0`, `invalid_desc=0`, `alias_fail=0`, `Atomic write 445.6 MB ok=1 err=0`.
-  - Gate 1 `DEBUG=1` (`.agent_bridge/fase11_v013/gate1_debug/`, misma DLL, 197.44 s, `frame=8400`): `OK 0x00000000`, `graceful/Goodbye`, `fps=61.9` (`avg_fps_last5=61.98`), Bink2 4K `450/450` en 15.06 s (`sk=0/0`), audio intacto (`sa err=0`, `xapu enq=150 deq=150`), `0` `[D3D12-DEBUG][ERROR]`, `0` warnings en runtime, `ReportLiveDeviceObjects` visible en log con 0 objetos hijos fugados (`Live ID3D12Device ... Refcount: 3`).
+- P0 Geometria 3D en `depth/gbuf0/gbuf1 = 0.00%` (`CP > 0 -> PSI = 0`) + `scenecolor nan=447` (`2.40%` en `stage_probe_f4837.json`): causa raiz en autopsia binaria RDNA2/DXIL de `src/shader_dxil/` para descongelamiento unico en FASE 15.
 
-- P0 Geometria 3D (`MSP=0` en cache `-Od`): en FASE 11 la prueba A/B aislada `-O3` sobre `ms_6_6_0d14aa984faba179_4d33000c.dxil` (`.agent_bridge/fase11_v013/o3_ab/f11_probe_o3_v3.txt`) demostro `MSP=1016`, `CI=1016`, `CP=964` (`KEYDRAW[0] MSI=128 MSP=46`, `s17+0x40 route=alias eq_cpu=1`) frente a `MSP=0` en `-Od`. Cache `-Od` restaurada con SHA-256 exacto (`F03ED18B7900B7AE7C3DA59A91F50E9DC1BEBEE2787F4C2B17CE0760074BB0D9`); pendiente descongelar `src/shader_dxil/` en FASE 12.
+- P1 Picos transitorios de `deferred_native` (`2 764.1-2 854.0 MB` antes de drenar a `54.9-371.6 MB` en cambio de frame) y `AvailPhys_min = 1 450 MB` en `gate2_stage_probe` (con `device_lost=0`, `RSS <= 13 404.8 MB`, `PrivRAM <= 16 146.9 MB` y `up(ov=0 stalls=0)`).
 
-- P1 Vigilancia de `0x887A0005` y margen de memoria host: `device_lost=0` en Gate 2 y Gate 1 limpios de FASE 11; vigilar margen ajustado de `RSS` (`16 144.0 / 16 384 MB`) y `dyn_peak` (`37 823`) en corridas mas largas (`w3d_f > 150`) y al activar `-O3` en FASE 12.
-
-- P2 Higiene menor registrada en contra-auditoria FASE 11 para FASE 12: condicionar cacheo negativo de `write_srv` a `allow_promote` (`dx12_slot70.cpp:1426-1431, 1894-1896`), evitar `mark_gpu_written` especulativo en barrido `s23` (`dx12_slot70.cpp:1809-1816`), alinear `+ 1ULL` en `alloc_or_reuse_persist_tex_slot` (`dx12_slot70.cpp:409`), limpiar `bound_cbv_heap` en `cmd_reset`/`cmd_clear_state` y retirar includes sin uso (`<fstream>`, `<atomic>`).
-
-- P4 Diferidos: brillo/tonemap PS, persistencia opt-in de `XGameSave`, erradicacion raiz UAF `+0x1A4`, modularizacion de archivos `>950` lineas.
+- P4 Diferidos: brillo/tonemap PS, persistencia opt-in de `XGameSave`, erradicacion raiz UAF `+0x1A4`, modularizacion de archivos `>950` lineas, 2 lineas muertas `exec_gfx_consts` en `dx12_cmdlist_draw.cpp:5689,5879` y `shared_lock` en `dx12_pipeline_cache.cpp:83`.

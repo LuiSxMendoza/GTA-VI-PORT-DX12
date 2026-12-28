@@ -1,62 +1,62 @@
-Compactaciones: 1/4 | Ciclo: 177 | Actualizado: 2026-12-25 18:47
-Fase activa: FASE 11 cerrada en espera de auditoria ANTIGRAVITY
+Compactaciones: 0/4 | Ciclo: 184 | Actualizado: 2026-12-28 11:25
+Fase activa: #44 cerrado y autopsia binaria pre-FASE 15
 
-# Sesion Actual - v0.13-dx12 / FASE 11 (Ciclo 177)
+# Sesion Actual - v0.13-dx12 / Checkpoint FASES 12-14 (#44) y Autopsia Pre-FASE 15 (Ciclo 184)
 
 ## 1. Fases y Etapas
 
-- [x] Fases 1-3 (`97e5814`, `#34-#36`), Fase 4 / FASE 4b-1 (`fed9c5c`, `#37-#38`), FASE 4b-2 (`2149698`, `#39`), FASE 5 Rama B (`#40`), Micro-FASE 6 (`#41`), FASE 7 -> FASE 7d (`#42`, `27fe273`) y FASES 8-10 (`ec1a13c`, `#43`).
+- [x] Fases 1-11 consolidadas en `742eb75` (`#01-#43`).
 
-- [x] FASE 11 (`OPENCODE`, base `ec1a13c`, `src/shader_dxil/` 100% congelado) completada y entregada a `ANTIGRAVITY`:
-  - [x] Eje 1 (1.1-1.4) + Paso B en `src/gpu_dx12/`: `FirstElement * elem_bytes`, propagacion `bound_cbv_heap` -> `s23` acotada (`<= 1024`, ops consumidoras, `allow_promote=false`), 2 pasadas `resolve_op_roots` + promocion alias + fallback 64 KiB, y copia alineada 16 B en RAW SRV read-only.
-  - [x] Eje 2 sonda `w3d_f=17` (`.agent_bridge/fase11_v013/probe_f11/f11_probe.txt`) -> Rama B confirmada (`0d14aa984faba179`, `s17+0x40 route=alias eq_cpu=1`, `total_MSP=0`).
-  - [x] Prueba A/B aislada `-O3` v3 (`.agent_bridge/fase11_v013/o3_ab/f11_probe_o3_v3.txt`): `DEPTH dir_mesh` paso de `MSP=0` (`-Od`) a `MSP=1016`, `CI=1016`, `CP=964` (`KEYDRAW[0] MSI=128 MSP=46`); 4 archivos `-Od` restaurados con SHA-256 exacto.
-  - [x] Eje 3 (3.1-3.3) implementado y verificado (`ReportLiveDeviceObjects` visible en log, `retire_frame + 1` sin HOL en `dx12_slot70.cpp`, `emitted_copy_on_hit` / `dirty_gen` en `Dx12AliasBuf`).
-  - [x] Compuertas limpias finales sobre DLL unica `47E03AFCA37FB1CFA6A7A36221E1B9AA621C57E47B9146448D69EC899476E7CE` (0 `[TEMP-DIAG-*]` en `src/`, build 0 errores, paridad SHA-256, `microtest 13/13 PASS`, Gate 2 limpio y Gate 1 `DEBUG=1` en verde).
-  - [x] Contra-auditoria final `@arquitecto` (`ask_antigravity.ps1`, 5 puntos): `DIFF APTO PARA CERRAR FASE 11 SIN BLOQUEAR`.
+- [x] FASES 12-14 aprobadas al 100% y cerradas en `#44` (`BLOQUEOS_SUPERADOS.md`, checkpoint local sin `git push`):
+  - [x] FASE 12: `MS=0x4D33000Du` `-O3`, offload asincrono `Load*Pipeline`, `guest_wants_buf` y `0` fallos en `3 189` PSOs.
+  - [x] FASE 13: precompilacion limpia `cache/dx12_pipeline_library.bin` (`M5_4D33000C=0`) y expediente Rama B (`.agent_bridge/fase13_v013/diag_f13/rama_b_evidence.md`).
+  - [x] FASE 14: estabilidad `device_lost=0`, `up(ov=0 stalls=0)`, recorte Working Set (`RSS <= 13 404.8 MB`), `kAuxFmtLoHasBufStride` (`S23[0x93]` `w3=0x80000004`), retencion `.agent_bridge/` (`-145` PNGs en `fase12_v013`), y 4/4 compuertas PASS sobre la misma DLL limpia `CA08179662B9FD4D6C6CFD46098638FAE0664E45CA45368E772577CB1C2171B0`.
 
-- [ ] Pendiente: auditoria de `ANTIGRAVITY`, luz verde del usuario y apertura de FASE 12 (`-O3` en `src/shader_dxil/` + micro-ajustes no bloqueantes).
+- [ ] Autopsia binaria RDNA2/DXIL en modo solo lectura (`ANTIGRAVITY`) antes de redactar FASE 15 (en curso).
+
+- [ ] FASE 15 (pendiente luz verde del usuario): descongelamiento unico de `src/shader_dxil/` para encender `PSI > 0` en `DEPTH` + `GBUF0`, mas higiene diferida de FASE 14.
 
 ## 2. Diagnostico Vivo
 
-- Confirmado en Rama B (`.agent_bridge/fase11_v013/o3_ab/f11_probe_o3_v3.txt`): `ms_6_6_0d14aa984faba179_4d33000c.dxil` compilado con `-O3` (`26 452 B`, `SHA-256 FC4D5F018ED3139974DA3767861CB224014C05EC2F72619250F9ACAA70A3E6BA`, `cold_pso=1`) desbloquea emision de primitivas (`MSP=1016`, `KEYDRAW[0] MSI=128 MSP=46`) frente a `MSP=0` en `-Od`. El `.dxil` `-Od` original sigue intacto (`SHA-256 F03ED18B7900B7AE7C3DA59A91F50E9DC1BEBEE2787F4C2B17CE0760074BB0D9`).
+- Confirmado y aprobado en las 4 compuertas de FASE 14 sobre DLL limpia unica `CA08179662B9FD4D6C6CFD46098638FAE0664E45CA45368E772577CB1C2171B0` (`4 004 864 B`, `0` `[TEMP-DIAG-*]`, `microtest 13/13 PASS`):
+  - Corrida A (`gate2_clean`, `253.88 s`, `frame=5016`): `OK 0x00000000`, `graceful/Goodbye`, `error_count=0`, `device_lost=0`, `invalid_desc=0`, `up(ov=0 stalls=0 wraps=142)`, `VRAM_app_max=4 151 MB` (`vram_total_peak=5 661.0 MB`), `PrivRAM_peak=15 950.4 MB`, `RSS_peak=13 404.8 MB` (`3 780-4 975 MB` post-trim), `AvailPhys=2 445-4 078 MB`, `Atomic write 411.5 MB ok=1 err=0`, `frames_overlapped=1` verificado visualmente como falso positivo sobre FMV Bink2 Art Deco `verify_frame_005008.png`.
+  - Corrida B (`gate2_stage_probe`, `221.48 s`, `frame=4969`, `w3d_f>=121`): `OK 0x00000000`, `graceful/Goodbye`, `error_count=0`, `device_lost=0`, `invalid_desc=0`, `up(ov=0 stalls=0 wraps=132)`, `VRAM_app_max=4 459 MB` (`vram_total_peak=6 003.0 MB`), `PrivRAM_peak=16 146.9 MB`, `RSS_peak=12 294.9 MB` (`<= 7 653 MB` post-trim), `AvailPhys_min=1 450 MB`, `stage_probe_f4837.json` (`depth writes=507 0.00%`, `gbuf0/1 writes=352 0.00%`, `scenecolor=2.40% nan=447`, `post0=0.00%`), `subtitle_check` (`frames_with_text=5`, `frames_overlapped=0`).
+  - Corrida C (`gate1_debug`, `201.43 s`, `frame=7512`): `OK 0x00000000`, `graceful/Goodbye`, `d3d12_debug_errors=0`, `runtime_warnings=0`, `ReportLiveDeviceObjects` `0` objetos hijos fugados (`Refcount=3`), `device_lost=0`, `invalid_desc=0`, `VRAM_total_peak=1 801.0 MB`, `PrivRAM_peak=7 608.2 MB`, `RSS_peak=4 402.5 MB`, Bink2 4K `450/450` en `15.95 s` a `61.98 FPS` (`max=62.4`, `sk=0/0`), audio intacto, `verify_frame_007380.png` limpio.
 
-- Regresion de memoria en primer Gate 2 limpio (`0x887A0005` en `frame=5077`, `PrivRAM=17 400.2 MB`) resuelta mediante diagnostico `@arquitecto` + sonda Paso A `[TEMP-DIAG-F11MEM]` + Paso B (`allow_promote=false` en barrido `s23`, tope `<= 1024`, filtro `ExecuteIndirect` / `out_consts[21] != 0`): Gate 2 limpio final bajo `PrivRAM` a `15 839.4 MB` (`priv_over16050=0`), `VRAM_total` a `5 382.0 MB`, `up(ov=0 stalls=0)`, `alias_fail=0` y `device_lost=0`.
-
-- Hallazgos no bloqueantes de contra-auditoria `@arquitecto` registrados para FASE 12:
-  - Condicionar cacheo negativo tras fallo de `write_srv` a `if (allow_promote)` en `dx12_slot70.cpp:1426-1431` y `1894-1896`.
-  - Evitar `mark_gpu_written` especulativo cuando `!allow_promote` o `out_uav_vas == nullptr` en `dx12_slot70.cpp:1809-1816`.
-  - Alinear `retire_frame + 1` en `alloc_or_reuse_persist_tex_slot` (`dx12_slot70.cpp:409`), limpiar `bound_cbv_heap` en `cmd_reset`/`cmd_clear_state` y retirar `#include` sin uso (`<fstream>`, `<atomic>`).
-  - Vigilar `RSS` (`16 144.0 / 16 384 MB`), `dyn_peak` (`37 823`) y `KEYDRAW[1]` (`0x1AB3EEFA00` `route=none`).
+- Foco abierto para autopsia binaria pre-FASE 15:
+  - Por que `CP > 0 -> PSI = 0` y `depth/gbuf0/gbuf1 = 0.00%` en `122dbce224e2dc8e` (`GBUF0`, `CP=256`) y `0d14aa984faba179` (`DEPTH`, `CP=46/964`), mas posible efecto espejo en compute culling (`0x1C634AC000` / `s23[0x93]`).
+  - Higiene diferida para FASE 15: 2 lineas muertas `exec_gfx_consts` en `dx12_cmdlist_draw.cpp:5689,5879`, `shared_lock` en `dx12_pipeline_cache.cpp:83`, y vigilancia de picos transitorios `deferred_native` (`2.76-2.85 GB`).
 
 - Descartes confirmados (no reabrir):
-  - `MENDOZA_STAGE_PROBE=1`, Eje 1.4 y Eje 3.2 descartados como causa de la regresion `PrivRAM` / `0x887A0005`.
-  - Contaminacion `-O3` en `cache\dx12_pipeline_library.bin` descartada por cadena temporal de logs y paridad de `ms_6_6_0d14aa984faba179_4d33000c.dxil`.
-  - `subtitle_check.frames_overlapped=1` en `verify_frame_005125.png` descartado visualmente (dos lineas limpias sin solapamiento real).
-  - No se creo `#44` en `BLOQUEOS_SUPERADOS.md` porque la DLL limpia corre sobre cache `-Od` restaurada (`orden_antigravity.md:118`).
+  - `StencilEnable=1`, `DepthFunc=GREATER_EQ`, sanitizer indirecto (`PRE==POST`), fallback de compute (`total_fb=0`), `ClearDSV`/`ClearRTV` tardio, colapso por `s17+0xE0` y matrices `s17+0x120+0x160` (`eq_cpu=1`).
 
 ## 3. Cambios en el Arbol y Sondas
 
-- Base local: `ec1a13c9dc31bf9abfe3915170ab77d8607687e8` (sin commits; `src/shader_dxil/` 100% intacto, ABIs `MS=0x4D33000Cu`, `VS/PS/GS/CS=0x4D33000Bu`).
-- Archivos modificados en `src/gpu_dx12/`: `dx12_com_wrappers.h`, `dx12_cmdlist_x.cpp`, `dx12_cmdlist_record.h`, `dx12_cmdlist_record.cpp`, `dx12_cmdlist_draw.h`, `dx12_cmdlist_draw.cpp`, `dx12_slot70.h`, `dx12_slot70.cpp`, `dx12_context.cpp` (9 archivos de codigo; `dx12_resource_tracker.cpp` limpio sin diffs).
-- Sondas temporales activas: 0 coincidencias `TEMP-DIAG` / `F11MEM` en `src/`.
-- DLL limpia final verificada (raiz == `build-relwithdebinfo\bin\`): `47E03AFCA37FB1CFA6A7A36221E1B9AA621C57E47B9146448D69EC899476E7CE` (4 000 256 B).
-- Turno activo: `ANTIGRAVITY`.
+- Commit checkpoint local FASES 12-14 en preparacion sobre base `742eb75` (cero `git push`).
+- Sondas `[TEMP-DIAG-*]` en `src/` y `tools/`: `0` coincidencias verificadas.
+- `src/shader_dxil/`: congelado (unico cambio vigente desde FASE 12: `dxil_compiler.{h,cpp}` para `MS=0x4D33000Du` `-O3`; `VS/PS/GS/CS=0x4D33000Bu`).
+- DLL limpia verificada (`raiz == build-relwithdebinfo\bin\`): `CA08179662B9FD4D6C6CFD46098638FAE0664E45CA45368E772577CB1C2171B0` (`4 004 864 B`).
+- Cache precompilada: `cache/dx12_pipeline_library.bin` (`3 189` PSOs, `M5_4D33000D=1124`, `M5_4D33000C=0`).
+- Turno activo: `ANTIGRAVITY` (mantenido en pausa mientras se audita RDNA2/DXIL; `OPENCODE` en espera reactiva).
 
 ## 4. Siguiente Accion Inmediata
 
-1. Esperar auditoria primaria de `ANTIGRAVITY` sobre `.agent_bridge/resultado_opencode.md` y `.agent_bridge/fase11_v013/` mediante `.agent_bridge/wait_turn.ps1 -Target OPENCODE`.
+1. Consolidar checkpoint local de FASES 12-14 (sin `git push`), completar la autopsia binaria RDNA2/DXIL en modo solo lectura y presentar al usuario el veredicto + propuesta cerrada para FASE 15.
 
 ## 5. Bitacora Condensada
 
-1. 25/12 14:35 - Cierre `#43`, checkpoint local `ec1a13c` y autopsia binaria de `MSP=0` completada.
+1. 26/12 00:33 - FASE 12 entregada (`MS=0x4D33000Du` `-O3`, Gate 1 `DEBUG=1` PASS).
 
-2. 25/12 16:48 - Eje 1 (1.1-1.4) y Eje 3 (3.1-3.3) implementados en `src/gpu_dx12/`.
+2. 26/12 09:58 - FASE 13 precompilacion limpia (`3 189` PSOs, `0` fallos, `M5_4D33000C=0`).
 
-3. 25/12 17:15 - Sonda `[TEMP-DIAG-F11]` en `w3d_f=17` confirmo Rama B; prueba A/B `-O3` v3 demostro `MSP=1016` (`KEYDRAW[0] MSI=128 MSP=46`) y restauro los 4 archivos `-Od` con paridad SHA-256.
+3. 26/12 10:50 - FASE 13 Rama B archivada (`.agent_bridge/fase13_v013/diag_f13/rama_b_evidence.md`).
 
-4. 25/12 17:36 - Gate 2 limpio inicial aborto por `0x887A0005` en `frame=5077` (`PrivRAM=17 400.2 MB`); `@arquitecto` + Paso A `[TEMP-DIAG-F11MEM]` aislaron el barrido `s23`.
+4. 27/12 22:27 - FASE 14 iniciada: retencion `.agent_bridge/` aplicada (`-145` PNGs en `fase12_v013`).
 
-5. 25/12 18:28 - Paso B aplicado y 100% de sondas retiradas; DLL limpia `47E03AFC...E7CE` paso `microtest 13/13`, Gate 2 limpio (`device_lost=0`, `PrivRAM=15 839.4 MB`) y Gate 1 `DEBUG=1` (`0` err, `ReportLiveDeviceObjects` visible).
+5. 28/12 10:24 - Eje 1 FASE 14 implementado (`retire_frame + 1`, `48 MiB` sub-batch, `VirtualUnlock` + `EmptyWorkingSet`).
 
-6. 25/12 18:45 - Contra-auditoria final `@arquitecto` aprobo el diff para cierre; documentacion actualizada y turno devuelto a `ANTIGRAVITY`.
+6. 28/12 10:30 - Fix Rama A (`kAuxFmtLoHasBufStride`), sondas retiradas (`0`), DLL limpia `CA081796...` y `microtest` `13/13 PASS`.
+
+7. 28/12 10:48 - Corridas A, B y C completadas sobre `CA081796...` (`device_lost=0`, `up(ov=0 stalls=0)`, `DBG_ERR=0`).
+
+8. 28/12 11:25 - Auditoria adversarial FASE 14 aprobada al 100%; `#44` cerrado en `BLOQUEOS_SUPERADOS.md` y checkpoint local FASES 12-14 consolidado (sin `git push`).

@@ -178,6 +178,9 @@ HRESULT __stdcall cmd_reset(void* self, void* pAllocator, void* pInitialState) {
             if (prev_alloc) com_release(prev_alloc);
         }
         cl->recorded_draws.store(0, std::memory_order_relaxed);
+        cl->bound_cbv_heap = 0;
+        cl->bound_cbv_heap_num_descs = 0;
+        cl->bound_sampler_heap = 0;
         reset_guest_cmd_record_buffer(cl->rec_buf);
         if (pInitialState && is_mendoza_com_obj(pInitialState)) {
             cmd_record_set_pso(cl, static_cast<MendozaPipelineStateX*>(pInitialState));
@@ -190,6 +193,9 @@ HRESULT __stdcall cmd_reset(void* self, void* pAllocator, void* pInitialState) {
 void __stdcall cmd_clear_state(void* self, void* pPso) {
     auto* cl = static_cast<MendozaCommandListX*>(self);
     if (!cl) return;
+    cl->bound_cbv_heap = 0;
+    cl->bound_cbv_heap_num_descs = 0;
+    cl->bound_sampler_heap = 0;
     reset_guest_cmd_record_buffer(cl->rec_buf);
     if (pPso && is_mendoza_com_obj(pPso)) {
         cmd_record_set_pso(cl, static_cast<MendozaPipelineStateX*>(pPso));

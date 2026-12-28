@@ -79,6 +79,19 @@ using pso_shared::MeshPsoStream;
 
 } // namespace
 
+uint64_t Dx12PipelineManager::trim_pipeline_library_working_set() noexcept {
+    std::lock_guard lk(lib_mtx_);
+    if (!library_map_view_ || library_map_size_ == 0) return 0ULL;
+    constexpr size_t kChunkBytes = 64ULL * 1024ULL * 1024ULL;
+    size_t off = 0;
+    while (off < library_map_size_) {
+        const size_t len = (std::min)(kChunkBytes, library_map_size_ - off);
+        VirtualUnlock(const_cast<uint8_t*>(library_map_view_ + off), len);
+        off += len;
+    }
+    return static_cast<uint64_t>(library_map_size_);
+}
+
 void Dx12PipelineManager::unmap_pipeline_library_locked() {
     if (library_map_view_) {
         UnmapViewOfFile(library_map_view_);

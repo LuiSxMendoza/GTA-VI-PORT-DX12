@@ -116,4 +116,9 @@ struct GuestMemoryBreakdown {
 };
 GuestMemoryBreakdown get_guest_memory_breakdown() noexcept;
 
+/// Releases resident PTEs of the internal canonical physical view (`g_phys_canon_base`)
+/// from the process working set via VirtualUnlock without losing data or touching
+/// guest-mapped arenas. Returns bytes trimmed.
+uint64_t trim_phys_canon_working_set() noexcept;
+
 } // namespace mendoza::os
