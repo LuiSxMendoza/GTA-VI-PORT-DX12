@@ -413,6 +413,13 @@ MendozaRootSignatureX* create_mendoza_root_sig_x(MendozaDeviceX* dev, const void
                 if (vdesc) {
                     uint32_t num_params = 0;
                     uint32_t cursor = 0;
+                    if (vdesc->Version == D3D_ROOT_SIGNATURE_VERSION_1_1) {
+                        rs->flags = static_cast<uint32_t>(vdesc->Desc_1_1.Flags);
+                        rs->directly_indexed = (rs->flags & static_cast<uint32_t>(D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED)) != 0u;
+                    } else if (vdesc->Version == D3D_ROOT_SIGNATURE_VERSION_1_0) {
+                        rs->flags = static_cast<uint32_t>(vdesc->Desc_1_0.Flags);
+                        rs->directly_indexed = (rs->flags & static_cast<uint32_t>(D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED)) != 0u;
+                    }
                     if (vdesc->Version == D3D_ROOT_SIGNATURE_VERSION_1_1 && vdesc->Desc_1_1.pParameters) {
                         num_params = (std::min<uint32_t>)(vdesc->Desc_1_1.NumParameters, 64u);
                         rs->params.reserve(num_params);

@@ -1414,7 +1414,7 @@ bool decode_rdna2_shader(const XboxShaderStageInfo& stage_info, Rdna2DecodedProg
             const uint32_t s0   = w1 & 0x1FFu;
             const uint32_t s1   = (w1 >> 9) & 0x1FFu;
             const uint32_t s2   = (w1 >> 18) & 0x1FFu;
-            if (s0 == 255u || s1 == 255u || s2 == 255u) {
+            if ((inst.opcode != 864u && s0 == 255u) || s1 == 255u || s2 == 255u) {
                 inst.dword_count = 3;
             }
             if (inst.opcode < 256u || inst.opcode == 864u || inst.opcode == 386u) {
@@ -1422,12 +1422,24 @@ bool decode_rdna2_shader(const XboxShaderStageInfo& stage_info, Rdna2DecodedProg
             } else {
                 inst.dst = make_vgpr(vdst, out.max_vgpr);
             }
-            inst.src[0]    = decode_scalar_or_vgpr_9bit(s0, w2, out.max_sgpr, out.max_vgpr);
+            if (inst.opcode == 864u) {
+                inst.src[0] = make_vgpr(s0 & 0xFFu, out.max_vgpr);
+            } else {
+                inst.src[0] = decode_scalar_or_vgpr_9bit(s0, w2, out.max_sgpr, out.max_vgpr);
+            }
             inst.src[1]    = decode_scalar_or_vgpr_9bit(s1, w2, out.max_sgpr, out.max_vgpr);
             inst.src[2]    = decode_scalar_or_vgpr_9bit(s2, w2, out.max_sgpr, out.max_vgpr);
             inst.src_count = 3;
             inst.extra0    = (w0 >> 8) & 0xFFu;   // [2:0]=abs (or [6:0]=sdst for VOP3b), bit7=clamp
             inst.extra1    = (w1 >> 27) & 0x1Fu;  // [1:0]=omod, [4:2]=neg
+            if (inst.opcode == 296u || inst.opcode == 297u || inst.opcode == 298u ||
+                inst.opcode == 783u || inst.opcode == 784u || inst.opcode == 793u ||
+                inst.opcode == 365u || inst.opcode == 366u) {
+                const uint32_t sdst = inst.extra0 & 0x7Fu;
+                if (sdst < 106u && sdst > out.max_sgpr) {
+                    out.max_sgpr = sdst;
+                }
+            }
             if (const char* m = lookup_vop3(inst.opcode)) {
                 inst.mnemonic = m;
                 inst.known    = true;

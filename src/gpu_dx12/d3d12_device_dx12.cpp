@@ -60,17 +60,33 @@ static void shutdown_gpu_resources_impl(bool from_present) {
     Dx12RenderPassGraph::instance().shutdown();
     Dx12FrameDump::instance().shutdown();
     Dx12CommandExecutor::instance().shutdown();
+    const bool dev_lost = (Dx12ContextManager::instance().device_lost_count() > 0u);
+    if (!dev_lost) {
+        // Release DEFAULT/slab/ring GPU resources BEFORE PipelineLibrary::Serialize()
+        // so the temporary ~430 MB serialize buffer does not push PrivateUsage > 16384 MB.
+        Dx12DescriptorManager::instance().log_stats_summary("Shutdown");
+        Dx12CommandBridge::instance().shutdown();
+        Dx12DetilePipeline::instance().shutdown();
+        dx12_slot70_shutdown();
+        Dx12DescriptorManager::instance().shutdown();
+        Dx12ResourceTracker::instance().shutdown();
+        Dx12MemoryManager::instance().shutdown();
+    }
     Dx12PipelineManager::instance().shutdown();
     if (Dx12PipelineManager::instance().wants_fast_exit()) {
-        Dx12DescriptorManager::instance().log_stats_summary("FastExit");
+        if (dev_lost) {
+            Dx12DescriptorManager::instance().log_stats_summary("FastExit");
+        }
         return;
     }
-    Dx12CommandBridge::instance().shutdown();
-    Dx12DetilePipeline::instance().shutdown();
-    dx12_slot70_shutdown();
-    Dx12DescriptorManager::instance().shutdown();
-    Dx12ResourceTracker::instance().shutdown();
-    Dx12MemoryManager::instance().shutdown();
+    if (dev_lost) {
+        Dx12CommandBridge::instance().shutdown();
+        Dx12DetilePipeline::instance().shutdown();
+        dx12_slot70_shutdown();
+        Dx12DescriptorManager::instance().shutdown();
+        Dx12ResourceTracker::instance().shutdown();
+        Dx12MemoryManager::instance().shutdown();
+    }
 }
 
 void shutdown_gpu_resources() {

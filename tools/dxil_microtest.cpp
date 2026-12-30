@@ -420,6 +420,243 @@ int main() {
         }
     }
 
+    // 14. FASE 15: S_LSHL{1,2,3,4}_ADD_U32 (shift fijo + add + SCC overflow)
+    const std::vector<uint32_t> cs_lshl_add_isa = {
+        0x97040100u, // S_LSHL1_ADD_U32 s4, s0, s1
+        0x97850100u, // S_LSHL2_ADD_U32 s5, s0, s1
+        0x98060100u, // S_LSHL3_ADD_U32 s6, s0, s1
+        0x98870100u, // S_LSHL4_ADD_U32 s7, s0, s1
+        0xBF810000u, // S_ENDPGM
+    };
+    {
+        std::string hlsl_la;
+        bool la_ok = run_stage_test_hlsl("CS S_LSHL{1..4}_ADD_U32 (cs_6_6)", ShaderStage::Compute, cs_lshl_add_isa, hlsl_la);
+        const bool has_shifts = (hlsl_la.find("0x00000001u") != std::string::npos &&
+                                 hlsl_la.find("0x00000002u") != std::string::npos &&
+                                 hlsl_la.find("0x00000003u") != std::string::npos &&
+                                 hlsl_la.find("0x00000004u") != std::string::npos);
+        const bool has_ov_shifts = (hlsl_la.find("0x0000001Fu") != std::string::npos &&
+                                    hlsl_la.find("0x0000001Cu") != std::string::npos);
+        const bool has_add_scc = (hlsl_la.find(" + ") != std::string::npos &&
+                                  hlsl_la.find("_scc =") != std::string::npos &&
+                                  hlsl_la.find(" < ") != std::string::npos);
+        if (!la_ok || !has_shifts || !has_ov_shifts || !has_add_scc) {
+            std::fprintf(stderr, "[FAIL] CS S_LSHL{1..4}_ADD_U32 check failed (ok=%d sh=%d ov=%d add_scc=%d)\n",
+                         la_ok ? 1 : 0, has_shifts ? 1 : 0, has_ov_shifts ? 1 : 0, has_add_scc ? 1 : 0);
+            ok = false;
+        }
+    }
+
+    // 15. FASE 15: S_LSHL_B64, S_LSHR_B64 (con aliasing dst==src0), S_ASHR_I64
+    const std::vector<uint32_t> cs_shift64_isa = {
+        0x8F8A8402u, // S_LSHL_B64 s[10:11], s[2:3], 4
+        0x908C980Cu, // S_LSHR_B64 s[12:13], s[12:13], 24
+        0x918EA404u, // S_ASHR_I64 s[14:15], s[4:5], 36
+        0xBF810000u, // S_ENDPGM
+    };
+    {
+        std::string hlsl_s64;
+        bool s64_ok = run_stage_test_hlsl("CS S_LSHL/LSHR/ASHR_64 (cs_6_6)", ShaderStage::Compute, cs_shift64_isa, hlsl_s64);
+        const bool writes_pairs = (hlsl_s64.find("s[10] =") != std::string::npos &&
+                                   hlsl_s64.find("s[11] =") != std::string::npos &&
+                                   hlsl_s64.find("s[12] =") != std::string::npos &&
+                                   hlsl_s64.find("s[13] =") != std::string::npos &&
+                                   hlsl_s64.find("s[14] =") != std::string::npos &&
+                                   hlsl_s64.find("s[15] =") != std::string::npos);
+        const bool has_64_ops = (hlsl_s64.find("0x0000003Fu") != std::string::npos &&
+                                 hlsl_s64.find("asint(") != std::string::npos &&
+                                 hlsl_s64.find("_scc =") != std::string::npos);
+        if (!s64_ok || !writes_pairs || !has_64_ops) {
+            std::fprintf(stderr, "[FAIL] CS S_LSHL/LSHR/ASHR_64 check failed (ok=%d pairs=%d ops=%d)\n",
+                         s64_ok ? 1 : 0, writes_pairs ? 1 : 0, has_64_ops ? 1 : 0);
+            ok = false;
+        }
+    }
+
+    // 16. FASE 15: S_ADD_U32 + S_ADDC_U32 y S_SUB_U32 + S_SUBB_U32 (carry/borrow real en _scc)
+    const std::vector<uint32_t> cs_saddc_isa = {
+        0x80040100u, // S_ADD_U32 s4, s0, s1
+        0x82050302u, // S_ADDC_U32 s5, s2, s3
+        0x80860100u, // S_SUB_U32 s6, s0, s1
+        0x82870302u, // S_SUBB_U32 s7, s2, s3
+        0xBF810000u, // S_ENDPGM
+    };
+    {
+        std::string hlsl_sc;
+        bool sc_ok = run_stage_test_hlsl("CS S_ADD/ADDC + S_SUB/SUBB (cs_6_6)", ShaderStage::Compute, cs_saddc_isa, hlsl_sc);
+        const bool has_scc_read = (hlsl_sc.find("= _scc;") != std::string::npos);
+        const bool has_scc_write = (hlsl_sc.find("_scc =") != std::string::npos);
+        const bool has_lt = (hlsl_sc.find(" < ") != std::string::npos);
+        if (!sc_ok || !has_scc_read || !has_scc_write || !has_lt) {
+            std::fprintf(stderr, "[FAIL] CS S_ADD/ADDC/SUB/SUBB check failed (ok=%d rd=%d wr=%d lt=%d)\n",
+                         sc_ok ? 1 : 0, has_scc_read ? 1 : 0, has_scc_write ? 1 : 0, has_lt ? 1 : 0);
+            ok = false;
+        }
+    }
+
+    // 17. FASE 15: V_ADD_CO_U32, V_SUB_CO_U32, V_ADD_CO_CI_U32 (e32 + e64 real D5283002 00BA0480)
+    const std::vector<uint32_t> cs_vco_isa = {
+        0xD70F2E02u, 0x00020300u, // V_ADD_CO_U32 v2, s46, v0, v1
+        0xD7102F03u, 0x00020300u, // V_SUB_CO_U32 v3, s47, v0, v1
+        0x50080300u,              // V_ADD_CO_CI_U32_E32 v4, vcc, v0, v1, vcc
+        0xD5283002u, 0x00BA0480u, // V_ADD_CO_CI_U32_E64 v2, s48, 0, v2, s46 (real binary)
+        0xBF810000u,              // S_ENDPGM
+    };
+    {
+        std::string hlsl_vco;
+        bool vco_ok = run_stage_test_hlsl("CS V_ADD/SUB_CO + V_ADD_CO_CI e32/e64 (cs_6_6)", ShaderStage::Compute, cs_vco_isa, hlsl_vco);
+        const bool has_s46 = (hlsl_vco.find("s[46] =") != std::string::npos && hlsl_vco.find("= s[46];") != std::string::npos);
+        const bool has_s47 = (hlsl_vco.find("s[47] =") != std::string::npos);
+        const bool has_s48 = (hlsl_vco.find("s[48] =") != std::string::npos);
+        const bool has_vcc = (hlsl_vco.find("_vcc =") != std::string::npos && hlsl_vco.find("= _vcc;") != std::string::npos);
+        if (!vco_ok || !has_s46 || !has_s47 || !has_s48 || !has_vcc) {
+            std::fprintf(stderr, "[FAIL] CS V_ADD/SUB_CO check failed (ok=%d s46=%d s47=%d s48=%d vcc=%d)\n",
+                         vco_ok ? 1 : 0, has_s46 ? 1 : 0, has_s47 ? 1 : 0, has_s48 ? 1 : 0, has_vcc ? 1 : 0);
+            ok = false;
+        }
+    }
+
+    // 18. FASE 15: VOP3 OMOD (mul:2, mul:4, div:2 aplicado antes de saturate, incl. D54B0007 BC1E5E51)
+    const std::vector<uint32_t> cs_omod_isa = {
+        0xD54B0007u, 0xBC1E5E51u, // V_FMA_F32 v7, ... div:2 (real binary)
+        0xD5038008u, 0x08020300u, // V_ADD_F32_E64 v8, v0, v1 clamp mul:2
+        0xD5088009u, 0x10020300u, // V_MUL_F32_E64 v9, v0, v1 clamp mul:4
+        0xBF810000u,              // S_ENDPGM
+    };
+    {
+        std::string hlsl_om;
+        bool om_ok = run_stage_test_hlsl("CS VOP3 OMOD mul2/mul4/div2 + clamp (cs_6_6)", ShaderStage::Compute, cs_omod_isa, hlsl_om);
+        const size_t pos_half = hlsl_om.find("0x3F000000u");
+        const size_t pos_mul2 = hlsl_om.find("0x40000000u");
+        const size_t pos_mul4 = hlsl_om.find("0x40800000u");
+        const size_t pos_sat2 = (pos_mul2 != std::string::npos) ? hlsl_om.find("saturate(", pos_mul2) : std::string::npos;
+        const size_t pos_sat4 = (pos_mul4 != std::string::npos) ? hlsl_om.find("saturate(", pos_mul4) : std::string::npos;
+        if (!om_ok || pos_half == std::string::npos || pos_mul2 == std::string::npos || pos_mul4 == std::string::npos ||
+            pos_sat2 == std::string::npos || pos_sat4 == std::string::npos || !(pos_mul2 < pos_sat2 && pos_mul4 < pos_sat4)) {
+            std::fprintf(stderr, "[FAIL] CS VOP3 OMOD check failed (ok=%d half=%d mul2=%d mul4=%d sat2=%d sat4=%d)\n",
+                         om_ok ? 1 : 0, pos_half != std::string::npos ? 1 : 0, pos_mul2 != std::string::npos ? 1 : 0,
+                         pos_mul4 != std::string::npos ? 1 : 0, pos_sat2 != std::string::npos ? 1 : 0, pos_sat4 != std::string::npos ? 1 : 0);
+            ok = false;
+        }
+    }
+
+    // 19a. FASE 15: SGPR spilling via V_WRITELANE_B32/V_READLANE_B32 (lane 0 vs lane 32 + vcc_lo)
+    // Must remap pure spill VGPR v127 to distinct virtual SGPRs (no mod-32 WaveReadLaneAt collision).
+    const std::vector<uint32_t> cs_spill_isa = {
+        0xE0301040u, 0x80177E7Cu, // BUFFER_LOAD_DWORD v126, v124, s[92:95], 0 offen offset:64 (adjacent to spill v127)
+        0xD761007Fu, 0x00010050u, // V_WRITELANE_B32 v127, s80, 0
+        0xD761007Fu, 0x0001406Au, // V_WRITELANE_B32 v127, vcc_lo (106), 32 (enc 160)
+        0xD7600051u, 0x0001017Fu, // V_READLANE_B32  s81, v127, 0 (enc 128)
+        0xD760006Au, 0x0001417Fu, // V_READLANE_B32  vcc_lo (106), v127, 32 (enc 160)
+        0xBF810000u,              // S_ENDPGM
+    };
+    {
+        XboxShaderStageInfo info{};
+        info.stage = ShaderStage::Compute;
+        info.code_ptr = cs_spill_isa.data();
+        info.code_size = cs_spill_isa.size() * sizeof(uint32_t);
+        Rdna2DecodedProgram dec{};
+        const bool dec_ok = decode_rdna2_shader(info, dec) && dec.unknown_opcodes == 0u &&
+                            dec.instructions.size() >= 5u &&
+                            dec.instructions[3].src[0].kind == Rdna2Operand::Kind::VGPR &&
+                            dec.instructions[3].src[0].reg == 127u &&
+                            dec.instructions[3].dst.kind == Rdna2Operand::Kind::SGPR &&
+                            dec.instructions[3].dst.reg == 81u &&
+                            dec.instructions[4].dst.kind == Rdna2Operand::Kind::Special &&
+                            dec.instructions[4].dst.reg == 106u;
+        std::string hlsl_sp;
+        bool sp_ok = dec_ok && run_stage_test_hlsl("CS SGPR-spill V_WRITELANE/V_READLANE lane 0 vs 32 + vcc_lo (cs_6_6)", ShaderStage::Compute, cs_spill_isa, hlsl_sp);
+        const bool no_wave_op = (hlsl_sp.find("WaveReadLaneAt(") == std::string::npos &&
+                                 hlsl_sp.find("WaveGetLaneIndex()") == std::string::npos);
+        const bool has_vcc_restore = (hlsl_sp.find("_vcc =") != std::string::npos &&
+                                      hlsl_sp.find("s[81] =") != std::string::npos);
+        const bool has_two_slots = (hlsl_sp.find("s[100] =") != std::string::npos ||
+                                    hlsl_sp.find("s[101] =") != std::string::npos ||
+                                    hlsl_sp.find("s[102] =") != std::string::npos ||
+                                    hlsl_sp.find("s[103] =") != std::string::npos);
+        if (!sp_ok || !no_wave_op || !has_vcc_restore || !has_two_slots) {
+            std::fprintf(stderr, "[FAIL] CS SGPR-spill remap check failed (dec=%d ok=%d nowave=%d vcc=%d slots=%d)\n",
+                         dec_ok ? 1 : 0, sp_ok ? 1 : 0, no_wave_op ? 1 : 0, has_vcc_restore ? 1 : 0, has_two_slots ? 1 : 0);
+            ok = false;
+        }
+    }
+
+    // 19b. FASE 15: Non-spill V_READLANE_B32 (real D7600050 0001077F -> v127 written by V_MOV_B32)
+    // Must use clamped WaveReadLaneAt(..., min(WaveReadLaneFirst(...), WaveGetLaneCount() - 1u)).
+    const std::vector<uint32_t> cs_readlane_isa = {
+        0x7EFE0281u,              // V_MOV_B32_e32 v127, 1
+        0xD7600050u, 0x0001077Fu, // V_READLANE_B32 s80, v127, 3 (real binary)
+        0xBF810000u,              // S_ENDPGM
+    };
+    {
+        std::string hlsl_rl;
+        bool rl_ok = run_stage_test_hlsl("CS non-spill V_READLANE_B32 clamped (cs_6_6)", ShaderStage::Compute, cs_readlane_isa, hlsl_rl);
+        const bool has_rla = (hlsl_rl.find("WaveReadLaneAt(") != std::string::npos &&
+                              hlsl_rl.find("min(WaveReadLaneFirst(") != std::string::npos &&
+                              hlsl_rl.find("v[127]") != std::string::npos &&
+                              hlsl_rl.find("s[80] =") != std::string::npos);
+        const bool no_bar_exec = (hlsl_rl.find("GroupMemoryBarrierWithGroupSync") == std::string::npos &&
+                                  hlsl_rl.find("_exec;") == std::string::npos);
+        if (!rl_ok || !has_rla || !no_bar_exec) {
+            std::fprintf(stderr, "[FAIL] CS non-spill V_READLANE check failed (ok=%d rla=%d nobar=%d)\n",
+                         rl_ok ? 1 : 0, has_rla ? 1 : 0, no_bar_exec ? 1 : 0);
+            ok = false;
+        }
+    }
+
+    // 20. FASE 15: Mesh max_prims <= 128 (_out_tris[128], nunca [256]) y SetMeshOutputCounts condicionado a exports reales
+    {
+        const bool has_tris128 = (hlsl_ms128.find("_out_tris[128]") != std::string::npos &&
+                                  hlsl_ms128.find("_out_tris[256]") == std::string::npos);
+        const bool has_exp_guard = (hlsl_ms128.find("_g_ms_exp_vcnt") != std::string::npos &&
+                                    hlsl_ms128.find("_g_ms_exp_pcnt") != std::string::npos &&
+                                    hlsl_ms128.find("_g_ms_exp_vcnt >= 3u && _g_ms_exp_pcnt > 0u") != std::string::npos);
+        if (!has_tris128 || !has_exp_guard) {
+            std::fprintf(stderr, "[FAIL] MS max_prims<=128 / SetMeshOutputCounts export guard check failed (t128=%d guard=%d)\n",
+                         has_tris128 ? 1 : 0, has_exp_guard ? 1 : 0);
+            ok = false;
+        } else {
+            std::printf("[PASS] MS max_prims<=128 + export-gated SetMeshOutputCounts (ms_6_6)\n");
+        }
+    }
+
+    // 21. FASE 15: buffer_load_format_x ... idxen con extraccion 16-bit cuando _bstride == 2u
+    const std::vector<uint32_t> cs_buf16_isa = {
+        0xE0002000u, 0x80010500u, // BUFFER_LOAD_FORMAT_X v5, v0, s[4:7], 0 idxen
+        0xBF810000u,              // S_ENDPGM
+    };
+    {
+        std::string hlsl_b16;
+        bool b16_ok = run_stage_test_hlsl("CS BUFFER_LOAD_FORMAT_X idxen stride=2 (cs_6_6)", ShaderStage::Compute, cs_buf16_isa, hlsl_b16);
+        const bool has_b16 = (hlsl_b16.find("_bstride == 2u") != std::string::npos &&
+                              hlsl_b16.find("(_boff_eff & 2u) * 8u") != std::string::npos &&
+                              hlsl_b16.find("0xFFFFu") != std::string::npos);
+        if (!b16_ok || !has_b16) {
+            std::fprintf(stderr, "[FAIL] CS BUFFER_LOAD_FORMAT_X idxen 16-bit check failed (ok=%d b16=%d)\n",
+                         b16_ok ? 1 : 0, has_b16 ? 1 : 0);
+            ok = false;
+        }
+    }
+
+    // 22. FASE 15: image_load ... dim:SQ_RSRC_IMG_1D (real F0001700 000E3007) -> mendoza_img_load_1d sin leer v[vaddr+1]
+    const std::vector<uint32_t> cs_img1d_isa = {
+        0xF0001700u, 0x000E3007u, // IMAGE_LOAD v[48:50], v7, s[56:63] dmask:0x7 dim:SQ_RSRC_IMG_1D unorm
+        0xBF810000u,              // S_ENDPGM
+    };
+    {
+        std::string hlsl_i1d;
+        bool i1d_ok = run_stage_test_hlsl("CS IMAGE_LOAD SQ_RSRC_IMG_1D (cs_6_6)", ShaderStage::Compute, cs_img1d_isa, hlsl_i1d);
+        const bool has_1d = (hlsl_i1d.find("mendoza_img_load_1d(") != std::string::npos &&
+                             hlsl_i1d.find("Texture1D<float4>") != std::string::npos &&
+                             hlsl_i1d.find("kKindMaskImg1dSrv") != std::string::npos);
+        const bool no_v8_read = (hlsl_i1d.find("= v[8];") == std::string::npos);
+        if (!i1d_ok || !has_1d || !no_v8_read) {
+            std::fprintf(stderr, "[FAIL] CS IMAGE_LOAD 1D check failed (ok=%d has1d=%d no_v8=%d)\n",
+                         i1d_ok ? 1 : 0, has_1d ? 1 : 0, no_v8_read ? 1 : 0);
+            ok = false;
+        }
+    }
+
     // Also validate all 4 async fallback shaders compile and sign cleanly.
     std::vector<uint8_t> fb_vs, fb_ps, fb_cs, fb_ms;
     ok &= DxilTranslator::instance().get_fallback_stage(ShaderStage::Vertex,  fb_vs) && DxilCompiler::verify_signed_dxil(fb_vs);

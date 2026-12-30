@@ -693,9 +693,30 @@ bool readback_stage_texture(ID3D12Resource* tex, D3D12_RESOURCE_STATES cur_state
                 if (is_depth) {
                     if (std::fabs(r - clear_val[0]) > 1e-6f) ++non_clear;
                 } else {
-                    if (std::fabs(r - clear_val[0]) > 1e-4f ||
-                        std::fabs(g - clear_val[1]) > 1e-4f ||
-                        std::fabs(b - clear_val[2]) > 1e-4f) {
+                    float color_eps = 1e-4f;
+                    switch (decode_fmt) {
+                        case DXGI_FORMAT_R8G8B8A8_UNORM:
+                        case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+                        case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+                        case DXGI_FORMAT_B8G8R8A8_UNORM:
+                        case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+                        case DXGI_FORMAT_B8G8R8A8_TYPELESS:
+                        case DXGI_FORMAT_R8G8_UNORM:
+                        case DXGI_FORMAT_R8G8_TYPELESS:
+                        case DXGI_FORMAT_R8_UNORM:
+                        case DXGI_FORMAT_R8_TYPELESS:
+                            color_eps = (1.0f / 255.0f) + 1e-4f;
+                            break;
+                        case DXGI_FORMAT_R10G10B10A2_UNORM:
+                        case DXGI_FORMAT_R10G10B10A2_TYPELESS:
+                            color_eps = (1.0f / 1023.0f) + 1e-4f;
+                            break;
+                        default:
+                            break;
+                    }
+                    if (std::fabs(r - clear_val[0]) > color_eps ||
+                        std::fabs(g - clear_val[1]) > color_eps ||
+                        std::fabs(b - clear_val[2]) > color_eps) {
                         ++non_clear;
                     }
                 }
@@ -801,6 +822,11 @@ void Dx12StageInspector::shutdown() {
         if (d.res) d.res->Release();
     }
     deferred_releases_.clear();
+
+    for (auto& p : stage_tex_pool_) {
+        if (p.tex) p.tex->Release();
+    }
+    stage_tex_pool_.clear();
 
     for (auto& st : stages_) {
         safe_release(st.tex);
@@ -910,14 +936,14 @@ void Dx12StageInspector::on_frame_begin(uint64_t frame, uint32_t prev_dx12_draws
             spdlog::info("[StageInspector] Probe armado por MENDOZA_STAGE_PROBE_FRAME={}",
                          static_cast<unsigned long long>(frame));
         } else if (forced_probe_frame_ == 0 && !bink_active && prev_dx12_draws > 0 &&
-                   view_mode() != StageViewMode::Normal && frame >= 45u &&
-                   frame >= next_auto_probe_frame_) {
-            // Short DEBUG=1 Stage Inspector validation mode (without RenderPassGraph):
-            // when MENDOZA_FORCE_3D_VIS is active, wait for sustained 3D draws so we do
-            // not fire on the very first transition frame with all targets still at clear.
+                   frame >= 45u && frame >= next_auto_probe_frame_) {
+            // Auto-probe mode without RenderPassGraph: in Normal mode or MENDOZA_FORCE_3D_VIS,
+            // wait for sustained 3D draws so we do not fire on menus or the first transition frame.
             const char* rpg_env = std::getenv("MENDOZA_RENDERPASS_GRAPH");
             const bool rpg_on = rpg_env && (rpg_env[0] == '1' || rpg_env[0] == 't' || rpg_env[0] == 'T');
-            const bool force_3d_ready = (force_3d_vis_mode_ == StageViewMode::Normal) ||
+            const bool require_sustained_3d =
+                (force_3d_vis_mode_ != StageViewMode::Normal) || (view_mode() == StageViewMode::Normal);
+            const bool force_3d_ready = !require_sustained_3d ||
                                         (sustained_3d_frames_ >= 12u && prev_dx12_draws >= 500u);
             if (!rpg_on && force_3d_ready) {
                 probe_target_frame_.store(frame, std::memory_order_release);
@@ -1141,41 +1167,64 @@ bool Dx12StageInspector::ensure_stage_texture_locked(StageSlot slot, uint32_t w,
         return true;
     }
 
-    // Defer release of old texture so in-flight GPU work referencing it completes cleanly.
+    // Recycle current texture into a small bounded pool (max 8 entries) to avoid
+    // destroy/recreate VRAM thrashing when multiple RT sizes appear across passes.
+    constexpr size_t kMaxStageTexPool = 8u;
     if (st.tex) {
-        const uint64_t retire_fence = Dx12CommandExecutor::instance().pending_or_next_gpu_fence();
-        deferred_releases_.push_back({st.tex, current_frame_ + 4u, retire_fence});
+        stage_tex_pool_.push_back({st.tex, slot, st.width, st.height, st.tex_fmt, st.srv_fmt, current_frame_});
         st.tex = nullptr;
+        while (stage_tex_pool_.size() > kMaxStageTexPool) {
+            size_t victim = 0;
+            for (size_t pi = 1; pi < stage_tex_pool_.size(); ++pi) {
+                if (stage_tex_pool_[pi].last_frame < stage_tex_pool_[victim].last_frame) {
+                    victim = pi;
+                }
+            }
+            const uint64_t retire_fence = Dx12CommandExecutor::instance().pending_or_next_gpu_fence();
+            deferred_releases_.push_back({stage_tex_pool_[victim].tex, current_frame_ + 4u, retire_fence});
+            stage_tex_pool_.erase(stage_tex_pool_.begin() + static_cast<std::ptrdiff_t>(victim));
+        }
     }
-
-    D3D12_HEAP_PROPERTIES hp{};
-    hp.Type = D3D12_HEAP_TYPE_DEFAULT;
-    D3D12_RESOURCE_DESC rd{};
-    rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-    rd.Width = w;
-    rd.Height = h;
-    rd.DepthOrArraySize = 1;
-    rd.MipLevels = 1;
-    rd.Format = tex_fmt;
-    rd.SampleDesc.Count = 1;
-    rd.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
-    rd.Flags = D3D12_RESOURCE_FLAG_NONE;
 
     ID3D12Resource* new_tex = nullptr;
-    HRESULT hr = ctx.device->CreateCommittedResource(
-        &hp, D3D12_HEAP_FLAG_NONE, &rd,
-        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-        nullptr, IID_PPV_ARGS(&new_tex));
-    if (FAILED(hr) || !new_tex) {
-        spdlog::warn("[StageInspector] CreateCommittedResource({} {}x{} fmt={}) fallo: 0x{:08X}",
-                     stage_slot_name(slot), w, h, static_cast<uint32_t>(tex_fmt),
-                     static_cast<uint32_t>(hr));
-        return false;
+    for (size_t pi = 0; pi < stage_tex_pool_.size(); ++pi) {
+        const auto& p = stage_tex_pool_[pi];
+        if (p.slot == slot && p.width == w && p.height == h && p.tex_fmt == tex_fmt && p.srv_fmt == srv_fmt) {
+            new_tex = p.tex;
+            stage_tex_pool_.erase(stage_tex_pool_.begin() + static_cast<std::ptrdiff_t>(pi));
+            break;
+        }
     }
 
-    wchar_t wname[64]{};
-    std::swprintf(wname, 64, L"Mendoza_StageInspect_%zu", idx);
-    new_tex->SetName(wname);
+    if (!new_tex) {
+        D3D12_HEAP_PROPERTIES hp{};
+        hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+        D3D12_RESOURCE_DESC rd{};
+        rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        rd.Width = w;
+        rd.Height = h;
+        rd.DepthOrArraySize = 1;
+        rd.MipLevels = 1;
+        rd.Format = tex_fmt;
+        rd.SampleDesc.Count = 1;
+        rd.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+        rd.Flags = D3D12_RESOURCE_FLAG_NONE;
+
+        HRESULT hr = ctx.device->CreateCommittedResource(
+            &hp, D3D12_HEAP_FLAG_NONE, &rd,
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+            nullptr, IID_PPV_ARGS(&new_tex));
+        if (FAILED(hr) || !new_tex) {
+            spdlog::warn("[StageInspector] CreateCommittedResource({} {}x{} fmt={}) fallo: 0x{:08X}",
+                         stage_slot_name(slot), w, h, static_cast<uint32_t>(tex_fmt),
+                         static_cast<uint32_t>(hr));
+            return false;
+        }
+
+        wchar_t wname[64]{};
+        std::swprintf(wname, 64, L"Mendoza_StageInspect_%zu", idx);
+        new_tex->SetName(wname);
+    }
 
     st.tex = new_tex;
     st.width = w;
@@ -1209,6 +1258,14 @@ bool Dx12StageInspector::copy_into_stage_locked(ID3D12GraphicsCommandList* cmd, 
     if (rd.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
         rd.SampleDesc.Count != 1 || rd.Width == 0 || rd.Height == 0 ||
         rd.Width > 4096 || rd.Height > 4096) {
+        return false;
+    }
+
+    StageTex& cur_st = stages_[static_cast<size_t>(slot)];
+    if (cur_st.tex && cur_st.has_content && cur_st.captured_frame == current_frame_ &&
+        cur_st.source_va != src_va &&
+        (static_cast<uint64_t>(cur_st.width) * cur_st.height) >
+            (static_cast<uint64_t>(rd.Width) * rd.Height)) {
         return false;
     }
 
@@ -1248,6 +1305,7 @@ bool Dx12StageInspector::copy_into_stage_locked(ID3D12GraphicsCommandList* cmd, 
 
     st.has_content = true;
     st.source_va = src_va;
+    st.captured_frame = current_frame_;
     std::memcpy(st.clear_val, cand.clear_val, sizeof(st.clear_val));
     st.writes = cand.total_writes;
     st.real_writes = cand.real_writes;
@@ -1777,7 +1835,7 @@ void Dx12StageInspector::run_probe_export(uint64_t frame, uint64_t present_va) {
     const char* rpg_env_end = std::getenv("MENDOZA_RENDERPASS_GRAPH");
     const bool rpg_on_end = rpg_env_end && (rpg_env_end[0] == '1' || rpg_env_end[0] == 't' || rpg_env_end[0] == 'T');
     const bool allow_auto_retry = (!any_non_clear && forced_probe_frame_ == 0 && !rpg_on_end &&
-                                   force_3d_vis_mode_ != StageViewMode::Normal &&
+                                   (force_3d_vis_mode_ != StageViewMode::Normal || view_mode() == StageViewMode::Normal) &&
                                    probe_auto_retries_ < 2u);
     if (allow_auto_retry) {
         ++probe_auto_retries_;
@@ -1788,6 +1846,22 @@ void Dx12StageInspector::run_probe_export(uint64_t frame, uint64_t present_va) {
                      static_cast<unsigned long long>(next_auto_probe_frame_));
     } else {
         probe_completed_.store(true, std::memory_order_release);
+        if (view_mode() == StageViewMode::Normal) {
+            // direct_queue was already drained above; release temporary probe textures immediately.
+            std::lock_guard lk(mtx_);
+            for (auto& d : deferred_releases_) {
+                if (d.res) d.res->Release();
+            }
+            deferred_releases_.clear();
+            for (auto& p : stage_tex_pool_) {
+                if (p.tex) p.tex->Release();
+            }
+            stage_tex_pool_.clear();
+            for (auto& st : stages_) {
+                safe_release(st.tex);
+                st = StageTex{};
+            }
+        }
     }
     spdlog::info("[StageInspector] PROBE DONE frame={} json={} depth(nz={:.2f}%,nan={}) gbuf0(nz={:.2f}%,nan={}) gbuf1(nz={:.2f}%,nan={}) scenecolor(nz={:.2f}%,nan={}) post0(nz={:.2f}%,nan={})",
                  static_cast<unsigned long long>(frame), json_path.string(),

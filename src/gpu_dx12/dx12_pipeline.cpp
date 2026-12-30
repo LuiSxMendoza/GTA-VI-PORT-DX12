@@ -1761,6 +1761,7 @@ void Dx12PipelineManager::worker_loop(uint32_t worker_idx) {
             constexpr uint32_t kColdLightWorkerIdx = 2u;
             auto cold_blocked_for = [&](uint64_t priv_mb, uint64_t avail_mb) -> bool {
                 const bool paused = (priv_mb > 14600u) || (avail_mb < 2048u);
+                cold_dxc_throttled_.store(paused, std::memory_order_relaxed);
                 const bool light_only = (priv_mb > 13600u);
                 return paused || (light_only && worker_idx != kColdLightWorkerIdx);
             };
@@ -3780,6 +3781,8 @@ PrecompileProgressSnapshot Dx12PipelineManager::precompile_progress() const {
     snap.active_hash          = active_compile_hash_.load(std::memory_order_relaxed);
     snap.active_stage         = active_compile_stage_.load(std::memory_order_relaxed);
     snap.isa_persisted_blobs  = mendoza::shader::IsaCache::instance().persisted_blobs_count();
+    snap.inflight_cold_jobs   = inflight_cold;
+    snap.cold_dxc_throttled   = (queued_cold > 0u) && cold_dxc_throttled_.load(std::memory_order_relaxed);
     return snap;
 }
 

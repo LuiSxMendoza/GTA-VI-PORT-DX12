@@ -177,18 +177,18 @@ public:
     [[nodiscard]] uint64_t completed_gpu_fence() const noexcept;
 
     /// Last fence value signaled on ctx.direct_queue by Dx12CommandExecutor.
-    [[nodiscard]] uint64_t last_submitted_gpu_fence() const noexcept {
-        return last_submitted_fence_.load(std::memory_order_acquire);
-    }
+    /// Out-of-line in dx12_cmdlist_draw.cpp to insulate external TUs from private layout.
+    [[nodiscard]] uint64_t last_submitted_gpu_fence() const noexcept;
 
     /// Safe retirement fence: if a command list is currently open/recording, returns
     /// last_submitted_gpu_fence() + 1 so deferred releases/slot frees wait for the
     /// in-progress submit; otherwise returns last_submitted_gpu_fence().
-    [[nodiscard]] uint64_t pending_or_next_gpu_fence() const noexcept {
-        const bool recording = cmd_list_recording_.load(std::memory_order_acquire);
-        const uint64_t submitted = last_submitted_fence_.load(std::memory_order_acquire);
-        return recording ? (submitted + 1ULL) : submitted;
-    }
+    /// Out-of-line in dx12_cmdlist_draw.cpp to insulate external TUs from private layout.
+    [[nodiscard]] uint64_t pending_or_next_gpu_fence() const noexcept;
+
+    /// True while a native command list is open/recording on ctx.direct_queue.
+    /// Out-of-line in dx12_cmdlist_draw.cpp to preserve ABI isolation.
+    [[nodiscard]] bool is_cmd_list_recording() const noexcept;
 
     /// Lock-free (independent of exec_mtx_) wait for a submitted GPU fence value.
     bool wait_for_gpu_fence(uint64_t target_value, uint32_t timeout_ms = 5000u);
@@ -225,7 +225,7 @@ private:
     Dx12CommandExecutor() = default;
     ~Dx12CommandExecutor() = default;
 
-    void wait_slot_locked(uint32_t slot);
+    bool wait_slot_locked(uint32_t slot);
     void report_device_removed_locked(const char* trigger, uint64_t completed_val, uint64_t target_val, HRESULT fallback_hr);
     void release_slot_refs_locked(uint32_t slot);
     void flush_dirty_sw4kbs_locked();
@@ -330,8 +330,21 @@ private:
         if (recent_ops_count_ < kRecentOpsCap) ++recent_ops_count_;
     }
 
+    struct SlotSubBatchMeta {
+        uint64_t fence_val    = 0;
+        uint64_t frame        = 0;
+        uint32_t first_op     = 0;
+        uint32_t last_op      = 0;
+        uint32_t sub_ops      = 0;
+        uint64_t last_pso     = 0;
+        uint8_t  last_op_kind = 0;
+        std::array<RecentExecOp, 4> tail_ops{};
+        size_t   tail_count   = 0;
+    };
+
     std::array<ID3D12CommandAllocator*, kSlotsInFlight> allocators_{};
     std::array<uint64_t, kSlotsInFlight>                slot_fences_{};
+    std::array<SlotSubBatchMeta, kSlotsInFlight>        slot_sub_meta_{};
     std::array<std::vector<ID3D12Resource*>, kSlotsInFlight> slot_refs_{};
     std::array<std::unordered_set<ID3D12Resource*>, kSlotsInFlight> slot_ref_sets_{};
 

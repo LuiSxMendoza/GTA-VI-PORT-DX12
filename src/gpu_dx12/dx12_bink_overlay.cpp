@@ -1704,11 +1704,20 @@ void Dx12BinkOverlay::maybe_write_watchdog_heartbeat(bool mode_a_active,
     const uint64_t completed_pso = pstats.pso_gfx_ready + pstats.pso_cs_ready + pstats.pso_mesh_ready;
     const uint64_t dev_lost = Dx12ContextManager::instance().device_lost_count();
 
+    const bool cold_paused_only =
+        !mode_a_active && snap.cold_dxc_throttled &&
+        snap.pending_dxil_jobs > 0u && snap.inflight_cold_jobs == 0u;
+    const uint64_t hb_pending_dxil = cold_paused_only ? 0ULL : snap.pending_dxil_jobs;
+    const uint64_t hb_pending_pso = cold_paused_only
+        ? (snap.pending_cache_jobs + snap.pending_variant_jobs)
+        : snap.pending_total;
+    const uint64_t hb_throttled_dxil = cold_paused_only ? snap.pending_dxil_jobs : 0ULL;
+
     char buf[512]{};
     const int len = std::snprintf(
         buf, sizeof(buf),
         "{\"pid\":%lu,\"ts_mono_ms\":%llu,\"mode_a_active\":%s,\"frame\":%llu,\"dx12_draws\":%u,"
-        "\"in_3d_world\":%s,\"pending_pso\":%llu,\"pending_dxil\":%llu,\"pending_var\":%llu,"
+        "\"in_3d_world\":%s,\"pending_pso\":%llu,\"pending_dxil\":%llu,\"throttled_dxil\":%llu,\"pending_var\":%llu,"
         "\"completed_pso\":%llu,\"completed_jobs\":%llu,\"dxil_ok\":%llu,\"device_lost\":%llu}\n",
         static_cast<unsigned long>(GetCurrentProcessId()),
         static_cast<unsigned long long>(now_ms),
@@ -1716,8 +1725,9 @@ void Dx12BinkOverlay::maybe_write_watchdog_heartbeat(bool mode_a_active,
         static_cast<unsigned long long>(present_frame),
         dx12_draws,
         in_3d_world ? "true" : "false",
-        static_cast<unsigned long long>(snap.pending_total),
-        static_cast<unsigned long long>(snap.pending_dxil_jobs),
+        static_cast<unsigned long long>(hb_pending_pso),
+        static_cast<unsigned long long>(hb_pending_dxil),
+        static_cast<unsigned long long>(hb_throttled_dxil),
         static_cast<unsigned long long>(snap.pending_variant_jobs),
         static_cast<unsigned long long>(completed_pso),
         static_cast<unsigned long long>(snap.completed_jobs),

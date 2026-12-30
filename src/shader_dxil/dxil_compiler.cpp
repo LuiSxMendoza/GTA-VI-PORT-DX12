@@ -429,9 +429,15 @@ bool DxilCompiler::compile(const DxilCompileRequest& req, DxilCompileResult& out
     const std::wstring w_entry = utf8_to_wide(req.entry_point.empty() ? "main" : req.entry_point);
     const std::wstring w_prof  = utf8_to_wide(req.target_profile);
 
-    const bool is_mesh_profile = (req.target_profile == "ms_6_6");
-    const bool use_o3 = req.offline_o3 || is_mesh_profile;
-    const bool use_od = !use_o3 && (req.is_mega_shader || req.hlsl_source.size() >= 48u * 1024u);
+    const bool is_mesh_profile    = (req.target_profile == "ms_6_6");
+    const bool is_compute_profile = (req.target_profile == "cs_6_6");
+    // Mega-CS (>= 384 KB HLSL, e.g. >= 8 KB..159 KB ISA -> 400 KB..7.8 MB HLSL) stay on -Od
+    // even under --o3 to prevent massive local-stack SASS bloat and GPU hangs while keeping
+    // small/medium CS (such as Compute Culling cs_884b5f1452b1f80e, 286 KB HLSL) on -O3.
+    const bool is_giant_compute   = is_compute_profile && (req.hlsl_source.size() >= 384u * 1024u);
+    const bool use_o3 = is_mesh_profile ||
+                        (!is_giant_compute && (req.offline_o3 || is_compute_profile));
+    const bool use_od = !use_o3 && (is_giant_compute || req.is_mega_shader || req.hlsl_source.size() >= 48u * 1024u);
     LPCWSTR args[] = {
         w_src.c_str(),
         L"-E", w_entry.c_str(),

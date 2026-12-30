@@ -27,6 +27,13 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 # ── Compiler flags ──────────────────────────────────────────────────────────
 if(MSVC)
+    # Ensure MSVC /showIncludes emits bytes in Windows OEM codepage (CP850) matching
+    # CMake's CP_OEMCP-encoded msvc_deps_prefix in Ninja rules.ninja (works under both
+    # CP850 and UTF-8 shells; ASCII English output is unaffected).
+    if(CMAKE_GENERATOR STREQUAL "Ninja" AND NOT CMAKE_CXX_COMPILER_LAUNCHER)
+        set(CMAKE_CXX_COMPILER_LAUNCHER "${CMAKE_CURRENT_SOURCE_DIR}/tools/cl_oemcp_launcher.cmd")
+    endif()
+
     # Common
     add_compile_options(/W4 /permissive- /Zc:__cplusplus /utf-8 /EHsc)
 

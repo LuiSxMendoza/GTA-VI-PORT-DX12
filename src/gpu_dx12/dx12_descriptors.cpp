@@ -875,7 +875,8 @@ GuestDescKind Dx12DescriptorManager::write_srv(uint32_t slot, ID3D12Resource* na
             ? GuestDescKind::RawBuf : GuestDescKind::Null;
     }
 
-    if ((rdesc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
+    if ((rdesc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE1D &&
+         rdesc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
          rdesc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE3D) ||
         rdesc.SampleDesc.Count > 1u) {
         write_null_srv_at(ctx.device, slot);
@@ -919,6 +920,28 @@ GuestDescKind Dx12DescriptorManager::write_srv(uint32_t slot, ID3D12Resource* na
     UINT most_detailed = 0u;
     UINT mip_levels = rdesc.MipLevels;
     FLOAT min_lod = 0.0f;
+    if (rdesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D) {
+        s.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE1D;
+        if (desc && desc->ViewDimension == D3D12_SRV_DIMENSION_TEXTURE1D) {
+            if (desc->Texture1D.MostDetailedMip < rdesc.MipLevels) {
+                most_detailed = desc->Texture1D.MostDetailedMip;
+            }
+            const UINT avail_mips = (rdesc.MipLevels > most_detailed) ? (rdesc.MipLevels - most_detailed) : 1u;
+            if (desc->Texture1D.MipLevels != 0u && desc->Texture1D.MipLevels != static_cast<UINT>(-1)) {
+                mip_levels = (std::min<UINT>)(desc->Texture1D.MipLevels, avail_mips);
+            } else {
+                mip_levels = avail_mips;
+            }
+            if (desc->Texture1D.ResourceMinLODClamp > 0.0f) {
+                min_lod = desc->Texture1D.ResourceMinLODClamp;
+            }
+        }
+        s.Texture1D.MostDetailedMip = most_detailed;
+        s.Texture1D.MipLevels = (std::max<UINT>)(mip_levels, 1u);
+        s.Texture1D.ResourceMinLODClamp = min_lod;
+        ctx.device->CreateShaderResourceView(native_res, &s, cbv_srv_uav_cpu(slot));
+        return GuestDescKind::Img1dSrv;
+    }
     if (rdesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D) {
         s.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
         if (desc && desc->ViewDimension == D3D12_SRV_DIMENSION_TEXTURE3D) {

@@ -1,4 +1,4 @@
-# Estado del Proyecto - Mendoza | GTA VI (`v0.13-dx12` - FASES 12-14 Aprobadas y Consolidadas, `#44`, `MS=0x4D33000Du` `-O3`)
+# Estado del Proyecto - Mendoza | GTA VI (`v0.13-dx12` - FASES 15-16 Consolidadas, `#01-#45` Cerrados, 4/4 Compuertas PASS, ABI `0x4D33000Fu`)
 
 ## Entorno y Especificaciones
 
@@ -7,9 +7,10 @@
 - RAM: 24 GB en host (cap emulador 16 384 MB).
 - Almacenamiento: SSD.
 - Stack: Windows 11 x64, C++20, DirectX 12 nativo + DXC (`dxc/dxcompiler.dll` + `dxc/dxil.dll 1.8.2505.32`), SDL3, ImGui DX12, build `RelWithDebInfo` (0 errores).
-- ABIs granulares: `MS=0x4D33000Du` (`-O3`), `VS/PS/GS/CS=0x4D33000Bu`.
+- ABI sincronizado activo: `0x4D33000Fu` (`VS/PS/GS/MS/CS`, sustituyendo los ABIs historicos `0x4D33000B`/`0x4D33000D` de fases previas; `MS` en `-O3`, `CS < 384 KB` HLSL en `-O3` incluyendo `cs_884b5f1452b1f80e`, `is_giant_compute >= 384 KB` HLSL en `-Od`).
+- Microtests vigentes: `mendoza_dxil_microtest.exe` `22/22 PASS` + 4 fallbacks firmados (sustituyendo el hito historico `13/13 PASS`).
 
-## Hito y Alcance Actual (`v0.13-dx12` - FASES 1-14 Consolidadas, `#01-#44` Cerrados, 4/4 Compuertas PASS)
+## Hito y Alcance Actual (`v0.13-dx12` - FASES 1-16 Consolidadas, `#01-#45` Cerrados, 4/4 Compuertas PASS)
 
 - Fases 1-3 (`v0.12-dx12`, `97e5814`, `BLOQUEOS_SUPERADOS.md` #34-#36):
   - Guardado atomico, cierre ordenado y Watchdog Adaptativo.
@@ -57,8 +58,11 @@
   - `raw_get_file_attributes_w()` en sondeos centinela.
 
 - Traductor RDNA2 -> IR SSA -> HLSL SM 6.6 -> DXIL (`src/shader_dxil/`):
-  - `rdna2_decoder`, `rdna2_cfg`, `rdna2_ir`, `rdna2_pso_parser`, `hlsl_emitter`, `hlsl_emitter_mesh`, `isa_cache`, `dxil_compiler` (`MS=0x4D33000Du` con `-O3`, `VS/PS/GS/CS=0x4D33000Bu`).
-  - `mendoza_dxil_microtest.exe` (`13/13 PASS`).
+  - `rdna2_decoder`, `rdna2_cfg`, `rdna2_ir`, `rdna2_pso_parser`, `hlsl_emitter`, `hlsl_emitter_mesh`, `isa_cache`, `dxil_compiler` (ABI sincronizado `0x4D33000Fu` en `VS/PS/GS/MS/CS`, `MS` en `-O3`, `CS < 384 KB` HLSL en `-O3`, `is_giant_compute >= 384 KB` en `-Od`).
+  - `mendoza_dxil_microtest.exe` (`22/22 PASS` + `4` fallbacks firmados).
+
+- Build Ninja y herramientas:
+  - `tools/cl_oemcp_launcher.cmd` en `CMAKE_CXX_COMPILER_LAUNCHER` (`MSVC` + `Ninja`) con `#deps 324..341` verificado bajo shells CP850 y UTF-8.
 
 - Compilacion de PSOs, Prelaunch y UI (`src/gpu_dx12/` + `tools/`):
   - `mendoza_shader_precompile.exe` (`--bake-pso` multi-hilo headless), `tools/Mendoza_GTAVI_Prelaunch.ps1`, `Jugar_Mendoza_GTAVI.bat`, `dx12_pso_shared.h`.
@@ -83,10 +87,19 @@
   - Corrida B `gate2_stage_probe` (`.agent_bridge/fase14_v013/gate2_stage_probe/`, `221.48 s`, `frame=4969`, `w3d_f>=121`): `OK 0x00000000`, `graceful/Goodbye`, `error_count=0`, `device_lost=0`, `invalid_desc=0`, `up(ov=0 stalls=0 wraps=132)`, `VRAM_app_max=4 459 MB` (`vram_total_peak=6 003.0 MB <= 7 054`), `PrivRAM_peak=16 146.9 MB <= 16 384`, `RSS_peak=12 294.9 MB` (`<= 7 653 MB` post-trim), `AvailPhys_min=1 450 MB`, `stage_probe_f4837.json` (`depth writes=507 0.00%`, `gbuf0/1 writes=352 0.00%`, `scenecolor 2.40% nan=447`, `post0 0.00%`), `subtitle_check` (`present=true`, `frames_with_text=5`, `frames_overlapped=0`).
   - Corrida C `gate1_debug` (`.agent_bridge/fase14_v013/gate1_debug/`, `201.43 s`, `frame=7512`): `OK 0x00000000`, `graceful/Goodbye`, `d3d12_debug_errors=0`, `runtime_warnings=0`, `ReportLiveDeviceObjects` `0` objetos hijos fugados (`Live ID3D12Device Refcount=3`), `device_lost=0`, `invalid_desc=0`, `VRAM_app_max=378 MB` (`vram_total_peak=1 801.0 MB`), `PrivRAM_peak=7 608.2 MB`, `RSS_peak=4 402.5 MB`, Bink2 4K `450/450` en `15.95 s` a `61.98 FPS` (`max=62.4 FPS`, `sk=0/0`), audio intacto (`pk=0.295..0.299`, `sa err=0`, `xapu enq=150 deq=150`), `verify_frame_007380.png` limpio.
 
+- FASES 15-16 (`v0.13-dx12`, `BLOQUEOS_SUPERADOS.md` #45, auditadas al 100% en evidencia primaria, 4/4 compuertas PASS):
+  - `src/shader_dxil/` + `tools/dxil_microtest.cpp`: corregidos `S_LSHL{1..4}_ADD_U32`, `S_LSHL_B64`/`S_LSHR_B64`/`S_ASHR_I64`, `S_ADD_U32`/`S_ADDC_U32`/`S_SUB_U32`/`S_SUBB_U32`, `V_ADD_CO_U32`/`V_SUB_CO_U32`/`V_ADD_CO_CI_U32`, `VOP3 OMOD`, `V_READLANE_B32`/`V_WRITELANE_B32` (remapeo SGPR spill con `mem_data_span` + clamp no-spill `WaveReadLaneFirst`), `Mesh` `max_prims <= 128` y `SetMeshOutputCounts` condicionado, `buffer_load_format_x` 16-bit stride 2, `SQ_RSRC_IMG_1D` (`Texture1D` + `kKindMaskImg1dSrv`) e `is_giant_compute >= 384u * 1024u` HLSL (`cs_884b5f1452b1f80e` en `-O3` puro `33 636 B` con `0` `@dx.nothing.a`, mega-CS en `-Od`). Cache `ABI 0x4D33000Fu` (`3 371` `.dxil`, `0` obsoletos) y `cache/dx12_pipeline_library.bin` (`449 893 252 B` / `429.05 MB`, `3 203` PSOs, `0` fallos).
+  - Build/ODR y `Dx12StageInspector`: `last_submitted_gpu_fence()`, `pending_or_next_gpu_fence()` e `is_cmd_list_recording()` fuera de linea en `dx12_cmdlist_draw.{h,cpp}`; fix permanente `#deps 324..403` en Ninja via `tools/cl_oemcp_launcher.cmd` + `CMakeLists.txt`; tolerancias UNORM 8-bit y `R10G10B10A2` (0 falso positivo `gbuf1`), `stage_tex_pool_` max 8, auto-probe en `StageViewMode::Normal` sin `MENDOZA_FORCE_3D_VIS=1` y liberacion inmediata post-probe.
+  - Compute Culling bindless (Grupo C) y estabilizacion en `src/gpu_dx12/`: `rs_directly_indexed`, `bound_cbv_heap` en compute, `bindless_sgpr = s[7]` y `tgid_base = s[8]` validados en GPU (`f16_probe.txt`: `cs_884b5f1452b1f80e` escribe datos reales en `S23[0x93]` `0x1C634AC000`, `gpu_nz=465/447`); bloqueo de `drain_retired_deferred()` bajo `is_cmd_list_recording()`, orden `slot_sub_meta_` + `tid`, liberacion GPU previa a `Dx12PipelineManager::shutdown()`, caps `PrivRAM` (`14900/15150/15300/15450 MB`) + `EmptyWorkingSet` en `rss_after_trim_mb >= 15200 MB` y `cold_dxc_throttled` en heartbeat watchdog.
+  - Binario unico limpio (`0` `[TEMP-DIAG-*]` en `src/` y `tools/`, `build-relwithdebinfo` `0` errores, `#deps 324..403`, `mendoza_dxil_microtest.exe` `22/22 PASS` + `4` fallbacks firmados): `mendoza_gtavi.dll` (`4 030 464 B`), paridad SHA-256 verificada (`raiz == build-relwithdebinfo\bin\`): `6A9E42D5591E5C30E462D334E93516D4869AAB6A43B2D720E893FD527EF7A4ED`.
+  - Corrida A `gate2_clean` (`.agent_bridge/fase16_v013/gate2_clean/`, `225.36 s`, `frame=5152`, `w3d_f=91`, `0` extensiones): `OK 0x00000000`, `graceful/Goodbye`, `ERR=0`, `device_lost=0`, `InvDesc=0`, `up(ov=0 stalls=0 wraps=104)`, `VRAM_total_peak=5 276.0 MB <= 7 054`, `PrivRAM_peak=15 757.4 MB <= 16 384`, `RSS_peak=13 169.5 MB <= 16 384`, `Atomic write 429.1 MB ok=1 err=0`, subtitulos `7/7` nitidos (`0` solapados, `verify_frame_005148.png`).
+  - Corrida B `gate2_stage_probe` (`.agent_bridge/fase16_v013/gate2_stage_probe/`, `221.99 s`, `frame=5668`, `w3d_f=61`, `0` extensiones, `Stage View: 0: NORMAL` sin `MENDOZA_FORCE_3D_VIS=1`): `OK 0x00000000`, `graceful/Goodbye`, `ERR=0`, `device_lost=0`, `InvDesc=0`, `VRAM_total_peak=5 457.0 MB <= 7 054`, `PrivRAM_peak=15 910.2 MB <= 16 384`, `RSS_peak=13 227.2 MB <= 16 384`, `stage_probe_f5624.json` (`depth=0.00%`, `gbuf0=0.00%`, `gbuf1=0.00%` con 0 falso positivo UNORM, `scenecolor=2.67% nan=0`, `post0=0.00%`), subtitulos `8/8` nitidos (`0` solapados, `verify_frame_005665.png`, nota puntual `up(ov=22 stalls=1)` en `frame=5595`).
+  - Corrida C `gate1_debug` (`.agent_bridge/fase16_v013/gate1_debug/`, `198.25 s`, `frame=8100`): `OK 0x00000000`, `graceful/Goodbye`, `d3d12_debug_errors=0`, `runtime_warnings=0`, `ReportLiveDeviceObjects` `0` objetos hijos fugados (`Live ID3D12Device Refcount: 3`), `0` DRED, `device_lost=0`, `InvDesc=0`, `VRAM_total_peak=1 677.0 MB`, `PrivRAM_peak=7 551.2 MB`, `RSS_peak=4 381.3 MB`, Bink2 4K `450/450` en `15.0 s` a `62.1 FPS` (`avg_last5=62.0`, `sk=0/0`), audio intacto (`sa err=0`, `xapu 150/150`), `verify_frame_008100.png` limpio.
+
 ## Bloqueos Activos (Resumen)
 
-- P0 Geometria 3D en `depth/gbuf0/gbuf1 = 0.00%` (`CP > 0 -> PSI = 0`) + `scenecolor nan=447` (`2.40%` en `stage_probe_f4837.json`): causa raiz en autopsia binaria RDNA2/DXIL de `src/shader_dxil/` para descongelamiento unico en FASE 15.
+- P0 Geometria 3D en `src/shader_dxil/` (FASE 17): tras confirmar Grupo C (`cs_884b5f1452b1f80e` en `-O3` + `rs_di=1` ya escribe datos no-cero en `S23[0x93]`, `gpu_nz=465/447`), la causa raiz de Grupos A y B (`ce8cc80d989fbf0c` `CP > 0 / PSI = 0` y `0e83a195550785e5` `MSI > 0 / MSP = 0`) quedo acotada en `f16_probe.txt` a la inicializacion de arrays `s[]`/`v[]` sin `[unroll]` (`%alloca` con `!tbaa !38`) dentro de `src/shader_dxil/`.
 
-- P1 Picos transitorios de `deferred_native` (`2 764.1-2 854.0 MB` antes de drenar a `54.9-371.6 MB` en cambio de frame) y `AvailPhys_min = 1 450 MB` en `gate2_stage_probe` (con `device_lost=0`, `RSS <= 13 404.8 MB`, `PrivRAM <= 16 146.9 MB` y `up(ov=0 stalls=0)`).
+- P2 Upload Ring transitorio en Corrida B (`MENDOZA_STAGE_PROBE=1`): 1 rafaga `up(ov=22 stalls=1)` en `frame=5595` (`w3d_f=11`) al entrar a mundo 3D (`up(ov=0 stalls=0)` en Corrida A limpia).
 
-- P4 Diferidos: brillo/tonemap PS, persistencia opt-in de `XGameSave`, erradicacion raiz UAF `+0x1A4`, modularizacion de archivos `>950` lineas, 2 lineas muertas `exec_gfx_consts` en `dx12_cmdlist_draw.cpp:5689,5879` y `shared_lock` en `dx12_pipeline_cache.cpp:83`.
+- P4 Diferidos: brillo/tonemap PS, persistencia opt-in de `XGameSave`, erradicacion raiz UAF `+0x1A4` y modularizacion de archivos `>950` lineas.

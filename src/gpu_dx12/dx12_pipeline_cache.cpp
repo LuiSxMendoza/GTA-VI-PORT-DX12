@@ -80,7 +80,7 @@ using pso_shared::MeshPsoStream;
 } // namespace
 
 uint64_t Dx12PipelineManager::trim_pipeline_library_working_set() noexcept {
-    std::lock_guard lk(lib_mtx_);
+    std::shared_lock lk(lib_mtx_);
     if (!library_map_view_ || library_map_size_ == 0) return 0ULL;
     constexpr size_t kChunkBytes = 64ULL * 1024ULL * 1024ULL;
     size_t off = 0;

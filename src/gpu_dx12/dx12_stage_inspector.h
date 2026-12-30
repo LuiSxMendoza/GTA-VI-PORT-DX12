@@ -153,18 +153,29 @@ private:
     };
 
     struct StageTex {
-        ID3D12Resource*       tex         = nullptr;
-        uint32_t              width       = 0;
-        uint32_t              height      = 0;
-        DXGI_FORMAT           tex_fmt     = DXGI_FORMAT_UNKNOWN;
-        DXGI_FORMAT           srv_fmt     = DXGI_FORMAT_UNKNOWN;
-        bool                  is_depth    = false;
-        bool                  has_content = false;
-        uint64_t              source_va   = 0;
-        float                 clear_val[4]= {0.f, 0.f, 0.f, 1.f};
-        uint32_t              writes      = 0;
-        uint32_t              real_writes = 0;
-        uint32_t              captured_op = 0;
+        ID3D12Resource*       tex            = nullptr;
+        uint32_t              width          = 0;
+        uint32_t              height         = 0;
+        DXGI_FORMAT           tex_fmt        = DXGI_FORMAT_UNKNOWN;
+        DXGI_FORMAT           srv_fmt        = DXGI_FORMAT_UNKNOWN;
+        bool                  is_depth       = false;
+        bool                  has_content    = false;
+        uint64_t              source_va      = 0;
+        uint64_t              captured_frame = 0;
+        float                 clear_val[4]   = {0.f, 0.f, 0.f, 1.f};
+        uint32_t              writes         = 0;
+        uint32_t              real_writes    = 0;
+        uint32_t              captured_op    = 0;
+    };
+
+    struct PooledStageTex {
+        ID3D12Resource* tex        = nullptr;
+        StageSlot       slot       = StageSlot::Depth;
+        uint32_t        width      = 0;
+        uint32_t        height     = 0;
+        DXGI_FORMAT     tex_fmt    = DXGI_FORMAT_UNKNOWN;
+        DXGI_FORMAT     srv_fmt    = DXGI_FORMAT_UNKNOWN;
+        uint64_t        last_frame = 0;
     };
 
     struct DeferredRelease {
@@ -213,6 +224,7 @@ private:
     std::array<StageTex, kStageSlotCount>       stages_{};
     std::array<StageHudMetrics, kStageSlotCount> hud_metrics_{};
     uint64_t                                    hud_probe_frame_ = 0;
+    std::vector<PooledStageTex>                 stage_tex_pool_;
     std::vector<DeferredRelease>                deferred_releases_;
 
     // Dedicated visualization pipeline + shader-visible SRV heap (5 stage slots)

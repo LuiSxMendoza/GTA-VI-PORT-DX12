@@ -31,10 +31,10 @@ constexpr uint64_t kMaxDefaultSlabCount  = 4ULL;                      // up to 2
 constexpr uint64_t kBudgetCheckInterval  = 15ULL;                     // check every 15 frames
 constexpr uint64_t kLruColdFrameAge      = 120ULL;                    // >120 frames without use
 constexpr uint64_t kPrivRamSoftPromoteMb   = 13600ULL;
-constexpr uint64_t kPrivRamHardPromoteMb   = 15500ULL;
-constexpr uint64_t kPrivRamRtHardPromoteMb = 15750ULL;
-constexpr uint64_t kPrivRamSmallBufHardMb  = 15950ULL;
-constexpr uint64_t kPrivRamUavBufHardMb    = 16050ULL;
+constexpr uint64_t kPrivRamHardPromoteMb   = 14900ULL;
+constexpr uint64_t kPrivRamRtHardPromoteMb = 15150ULL;
+constexpr uint64_t kPrivRamSmallBufHardMb  = 15300ULL;
+constexpr uint64_t kPrivRamUavBufHardMb    = 15450ULL;
 
 std::atomic<uint64_t> g_vram_cache_ms{0};
 std::atomic<uint64_t> g_vram_cache_mb{0};
@@ -468,7 +468,9 @@ void Dx12MemoryManager::begin_frame(uint64_t frame_id) {
     if (head_reset) {
         dx12_slot70_on_upload_ring_wrap();
     }
-    if (frame_id == 1 || frame_id >= last_budget_check_frame_ + kBudgetCheckInterval) {
+    const uint64_t check_interval =
+        (g_priv_cache_mb.load(std::memory_order_relaxed) >= kPrivRamSoftPromoteMb) ? 3ULL : kBudgetCheckInterval;
+    if (frame_id == 1 || frame_id >= last_budget_check_frame_ + check_interval) {
         check_vram_budget_and_evict(frame_id);
     }
 }
@@ -1273,18 +1275,13 @@ uint64_t Dx12MemoryManager::check_vram_budget_and_evict(uint64_t current_frame) 
     static std::atomic<uint64_t> s_last_ws_trim_ms{0};
     static std::atomic<uint64_t> s_last_emergency_ws_ms{0};
     const bool low_phys = (avail_phys_mb > 0ULL && avail_phys_mb < 3072ULL);
-    const bool rss_high = (rss_mb > 15200ULL) || low_phys;
+    const bool rss_high = (rss_mb > 14800ULL) || low_phys;
     const bool critical_pressure = (used_mb > (vram_budget_mb_ * 92ULL) / 100ULL) ||
                                    (eff_ram_mb > 14400ULL) ||
                                    rss_high;
-    const uint64_t cooldown_frames = critical_pressure ? 5ULL : 15ULL;
-    const uint64_t last_ef = s_last_evict_frame.load(std::memory_order_relaxed);
-    if (last_ef != 0 && current_frame >= last_ef && (current_frame - last_ef) < cooldown_frames) {
-        return 0ULL;
-    }
 
     // Controlled working-set trim on duplicate/cold views (canonical 16 GiB view + ro pipeline cache)
-    // with rate-limiting to avoid page-fault storms.
+    // evaluated before eviction cooldown (already rate-limited by 5s / 15s wall-clock timers).
     uint64_t ws_trimmed_mb = 0ULL;
     uint64_t rss_after_trim_mb = rss_mb;
     if (rss_high) {
@@ -1304,9 +1301,8 @@ uint64_t Dx12MemoryManager::check_vram_budget_and_evict(uint64_t current_frame) 
                 avail_pf_mb   = ms_now.ullAvailPageFile / (1024ULL * 1024ULL);
                 avail_phys_mb = ms_now.ullAvailPhys / (1024ULL * 1024ULL);
             }
-            // Last-resort host physical RAM safety valve only when host AvailPhys drops below 2 GiB
-            // (rate-limited to once every 15 s so normal rendering never hits page-fault storms).
-            if (avail_phys_mb > 0ULL && avail_phys_mb < 2048ULL) {
+            // Host physical RAM / RSS ceiling safety valve (rate-limited to once every 15 s).
+            if ((avail_phys_mb > 0ULL && avail_phys_mb < 2048ULL) || (rss_after_trim_mb >= 15200ULL)) {
                 const uint64_t prev_em = s_last_emergency_ws_ms.load(std::memory_order_relaxed);
                 if (prev_em == 0ULL || (now_ms >= prev_em && (now_ms - prev_em) >= 15000ULL)) {
                     s_last_emergency_ws_ms.store(now_ms, std::memory_order_relaxed);
@@ -1323,7 +1319,15 @@ uint64_t Dx12MemoryManager::check_vram_budget_and_evict(uint64_t current_frame) 
         }
     }
 
-    Dx12ResourceTracker::instance().drain_retired_deferred(current_frame);
+    const uint64_t cooldown_frames = critical_pressure ? 5ULL : 15ULL;
+    const uint64_t last_ef = s_last_evict_frame.load(std::memory_order_relaxed);
+    if (last_ef != 0 && current_frame >= last_ef && (current_frame - last_ef) < cooldown_frames) {
+        return 0ULL;
+    }
+
+    if (!Dx12CommandExecutor::instance().is_cmd_list_recording()) {
+        Dx12ResourceTracker::instance().drain_retired_deferred(current_frame);
+    }
 
     const bool ram_aggressive = (eff_ram_mb > 13900ULL);
     const uint64_t cold_age = rss_high ? 10ULL : (critical_pressure ? 16ULL : (ram_aggressive ? 30ULL : kLruColdFrameAge));

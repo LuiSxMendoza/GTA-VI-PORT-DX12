@@ -1569,6 +1569,20 @@ uint64_t Dx12CommandExecutor::completed_gpu_fence() const noexcept {
     return fence_->GetCompletedValue();
 }
 
+uint64_t Dx12CommandExecutor::last_submitted_gpu_fence() const noexcept {
+    return last_submitted_fence_.load(std::memory_order_acquire);
+}
+
+uint64_t Dx12CommandExecutor::pending_or_next_gpu_fence() const noexcept {
+    const bool recording = cmd_list_recording_.load(std::memory_order_acquire);
+    const uint64_t submitted = last_submitted_fence_.load(std::memory_order_acquire);
+    return recording ? (submitted + 1ULL) : submitted;
+}
+
+bool Dx12CommandExecutor::is_cmd_list_recording() const noexcept {
+    return cmd_list_recording_.load(std::memory_order_acquire);
+}
+
 bool Dx12CommandExecutor::wait_for_gpu_fence(uint64_t target_value, uint32_t timeout_ms) {
     if (target_value == 0ULL) return true;
     if (!initialized_.load(std::memory_order_acquire) || !fence_ ||
@@ -1597,22 +1611,52 @@ bool Dx12CommandExecutor::wait_for_gpu_fence(uint64_t target_value, uint32_t tim
 void Dx12CommandExecutor::report_device_removed_locked(
     const char* trigger, uint64_t completed_val, uint64_t target_val, HRESULT fallback_hr) {
     static std::atomic<bool> s_exec_dred_dumped{false};
-    if (s_exec_dred_dumped.exchange(true, std::memory_order_acq_rel)) {
-        return;
-    }
+    static std::atomic<bool> s_exec_timeout_logged{false};
     const auto& ctx = Dx12ContextManager::instance().ctx();
-    HRESULT reason = ctx.device ? ctx.device->GetDeviceRemovedReason() : fallback_hr;
-    if (reason == S_OK) {
-        reason = fallback_hr;
+    const HRESULT dev_reason = ctx.device ? ctx.device->GetDeviceRemovedReason() : fallback_hr;
+    const bool is_real_removed = FAILED(dev_reason);
+    if (is_real_removed) {
+        if (s_exec_dred_dumped.exchange(true, std::memory_order_acq_rel)) {
+            return;
+        }
+    } else {
+        if (s_exec_dred_dumped.load(std::memory_order_acquire) ||
+            s_exec_timeout_logged.exchange(true, std::memory_order_acq_rel)) {
+            return;
+        }
     }
-    spdlog::error("[Dx12Exec] DEVICE_REMOVED detected (trigger={}, reason=0x{:08X}, completed=0x{:016X}, target={}, last_pso=0x{:016X}, last_op_kind={}, frame={})",
+    const HRESULT reason = is_real_removed ? dev_reason : fallback_hr;
+    spdlog::error("[Dx12Exec] DEVICE_REMOVED detected (trigger={}, dev_reason=0x{:08X}, reason=0x{:08X}, completed=0x{:016X}, target={}, last_pso=0x{:016X}, last_op_kind={}, frame={})",
                   trigger ? trigger : "unknown",
+                  static_cast<uint32_t>(dev_reason),
                   static_cast<uint32_t>(reason),
                   static_cast<unsigned long long>(completed_val),
                   static_cast<unsigned long long>(target_val),
                   static_cast<unsigned long long>(last_pso_key_),
                   static_cast<uint32_t>(last_op_kind_),
                   static_cast<unsigned long long>(get_present_frame_count()));
+    for (uint32_t si = 0; si < kSlotsInFlight; ++si) {
+        const auto& m = slot_sub_meta_[si];
+        if (m.fence_val == 0) continue;
+        if (m.fence_val == target_val || completed_val == UINT64_MAX || m.fence_val > completed_val) {
+            spdlog::error("[Dx12Exec] InFlightSlot[{}] fence={} frame={} ops=[{}..{}] sub_ops={} last_pso=0x{:016X} last_op_kind={} tail={}",
+                          si,
+                          static_cast<unsigned long long>(m.fence_val),
+                          static_cast<unsigned long long>(m.frame),
+                          m.first_op, m.last_op, m.sub_ops,
+                          static_cast<unsigned long long>(m.last_pso),
+                          static_cast<uint32_t>(m.last_op_kind),
+                          m.tail_count);
+            for (size_t ti = 0; ti < m.tail_count; ++ti) {
+                const auto& r = m.tail_ops[ti];
+                spdlog::error(
+                    "[Dx12Exec]   slot[{}] tail[{}] op={} kind={} mesh={} pso=0x{:016X} rtv={} dsv={} ind=0x{:X}",
+                    si, ti, r.op_idx, static_cast<uint32_t>(r.kind), static_cast<uint32_t>(r.is_mesh),
+                    static_cast<unsigned long long>(r.pso_key), static_cast<uint32_t>(r.num_rtvs),
+                    static_cast<uint32_t>(r.has_dsv), static_cast<unsigned long long>(r.indirect_arg_va));
+            }
+        }
+    }
     if (recent_ops_count_ > 0u) {
         const size_t start = (recent_ops_head_ + kRecentOpsCap - recent_ops_count_) % kRecentOpsCap;
         spdlog::error("[Dx12Exec] RecentOps ring (count={}):", recent_ops_count_);
@@ -1629,23 +1673,28 @@ void Dx12CommandExecutor::report_device_removed_locked(
                 static_cast<unsigned long long>(r.root_srv_va), static_cast<unsigned long long>(r.root_uav_va));
         }
     }
-    Dx12ContextManager::instance().dump_dred_report(reason);
+    // Only invoke one-shot DRED dump when the device actually reports removed;
+    // if GetDeviceRemovedReason() is still S_OK on wait timeout, preserve DRED
+    // one-shot for the real post-ExecuteCommandLists removal event.
+    if (is_real_removed) {
+        Dx12ContextManager::instance().dump_dred_report(reason);
+    }
     if (auto lg = spdlog::default_logger()) lg->flush();
 }
 
-void Dx12CommandExecutor::wait_slot_locked(uint32_t slot) {
-    if (!fence_ || slot >= kSlotsInFlight) return;
+bool Dx12CommandExecutor::wait_slot_locked(uint32_t slot) {
+    if (!fence_ || slot >= kSlotsInFlight) return true;
     const uint64_t target = slot_fences_[slot];
     const uint64_t completed = fence_->GetCompletedValue();
     if (completed == UINT64_MAX) {
         if (target != 0) {
             report_device_removed_locked("wait_slot_completed_max", completed, target, DXGI_ERROR_DEVICE_REMOVED);
         }
-        return;
+        return false;
     }
     if (target == 0 || completed >= target) {
         Dx12DescriptorManager::instance().recycle_completed_dynamic(completed);
-        return;
+        return true;
     }
     if (fence_event_) {
         const HRESULT hr = fence_->SetEventOnCompletion(target, fence_event_);
@@ -1654,7 +1703,7 @@ void Dx12CommandExecutor::wait_slot_locked(uint32_t slot) {
             if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET || post == UINT64_MAX) {
                 report_device_removed_locked("wait_slot_set_event_failed", post, target, hr);
             }
-            return;
+            return false;
         }
         const DWORD wr = Dx12Swapchain::wait_event_pumping_hwnd(
             fence_event_, Dx12Swapchain::instance().hwnd(), 5000);
@@ -1664,10 +1713,11 @@ void Dx12CommandExecutor::wait_slot_locked(uint32_t slot) {
                 (wr == WAIT_TIMEOUT) ? "wait_slot_timeout_5s" : "wait_slot_post_max",
                 post, target,
                 (wr == WAIT_TIMEOUT) ? DXGI_ERROR_DEVICE_HUNG : DXGI_ERROR_DEVICE_REMOVED);
-        } else {
-            Dx12DescriptorManager::instance().recycle_completed_dynamic(post);
+            return false;
         }
+        Dx12DescriptorManager::instance().recycle_completed_dynamic(post);
     }
+    return true;
 }
 
 void Dx12CommandExecutor::release_slot_refs_locked(uint32_t slot) {
@@ -2005,7 +2055,9 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
     slot_idx_ = (slot_idx_ + 1u) % kSlotsInFlight;
     {
         ScopedExecTimer wait_timer(frame_exec_wait_us_);
-        wait_slot_locked(slot);
+        if (!wait_slot_locked(slot)) {
+            return;
+        }
         release_slot_refs_locked(slot);
     }
 
@@ -2733,8 +2785,14 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
             std::memcpy(&out_consts[8], op.consts, 8u * sizeof(uint32_t));
         }
         // Communicate dynamic TGID SGPR slot to CS HLSL prologue via s[31] magic tag.
+        // When the Compute Root Signature sets CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED, Xbox Scarlett
+        // places the bindless descriptor heap SGPR at stage_sgpr_base + rs_total_sgprs and shifts
+        // TGID.x/y/z by +1 so TGID does not overwrite the bindless heap SGPR.
+        const bool cs_uses_bindless = is_dispatch_op && op.rs_directly_indexed &&
+                                      op.bound_cbv_heap >= 0x10000ULL && op.rs_total_sgprs > 0u;
         if (is_dispatch_op && op.rs_total_sgprs > 0u) {
-            const uint32_t tgid_base = stage_sgpr_base + static_cast<uint32_t>(op.rs_total_sgprs);
+            const uint32_t tgid_base = stage_sgpr_base + static_cast<uint32_t>(op.rs_total_sgprs) +
+                                       (cs_uses_bindless ? 1u : 0u);
             if (tgid_base <= 28u) {
                 out_consts[31] = 0x54474900u | (tgid_base & 0x1Fu);
             }
@@ -3770,13 +3828,15 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
         } // for (pass)
         } // if (op.num_root_bindings > 0)
 
-        // Eje 1.2: Populate Mesh Shader bindless descriptor heap SGPR (e.g. s23 = 16 + rs_total_sgprs)
-        // using a bounded sub-batch-cached patched prefix (<= 1024 descriptors = 32 KiB, matching
-        // (s21 & 0x3FF) << 5) in strictly non-promoting mode for ops that actually consume s23.
+        // Eje 1.2 / FASE 16 Grupo C: Populate Mesh/Compute bindless descriptor heap SGPR
+        // (stage_sgpr_base + rs_total_sgprs, e.g. s23 for MS or s7 for directly-indexed CS)
+        // using a bounded sub-batch-cached patched prefix (<= 1024 descriptors = 32 KiB)
+        // in strictly non-promoting mode.
         const bool is_ind_mesh_op = (op.kind == RecordedOpKind::ExecuteIndirect &&
                                      op.indirect_kind == IndirectExecKind::DispatchMesh);
         const bool mesh_uses_s23 = is_ind_mesh_op || (out_consts[21] != 0u);
-        if (is_mesh_op && mesh_uses_s23 && op.bound_cbv_heap >= 0x10000ULL && op.rs_total_sgprs > 0u) {
+        const bool want_bindless_sgpr = (is_mesh_op && mesh_uses_s23) || cs_uses_bindless;
+        if (want_bindless_sgpr && op.bound_cbv_heap >= 0x10000ULL && op.rs_total_sgprs > 0u) {
             const uint32_t bindless_sgpr = stage_sgpr_base + static_cast<uint32_t>(op.rs_total_sgprs);
             if (bindless_sgpr < 32u && out_consts[bindless_sgpr] == 0u) {
                 const uint32_t prefix_descs = (op.bound_cbv_heap_num_descs > 0u)
@@ -4144,6 +4204,22 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
                     cmd_list_recording_.store(false, std::memory_order_release);
                 }
                 desc_mgr.commit_dynamic_span(fv);
+                slot_fences_[slot] = fv;
+                {
+                    auto& meta = slot_sub_meta_[slot];
+                    meta.fence_val    = fv;
+                    meta.frame        = get_present_frame_count();
+                    meta.first_op     = sub_batch_start_ops;
+                    meta.last_op      = executed_ops;
+                    meta.sub_ops      = sub_ops;
+                    meta.last_pso     = last_pso_key_;
+                    meta.last_op_kind = last_op_kind_;
+                    meta.tail_count   = (std::min<size_t>)(recent_ops_count_, meta.tail_ops.size());
+                    const size_t t_start = (recent_ops_head_ + kRecentOpsCap - meta.tail_count) % kRecentOpsCap;
+                    for (size_t ti = 0; ti < meta.tail_count; ++ti) {
+                        meta.tail_ops[ti] = recent_ops_[(t_start + ti) % kRecentOpsCap];
+                    }
+                }
                 if (FAILED(sig_hr) &&
                     (sig_hr == DXGI_ERROR_DEVICE_REMOVED || sig_hr == DXGI_ERROR_DEVICE_RESET)) {
                     report_device_removed_locked("queue_signal", fence_->GetCompletedValue(), fv, sig_hr);
@@ -4167,7 +4243,10 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
                         total_pf_mb   = ms.ullTotalPageFile / (1024ULL * 1024ULL);
                         avail_phys_mb = ms.ullAvailPhys / (1024ULL * 1024ULL);
                     }
-                    spdlog::error("[Dx12Exec] Post-ExecuteCommandLists DEVICE_REMOVED post_exec=0x{:08X} post_sig=0x{:08X} sig_hr=0x{:08X} pre_close=0x{:08X} pre_exec=0x{:08X} completed_pre={} sub_batches={} sub_ops={} dyn_open={} dyn_in_flight={} dyn_waits={} upload_wraps={} LocalVRAM={}MB NonLocalVRAM={}MB PrivRAM={}MB RSS={}MB AvailPF={}/{}MB AvailPhys={}MB",
+                    spdlog::error("[Dx12Exec] Post-ExecuteCommandLists DEVICE_REMOVED tid={} slot_refs={} batch_size={} post_exec=0x{:08X} post_sig=0x{:08X} sig_hr=0x{:08X} pre_close=0x{:08X} pre_exec=0x{:08X} completed_pre={} sub_batches={} sub_ops={} dyn_open={} dyn_in_flight={} dyn_waits={} upload_wraps={} LocalVRAM={}MB NonLocalVRAM={}MB PrivRAM={}MB RSS={}MB AvailPF={}/{}MB AvailPhys={}MB",
+                                  static_cast<unsigned long>(GetCurrentThreadId()),
+                                  slot_refs_[slot].size(),
+                                  batch.size(),
                                   static_cast<uint32_t>(post_exec_hr),
                                   static_cast<uint32_t>(post_sig_hr),
                                   static_cast<uint32_t>(sig_hr),
@@ -4190,7 +4269,6 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
                     if (auto logger = spdlog::default_logger()) logger->flush();
                     report_device_removed_locked("post_execute_command_lists", fence_->GetCompletedValue(), fv, effective_hr);
                 }
-                slot_fences_[slot] = fv;
             } else {
                 cmd_list_recording_.store(false, std::memory_order_release);
                 desc_mgr.commit_dynamic_span(last_submitted_gpu_fence());
@@ -4256,7 +4334,10 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
         slot_idx_ = (slot_idx_ + 1u) % kSlotsInFlight;
         {
             ScopedExecTimer wait_timer(frame_exec_wait_us_);
-            wait_slot_locked(slot);
+            if (!wait_slot_locked(slot)) {
+                cmd_list_recording_.store(false, std::memory_order_release);
+                return false;
+            }
             release_slot_refs_locked(slot);
         }
         if (FAILED(allocators_[slot]->Reset()) || FAILED(cmd_list_->Reset(allocators_[slot], nullptr))) {
@@ -5686,7 +5767,6 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
             D3D12_GPU_VIRTUAL_ADDRESS exec_cs_srv = dummy_va;
             D3D12_GPU_VIRTUAL_ADDRESS exec_gfx_cbvs[4]{dummy_va, dummy_va, dummy_va, dummy_va};
             D3D12_GPU_VIRTUAL_ADDRESS exec_gfx_srv = dummy_va;
-            uint32_t exec_gfx_consts[32]{};
 
             if (ik == IndirectExecKind::Dispatch) {
                 transition_stale_rts_to_srv(nullptr, 0);
@@ -5876,7 +5956,6 @@ void Dx12CommandExecutor::execute_guest_command_lists(UINT num_lists, void* cons
                 D3D12_GPU_VIRTUAL_ADDRESS cbv_vas[4]{dummy_va, dummy_va, dummy_va, dummy_va};
                 D3D12_GPU_VIRTUAL_ADDRESS root_srv_va = dummy_va;
                 resolve_op_roots(op, resolved_consts, cbv_vas, root_srv_va);
-                std::memcpy(exec_gfx_consts, resolved_consts, sizeof(exec_gfx_consts));
                 for (int ci = 0; ci < 4; ++ci) exec_gfx_cbvs[ci] = cbv_vas[ci];
                 exec_gfx_srv = root_srv_va;
 

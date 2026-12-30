@@ -27,7 +27,7 @@ bool emit_hlsl_mesh_sm66(const IrProgram& ir, uint64_t shader_hash, HlslEmitResu
     // (max_verts * sizeof(MSOut) + max_prims * 12 B). Keep headroom at 30,720 B.
     const uint32_t vert_bytes = (1u + max_params) * 16u;
     uint32_t max_verts = std::clamp(ir.ms_max_verts ? ir.ms_max_verts : threads_x, 3u, 128u);
-    uint32_t max_prims = std::clamp(ir.ms_max_prims ? ir.ms_max_prims : threads_x, 1u, 256u);
+    uint32_t max_prims = std::clamp(ir.ms_max_prims ? ir.ms_max_prims : threads_x, 1u, threads_x);
     constexpr uint32_t kMaxMeshOutputBytes = 30720u;
     if (max_verts * vert_bytes + max_prims * 12u > kMaxMeshOutputBytes) {
         const uint32_t prim_cap = std::min(max_prims, 128u);
@@ -49,6 +49,8 @@ bool emit_hlsl_mesh_sm66(const IrProgram& ir, uint64_t shader_hash, HlslEmitResu
 
     os << "groupshared uint _g_ms_vcnt;\n"
        << "groupshared uint _g_ms_pcnt;\n"
+       << "groupshared uint _g_ms_exp_vcnt;\n"
+       << "groupshared uint _g_ms_exp_pcnt;\n"
        << "groupshared uint _g_w64_bcast[2];\n"
        << "groupshared uint _g_w64_lane[2];\n"
        << "groupshared uint _g_w64_any[2];\n"
@@ -70,6 +72,8 @@ bool emit_hlsl_mesh_sm66(const IrProgram& ir, uint64_t shader_hash, HlslEmitResu
        << "    if (sv_gidx == 0u) {\n"
        << "        _g_ms_vcnt = 0u;\n"
        << "        _g_ms_pcnt = 0u;\n"
+       << "        _g_ms_exp_vcnt = 0u;\n"
+       << "        _g_ms_exp_pcnt = 0u;\n"
        << "    }\n"
        << "    GroupMemoryBarrierWithGroupSync();\n"
        << "    MSOut _ms_vout = (MSOut)0;\n"
@@ -202,12 +206,18 @@ bool emit_hlsl_mesh_sm66(const IrProgram& ir, uint64_t shader_hash, HlslEmitResu
     }
 
     // Uniform Mesh Shader output commit (strictly DXIL SM 6.6 compliant)
-    os << "    if (_ms_wrote_v) { InterlockedMax(_g_ms_vcnt, sv_gidx + 1u); }\n"
-       << "    if (_ms_wrote_p) { InterlockedMax(_g_ms_pcnt, sv_gidx + 1u); }\n"
+    os << "    if (_ms_wrote_v) { InterlockedMax(_g_ms_exp_vcnt, sv_gidx + 1u); }\n"
+       << "    if (_ms_wrote_p) { InterlockedMax(_g_ms_exp_pcnt, sv_gidx + 1u); }\n"
        << "    GroupMemoryBarrierWithGroupSync();\n"
-       << "    uint _final_v = min(_g_ms_vcnt, " << max_verts << "u);\n"
-       << "    uint _final_p = min(_g_ms_pcnt, " << max_prims << "u);\n"
-       << "    if (_final_v < 3u) { _final_p = 0u; }\n"
+       << "    uint _final_v = 0u;\n"
+       << "    uint _final_p = 0u;\n"
+       << "    if (_g_ms_exp_vcnt >= 3u && _g_ms_exp_pcnt > 0u) {\n"
+       << "        _final_v = min(_g_ms_exp_vcnt, " << max_verts << "u);\n"
+       << "        _final_p = min(_g_ms_exp_pcnt, " << max_prims << "u);\n"
+       << "        if (_g_ms_vcnt > 0u) { _final_v = min(_final_v, _g_ms_vcnt); }\n"
+       << "        if (_g_ms_pcnt > 0u) { _final_p = min(_final_p, _g_ms_pcnt); }\n"
+       << "        if (_final_v < 3u || _final_p == 0u) { _final_v = 0u; _final_p = 0u; }\n"
+       << "    }\n"
        << "    SetMeshOutputCounts(_final_v, _final_p);\n"
        << "    if (sv_gidx < _final_v) { _out_verts[sv_gidx] = _ms_vout; }\n"
        << "    if (sv_gidx < _final_p) {\n"

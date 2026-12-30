@@ -66,6 +66,7 @@ struct RecordedOp {
     bool           indirect_has_roots = false;
     bool           indirect_ngg_draw_compat = false;
     bool           rs_has_tables = false;
+    bool           rs_directly_indexed = false;
     uint8_t        rs_total_sgprs = 0;
     uint8_t        num_rtvs = 0;
     uint8_t        dsv_stencil = 0;
@@ -166,8 +167,10 @@ struct GuestCmdRecordBuffer {
     std::vector<MendozaRootParamInfo> cs_rs_params;
     uint8_t             gfx_rs_total_sgprs = 0;
     uint8_t             cs_rs_total_sgprs  = 0;
-    bool                gfx_rs_has_tables  = false;
-    bool                cs_rs_has_tables   = false;
+    bool                gfx_rs_has_tables        = false;
+    bool                cs_rs_has_tables         = false;
+    bool                gfx_rs_directly_indexed  = false;
+    bool                cs_rs_directly_indexed   = false;
     uint32_t            gfx_consts[32]{};
     uint32_t            cs_consts[32]{};
     RecordedRootBinding gfx_root_bindings[kMaxRecordedRootBindings]{};
@@ -199,8 +202,10 @@ struct GuestCmdRecordBuffer {
         cs_rs_params.clear();
         gfx_rs_total_sgprs = 0;
         cs_rs_total_sgprs  = 0;
-        gfx_rs_has_tables  = false;
-        cs_rs_has_tables   = false;
+        gfx_rs_has_tables        = false;
+        cs_rs_has_tables         = false;
+        gfx_rs_directly_indexed  = false;
+        cs_rs_directly_indexed   = false;
         std::memset(gfx_consts, 0, sizeof(gfx_consts));
         std::memset(cs_consts, 0, sizeof(cs_consts));
         std::memset(gfx_root_bindings, 0, sizeof(gfx_root_bindings));

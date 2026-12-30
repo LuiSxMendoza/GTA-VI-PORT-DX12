@@ -136,6 +136,8 @@ enum class IrOp : uint16_t {
 
     // Wave intrinsics (SM 6.6) & Wave64 lane bitmask ops
     WaveReadFirstLane,
+    WaveReadLaneAt, // src[0]=val, src[1]=lane
+    WaveWriteLane,  // imm0=vdst, src[0]=val, src[1]=lane
     WaveBallot,
     MbcntLo,        // src[0]=mask_lo, src[1]=addend (uses sv_gidx & 63u, never WaveGetLaneIndex)
     MbcntHi,        // src[0]=mask_hi, src[1]=addend (uses sv_gidx & 63u, never WaveGetLaneIndex)

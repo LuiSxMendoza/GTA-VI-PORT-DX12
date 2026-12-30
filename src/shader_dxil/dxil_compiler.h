@@ -16,11 +16,11 @@
 namespace mendoza::shader {
 
 /// Bump whenever RDNA2 lifter / HLSL emitter / RootSig ABI changes.
-inline constexpr uint32_t kLifterAbiHash       = 0x4D33000Bu;
+inline constexpr uint32_t kLifterAbiHash       = 0x4D33000Fu;
 /// Per-stage ABI hashes so unchanged stages reuse warm disk DXIL caches.
-inline constexpr uint32_t kLifterAbiHashVsPsGs = 0x4D33000Bu;
-inline constexpr uint32_t kLifterAbiHashMs     = 0x4D33000Du;
-inline constexpr uint32_t kLifterAbiHashCs     = 0x4D33000Bu;
+inline constexpr uint32_t kLifterAbiHashVsPsGs = 0x4D33000Fu;
+inline constexpr uint32_t kLifterAbiHashMs     = 0x4D33000Fu;
+inline constexpr uint32_t kLifterAbiHashCs     = 0x4D33000Fu;
 
 /// Returns true only when MENDOZA_DX12_DESC_DIAG=1 is set in the environment.
 bool is_desc_diag_enabled() noexcept;

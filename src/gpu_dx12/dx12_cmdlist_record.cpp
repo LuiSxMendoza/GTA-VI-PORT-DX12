@@ -224,15 +224,18 @@ void cmd_record_set_root_signature(MendozaCommandListX* cl,
     uint32_t* dst_consts = is_compute ? cl->rec_buf->cs_consts : cl->rec_buf->gfx_consts;
     uint8_t& dst_total   = is_compute ? cl->rec_buf->cs_rs_total_sgprs : cl->rec_buf->gfx_rs_total_sgprs;
     bool& dst_tables     = is_compute ? cl->rec_buf->cs_rs_has_tables : cl->rec_buf->gfx_rs_has_tables;
+    bool& dst_di         = is_compute ? cl->rec_buf->cs_rs_directly_indexed : cl->rec_buf->gfx_rs_directly_indexed;
     dst_params.clear();
     std::memset(dst_binds, 0, sizeof(dst_binds));
     std::memset(dst_consts, 0, 32u * sizeof(uint32_t));
     dst_total  = 0;
     dst_tables = false;
+    dst_di     = false;
     if (rs && is_mendoza_com_obj(rs) && rs->kind == ComObjKind::RootSignature) {
         dst_params = rs->params;
         dst_total  = static_cast<uint8_t>((std::min<uint32_t>)(rs->total_sgprs, 32u));
         dst_tables = rs->has_tables;
+        dst_di     = rs->directly_indexed;
     }
 }
 
@@ -549,6 +552,7 @@ void cmd_record_draw_instanced(MendozaCommandListX* cl,
     op.stencil_ref = cl->rec_buf->stencil_ref;
     op.rs_total_sgprs = cl->rec_buf->gfx_rs_total_sgprs;
     op.rs_has_tables  = cl->rec_buf->gfx_rs_has_tables;
+    op.rs_directly_indexed = cl->rec_buf->gfx_rs_directly_indexed;
     op.bound_cbv_heap = cl->bound_cbv_heap;
     op.bound_cbv_heap_num_descs = cl->bound_cbv_heap_num_descs;
     op.vbv_mask = cl->rec_buf->vbv_mask;
@@ -593,6 +597,7 @@ void cmd_record_draw_indexed_instanced(MendozaCommandListX* cl,
     op.stencil_ref = cl->rec_buf->stencil_ref;
     op.rs_total_sgprs = cl->rec_buf->gfx_rs_total_sgprs;
     op.rs_has_tables  = cl->rec_buf->gfx_rs_has_tables;
+    op.rs_directly_indexed = cl->rec_buf->gfx_rs_directly_indexed;
     op.bound_cbv_heap = cl->bound_cbv_heap;
     op.bound_cbv_heap_num_descs = cl->bound_cbv_heap_num_descs;
     op.ibv = cl->rec_buf->ibv;
@@ -614,6 +619,9 @@ void cmd_record_dispatch(MendozaCommandListX* cl, UINT gx, UINT gy, UINT gz) {
     op.is_compute = true;
     op.rs_total_sgprs = cl->rec_buf->cs_rs_total_sgprs;
     op.rs_has_tables  = cl->rec_buf->cs_rs_has_tables;
+    op.rs_directly_indexed = cl->rec_buf->cs_rs_directly_indexed;
+    op.bound_cbv_heap = cl->bound_cbv_heap;
+    op.bound_cbv_heap_num_descs = cl->bound_cbv_heap_num_descs;
     op.gx = gx;
     op.gy = gy;
     op.gz = gz;
@@ -656,6 +664,7 @@ void cmd_record_dispatch_mesh(MendozaCommandListX* cl, UINT gx, UINT gy, UINT gz
     op.stencil_ref = cl->rec_buf->stencil_ref;
     op.rs_total_sgprs = cl->rec_buf->gfx_rs_total_sgprs;
     op.rs_has_tables  = cl->rec_buf->gfx_rs_has_tables;
+    op.rs_directly_indexed = cl->rec_buf->gfx_rs_directly_indexed;
     op.bound_cbv_heap = cl->bound_cbv_heap;
     op.bound_cbv_heap_num_descs = cl->bound_cbv_heap_num_descs;
     std::memcpy(op.consts, cl->rec_buf->gfx_consts, sizeof(op.consts));
@@ -741,11 +750,15 @@ void cmd_record_execute_indirect(MendozaCommandListX* cl,
     if (kind == IndirectExecKind::Dispatch) {
         op.rs_total_sgprs = cl->rec_buf->cs_rs_total_sgprs;
         op.rs_has_tables  = cl->rec_buf->cs_rs_has_tables;
+        op.rs_directly_indexed = cl->rec_buf->cs_rs_directly_indexed;
+        op.bound_cbv_heap = cl->bound_cbv_heap;
+        op.bound_cbv_heap_num_descs = cl->bound_cbv_heap_num_descs;
         std::memcpy(op.consts, cl->rec_buf->cs_consts, sizeof(op.consts));
         snapshot_root_bindings(cl->rec_buf->cs_root_bindings, op);
     } else {
         op.rs_total_sgprs = cl->rec_buf->gfx_rs_total_sgprs;
         op.rs_has_tables  = cl->rec_buf->gfx_rs_has_tables;
+        op.rs_directly_indexed = cl->rec_buf->gfx_rs_directly_indexed;
         op.bound_cbv_heap = cl->bound_cbv_heap;
         op.bound_cbv_heap_num_descs = cl->bound_cbv_heap_num_descs;
         op.topo = cl->rec_buf->topology;

@@ -60,6 +60,8 @@ struct PrecompileProgressSnapshot {
     uint64_t active_hash          = 0;
     uint8_t  active_stage         = 0; // 1=VS, 2=PS, 3=CS, 4=MS, 5=PSO
     uint64_t isa_persisted_blobs  = 0;
+    uint64_t inflight_cold_jobs   = 0;
+    bool     cold_dxc_throttled   = false;
 };
 
 struct Dx12PipelineStats {
@@ -504,6 +506,7 @@ private:
     std::atomic<bool>     bink_intro_seen_{false};
     std::atomic<bool>     bink_intro_finished_{false};
     std::atomic<bool>     proactive_prewarm_triggered_{false};
+    std::atomic<bool>     cold_dxc_throttled_{false};
     std::atomic<uint64_t> pso_failed_{0};
     std::atomic<uint64_t> library_hits_{0};
     std::atomic<uint64_t> library_misses_{0};

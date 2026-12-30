@@ -29,8 +29,9 @@ bool mnem_contains(const char* a, const char* sub) {
 class IrBuilder {
 public:
     explicit IrBuilder(IrProgram& prog,
+                       const std::unordered_map<uint32_t, uint32_t>* spill_sgpr_map = nullptr,
                        std::unordered_map<std::string, uint64_t>* audit_fallbacks = nullptr)
-        : prog_(prog), audit_fallbacks_(audit_fallbacks) {}
+        : prog_(prog), spill_sgpr_map_(spill_sgpr_map), audit_fallbacks_(audit_fallbacks) {}
 
     void record_audit_fallback(const char* kind, const char* mnem) {
         if (!audit_fallbacks_) return;
@@ -165,13 +166,27 @@ public:
         }
     }
 
-    void write_operand_f32(const Rdna2Operand& dst, IrValueId fval, bool clamp_mod = false) {
+    void write_operand_f32(const Rdna2Operand& dst, IrValueId fval, bool clamp_mod = false, uint32_t omod = 0u) {
         if (fval == kInvalidIrValue) return;
+        if (omod == 1u) {
+            fval = emit(IrOp::FMul, IrType::F32, fval, const_f32_bits(0x40000000u)); // * 2.0f
+        } else if (omod == 2u) {
+            fval = emit(IrOp::FMul, IrType::F32, fval, const_f32_bits(0x40800000u)); // * 4.0f
+        } else if (omod == 3u) {
+            fval = emit(IrOp::FMul, IrType::F32, fval, const_f32_bits(0x3F000000u)); // * 0.5f
+        }
         if (clamp_mod) {
             fval = emit(IrOp::FSat, IrType::F32, fval);
         }
         IrValueId u = emit(IrOp::BitCastU32, IrType::U32, fval);
         write_operand_u32(dst, u);
+    }
+
+    void write_vop3_sdst(uint32_t sdst, IrValueId val) {
+        if (val == kInvalidIrValue) return;
+        if (sdst == 106u || sdst == 107u) write_reg(IrRegFile::VCC, 0, val);
+        else if (sdst == 126u || sdst == 127u) write_reg(IrRegFile::EXEC, 0, val);
+        else if (sdst < 106u) write_reg(IrRegFile::SGPR, sdst, val);
     }
 
     // SDWA (Sub-Dword Addressing): selects a sub-dword lane (BYTE_0/1, WORD_0/1, DWORD)
@@ -541,7 +556,51 @@ private:
         IrValueId r = a;
         bool sets_scc = true;
 
-        if (mnem_starts(m, "S_ADD")) {
+        if (mnem_eq(m, "S_ADD_U32")) {
+            r = emit(IrOp::AddU32, IrType::U32, a, b);
+            IrValueId ov = emit(IrOp::CmpLtU32, IrType::Bool, r, a);
+            write_reg(IrRegFile::SCC, 0, emit(IrOp::SelectU32, IrType::U32, ov, const_u32(1u), const_u32(0u)));
+            sets_scc = false;
+        } else if (mnem_eq(m, "S_SUB_U32")) {
+            r = emit(IrOp::SubU32, IrType::U32, a, b);
+            IrValueId bo = emit(IrOp::CmpLtU32, IrType::Bool, a, b);
+            write_reg(IrRegFile::SCC, 0, emit(IrOp::SelectU32, IrType::U32, bo, const_u32(1u), const_u32(0u)));
+            sets_scc = false;
+        } else if (mnem_eq(m, "S_ADDC_U32")) {
+            IrValueId cin = emit(IrOp::AndU32, IrType::U32, read_reg(IrRegFile::SCC, 0), const_u32(1u));
+            IrValueId t = emit(IrOp::AddU32, IrType::U32, a, b);
+            r = emit(IrOp::AddU32, IrType::U32, t, cin);
+            IrValueId c0 = emit(IrOp::SelectU32, IrType::U32, emit(IrOp::CmpLtU32, IrType::Bool, t, a), const_u32(1u), const_u32(0u));
+            IrValueId c1 = emit(IrOp::SelectU32, IrType::U32, emit(IrOp::CmpLtU32, IrType::Bool, r, t), const_u32(1u), const_u32(0u));
+            write_reg(IrRegFile::SCC, 0, emit(IrOp::OrU32, IrType::U32, c0, c1));
+            sets_scc = false;
+        } else if (mnem_eq(m, "S_SUBB_U32")) {
+            IrValueId bin = emit(IrOp::AndU32, IrType::U32, read_reg(IrRegFile::SCC, 0), const_u32(1u));
+            IrValueId t = emit(IrOp::SubU32, IrType::U32, a, b);
+            r = emit(IrOp::SubU32, IrType::U32, t, bin);
+            IrValueId b0 = emit(IrOp::SelectU32, IrType::U32, emit(IrOp::CmpLtU32, IrType::Bool, a, b), const_u32(1u), const_u32(0u));
+            IrValueId b1 = emit(IrOp::SelectU32, IrType::U32, emit(IrOp::CmpLtU32, IrType::Bool, t, bin), const_u32(1u), const_u32(0u));
+            write_reg(IrRegFile::SCC, 0, emit(IrOp::OrU32, IrType::U32, b0, b1));
+            sets_scc = false;
+        } else if (mnem_eq(m, "S_ADD_I32")) {
+            r = emit(IrOp::AddU32, IrType::U32, a, b);
+            IrValueId same = emit(IrOp::NotU32, IrType::U32, emit(IrOp::XorU32, IrType::U32, a, b));
+            IrValueId diff = emit(IrOp::XorU32, IrType::U32, a, r);
+            IrValueId ov = emit(IrOp::AndU32, IrType::U32,
+                                emit(IrOp::LshrU32, IrType::U32, emit(IrOp::AndU32, IrType::U32, same, diff), const_u32(31u)),
+                                const_u32(1u));
+            write_reg(IrRegFile::SCC, 0, ov);
+            sets_scc = false;
+        } else if (mnem_eq(m, "S_SUB_I32")) {
+            r = emit(IrOp::SubU32, IrType::U32, a, b);
+            IrValueId sdiff = emit(IrOp::XorU32, IrType::U32, a, b);
+            IrValueId rdiff = emit(IrOp::XorU32, IrType::U32, a, r);
+            IrValueId ov = emit(IrOp::AndU32, IrType::U32,
+                                emit(IrOp::LshrU32, IrType::U32, emit(IrOp::AndU32, IrType::U32, sdiff, rdiff), const_u32(31u)),
+                                const_u32(1u));
+            write_reg(IrRegFile::SCC, 0, ov);
+            sets_scc = false;
+        } else if (mnem_starts(m, "S_ADD")) {
             r = emit(IrOp::AddU32, IrType::U32, a, b);
         } else if (mnem_starts(m, "S_SUB")) {
             r = emit(IrOp::SubU32, IrType::U32, a, b);
@@ -595,6 +654,77 @@ private:
             r = emit(IrOp::OrU32, IrType::U32, a, b);
         } else if (mnem_starts(m, "S_XOR")) {
             r = emit(IrOp::XorU32, IrType::U32, a, b);
+        } else if (mnem_eq(m, "S_LSHL1_ADD_U32") || mnem_eq(m, "S_LSHL2_ADD_U32") ||
+                   mnem_eq(m, "S_LSHL3_ADD_U32") || mnem_eq(m, "S_LSHL4_ADD_U32")) {
+            const uint32_t sh_n = static_cast<uint32_t>(m[6] - '0');
+            IrValueId sh = emit(IrOp::ShlU32, IrType::U32, a, const_u32(sh_n));
+            r = emit(IrOp::AddU32, IrType::U32, sh, b);
+            IrValueId ov_sh = emit(IrOp::SelectU32, IrType::U32,
+                                   emit(IrOp::CmpNeU32, IrType::Bool,
+                                        emit(IrOp::LshrU32, IrType::U32, a, const_u32(32u - sh_n)),
+                                        const_u32(0u)),
+                                   const_u32(1u), const_u32(0u));
+            IrValueId ov_add = emit(IrOp::SelectU32, IrType::U32,
+                                    emit(IrOp::CmpLtU32, IrType::Bool, r, b),
+                                    const_u32(1u), const_u32(0u));
+            write_reg(IrRegFile::SCC, 0, emit(IrOp::OrU32, IrType::U32, ov_sh, ov_add));
+            sets_scc = false;
+        } else if (mnem_eq(m, "S_LSHL_B64") || mnem_eq(m, "S_LSHR_B64") || mnem_eq(m, "S_ASHR_I64")) {
+            auto read_hi64 = [&](const Rdna2Operand& op) -> IrValueId {
+                if (op.kind == Rdna2Operand::Kind::SGPR) {
+                    return read_reg(IrRegFile::SGPR, op.reg + 1u);
+                }
+                if (op.kind == Rdna2Operand::Kind::InlineInt ||
+                    op.kind == Rdna2Operand::Kind::Literal32) {
+                    return const_u32((op.literal & 0x80000000u) ? 0xFFFFFFFFu : 0u);
+                }
+                if (op.kind == Rdna2Operand::Kind::Special) {
+                    return const_u32(0u);
+                }
+                return const_u32(0u);
+            };
+            IrValueId lo = a;
+            IrValueId hi = read_hi64(inst.src[0]);
+            IrValueId sh = emit(IrOp::AndU32, IrType::U32, b, const_u32(63u));
+            IrValueId ge32 = emit(IrOp::CmpGeU32, IrType::Bool, sh, const_u32(32u));
+            IrValueId sh32 = emit(IrOp::AndU32, IrType::U32, sh, const_u32(31u));
+            IrValueId nz = emit(IrOp::CmpNeU32, IrType::Bool, sh32, const_u32(0u));
+            IrValueId res_lo = lo;
+            IrValueId res_hi = hi;
+            if (mnem_eq(m, "S_LSHL_B64")) {
+                IrValueId carry = emit(IrOp::SelectU32, IrType::U32, nz,
+                                       emit(IrOp::LshrU32, IrType::U32, lo, emit(IrOp::SubU32, IrType::U32, const_u32(32u), sh32)),
+                                       const_u32(0u));
+                IrValueId hi_lt = emit(IrOp::OrU32, IrType::U32, emit(IrOp::ShlU32, IrType::U32, hi, sh32), carry);
+                IrValueId hi_ge = emit(IrOp::ShlU32, IrType::U32, lo, sh32);
+                res_lo = emit(IrOp::SelectU32, IrType::U32, ge32, const_u32(0u), emit(IrOp::ShlU32, IrType::U32, lo, sh32));
+                res_hi = emit(IrOp::SelectU32, IrType::U32, ge32, hi_ge, hi_lt);
+            } else if (mnem_eq(m, "S_LSHR_B64")) {
+                IrValueId carry = emit(IrOp::SelectU32, IrType::U32, nz,
+                                       emit(IrOp::ShlU32, IrType::U32, hi, emit(IrOp::SubU32, IrType::U32, const_u32(32u), sh32)),
+                                       const_u32(0u));
+                IrValueId lo_lt = emit(IrOp::OrU32, IrType::U32, emit(IrOp::LshrU32, IrType::U32, lo, sh32), carry);
+                IrValueId lo_ge = emit(IrOp::LshrU32, IrType::U32, hi, sh32);
+                res_lo = emit(IrOp::SelectU32, IrType::U32, ge32, lo_ge, lo_lt);
+                res_hi = emit(IrOp::SelectU32, IrType::U32, ge32, const_u32(0u), emit(IrOp::LshrU32, IrType::U32, hi, sh32));
+            } else {
+                IrValueId hi_sign = emit(IrOp::AshrI32, IrType::U32, hi, const_u32(31u));
+                IrValueId carry = emit(IrOp::SelectU32, IrType::U32, nz,
+                                       emit(IrOp::ShlU32, IrType::U32, hi, emit(IrOp::SubU32, IrType::U32, const_u32(32u), sh32)),
+                                       const_u32(0u));
+                IrValueId lo_lt = emit(IrOp::OrU32, IrType::U32, emit(IrOp::LshrU32, IrType::U32, lo, sh32), carry);
+                IrValueId lo_ge = emit(IrOp::AshrI32, IrType::U32, hi, sh32);
+                res_lo = emit(IrOp::SelectU32, IrType::U32, ge32, lo_ge, lo_lt);
+                res_hi = emit(IrOp::SelectU32, IrType::U32, ge32, hi_sign, emit(IrOp::AshrI32, IrType::U32, hi, sh32));
+            }
+            write_operand_u32(inst.dst, res_lo);
+            if (inst.dst.kind == Rdna2Operand::Kind::SGPR) {
+                write_reg(IrRegFile::SGPR, inst.dst.reg + 1u, res_hi);
+            }
+            IrValueId nz64 = emit(IrOp::CmpNeU32, IrType::Bool, emit(IrOp::OrU32, IrType::U32, res_lo, res_hi), const_u32(0u));
+            write_reg(IrRegFile::SCC, 0, emit(IrOp::SelectU32, IrType::U32, nz64, const_u32(1u), const_u32(0u)));
+            ++prog_.lifted_inst_count;
+            return;
         } else if (mnem_starts(m, "S_LSHL")) {
             r = emit(IrOp::ShlU32, IrType::U32, a, b);
         } else if (mnem_starts(m, "S_LSHR")) {
@@ -828,7 +958,9 @@ private:
         ++prog_.lifted_inst_count;
     }
 
-    void lower_vop1(const Rdna2Instruction& inst, const char* m) {
+    void lower_vop1(const Rdna2Instruction& inst, const char* m,
+                    bool vop3_abs0 = false, bool vop3_neg0 = false,
+                    bool vop3_clamp = false, uint32_t vop3_omod = 0u) {
         if (mnem_eq(m, "V_NOP")) {
             ++prog_.lifted_inst_count;
             return;
@@ -920,41 +1052,41 @@ private:
             IrValueId v = read_operand_u32(inst.src[0]);
             write_operand_u32(inst.dst, emit(IrOp::WaveReadFirstLane, IrType::U32, v));
         } else if (mnem_eq(m, "V_CVT_F32_I32")) {
-            write_operand_f32(inst.dst, emit(IrOp::I32ToF32, IrType::F32, read_operand_u32(inst.src[0])));
+            write_operand_f32(inst.dst, emit(IrOp::I32ToF32, IrType::F32, read_operand_u32(inst.src[0])), vop3_clamp, vop3_omod);
         } else if (mnem_eq(m, "V_CVT_F32_U32")) {
-            write_operand_f32(inst.dst, emit(IrOp::U32ToF32, IrType::F32, read_operand_u32(inst.src[0])));
+            write_operand_f32(inst.dst, emit(IrOp::U32ToF32, IrType::F32, read_operand_u32(inst.src[0])), vop3_clamp, vop3_omod);
         } else if (mnem_eq(m, "V_CVT_I32_F32")) {
-            write_operand_u32(inst.dst, emit(IrOp::F32ToI32, IrType::U32, read_operand_f32(inst.src[0])));
+            write_operand_u32(inst.dst, emit(IrOp::F32ToI32, IrType::U32, read_operand_f32(inst.src[0], vop3_abs0, vop3_neg0)));
         } else if (mnem_eq(m, "V_CVT_U32_F32")) {
-            write_operand_u32(inst.dst, emit(IrOp::F32ToU32, IrType::U32, read_operand_f32(inst.src[0])));
+            write_operand_u32(inst.dst, emit(IrOp::F32ToU32, IrType::U32, read_operand_f32(inst.src[0], vop3_abs0, vop3_neg0)));
         } else if (mnem_eq(m, "V_CVT_F32_F16")) {
-            write_operand_f32(inst.dst, emit(IrOp::F16ToF32, IrType::F32, read_operand_u32(inst.src[0])));
+            write_operand_f32(inst.dst, emit(IrOp::F16ToF32, IrType::F32, read_operand_u32(inst.src[0])), vop3_clamp, vop3_omod);
         } else if (mnem_eq(m, "V_CVT_F16_F32")) {
-            write_operand_u32(inst.dst, emit(IrOp::F32ToF16, IrType::U32, read_operand_f32(inst.src[0])));
+            write_operand_u32(inst.dst, emit(IrOp::F32ToF16, IrType::U32, read_operand_f32(inst.src[0], vop3_abs0, vop3_neg0)));
         } else if (mnem_eq(m, "V_FRACT_F32")) {
-            write_operand_f32(inst.dst, emit(IrOp::FFract, IrType::F32, read_operand_f32(inst.src[0])));
+            write_operand_f32(inst.dst, emit(IrOp::FFract, IrType::F32, read_operand_f32(inst.src[0], vop3_abs0, vop3_neg0)), vop3_clamp, vop3_omod);
         } else if (mnem_eq(m, "V_TRUNC_F32")) {
-            write_operand_f32(inst.dst, emit(IrOp::FTrunc, IrType::F32, read_operand_f32(inst.src[0])));
+            write_operand_f32(inst.dst, emit(IrOp::FTrunc, IrType::F32, read_operand_f32(inst.src[0], vop3_abs0, vop3_neg0)), vop3_clamp, vop3_omod);
         } else if (mnem_eq(m, "V_CEIL_F32")) {
-            write_operand_f32(inst.dst, emit(IrOp::FCeil, IrType::F32, read_operand_f32(inst.src[0])));
+            write_operand_f32(inst.dst, emit(IrOp::FCeil, IrType::F32, read_operand_f32(inst.src[0], vop3_abs0, vop3_neg0)), vop3_clamp, vop3_omod);
         } else if (mnem_eq(m, "V_RNDNE_F32")) {
-            write_operand_f32(inst.dst, emit(IrOp::FRndne, IrType::F32, read_operand_f32(inst.src[0])));
+            write_operand_f32(inst.dst, emit(IrOp::FRndne, IrType::F32, read_operand_f32(inst.src[0], vop3_abs0, vop3_neg0)), vop3_clamp, vop3_omod);
         } else if (mnem_eq(m, "V_FLOOR_F32")) {
-            write_operand_f32(inst.dst, emit(IrOp::FFloor, IrType::F32, read_operand_f32(inst.src[0])));
+            write_operand_f32(inst.dst, emit(IrOp::FFloor, IrType::F32, read_operand_f32(inst.src[0], vop3_abs0, vop3_neg0)), vop3_clamp, vop3_omod);
         } else if (mnem_eq(m, "V_EXP_F32")) {
-            write_operand_f32(inst.dst, emit(IrOp::FExp2, IrType::F32, read_operand_f32(inst.src[0])));
+            write_operand_f32(inst.dst, emit(IrOp::FExp2, IrType::F32, read_operand_f32(inst.src[0], vop3_abs0, vop3_neg0)), vop3_clamp, vop3_omod);
         } else if (mnem_eq(m, "V_LOG_F32")) {
-            write_operand_f32(inst.dst, emit(IrOp::FLog2, IrType::F32, read_operand_f32(inst.src[0])));
+            write_operand_f32(inst.dst, emit(IrOp::FLog2, IrType::F32, read_operand_f32(inst.src[0], vop3_abs0, vop3_neg0)), vop3_clamp, vop3_omod);
         } else if (mnem_eq(m, "V_RCP_F32") || mnem_eq(m, "V_RCP_IFLAG_F32")) {
-            write_operand_f32(inst.dst, emit(IrOp::FRcp, IrType::F32, read_operand_f32(inst.src[0])));
+            write_operand_f32(inst.dst, emit(IrOp::FRcp, IrType::F32, read_operand_f32(inst.src[0], vop3_abs0, vop3_neg0)), vop3_clamp, vop3_omod);
         } else if (mnem_eq(m, "V_RSQ_F32")) {
-            write_operand_f32(inst.dst, emit(IrOp::FRsq, IrType::F32, read_operand_f32(inst.src[0])));
+            write_operand_f32(inst.dst, emit(IrOp::FRsq, IrType::F32, read_operand_f32(inst.src[0], vop3_abs0, vop3_neg0)), vop3_clamp, vop3_omod);
         } else if (mnem_eq(m, "V_SQRT_F32")) {
-            write_operand_f32(inst.dst, emit(IrOp::FSqrt, IrType::F32, read_operand_f32(inst.src[0])));
+            write_operand_f32(inst.dst, emit(IrOp::FSqrt, IrType::F32, read_operand_f32(inst.src[0], vop3_abs0, vop3_neg0)), vop3_clamp, vop3_omod);
         } else if (mnem_eq(m, "V_SIN_F32")) {
-            write_operand_f32(inst.dst, emit(IrOp::FSin, IrType::F32, read_operand_f32(inst.src[0])));
+            write_operand_f32(inst.dst, emit(IrOp::FSin, IrType::F32, read_operand_f32(inst.src[0], vop3_abs0, vop3_neg0)), vop3_clamp, vop3_omod);
         } else if (mnem_eq(m, "V_COS_F32")) {
-            write_operand_f32(inst.dst, emit(IrOp::FCos, IrType::F32, read_operand_f32(inst.src[0])));
+            write_operand_f32(inst.dst, emit(IrOp::FCos, IrType::F32, read_operand_f32(inst.src[0], vop3_abs0, vop3_neg0)), vop3_clamp, vop3_omod);
         } else if (mnem_eq(m, "V_NOT_B32")) {
             write_operand_u32(inst.dst, emit(IrOp::NotU32, IrType::U32, read_operand_u32(inst.src[0])));
         } else if (mnem_eq(m, "V_BFREV_B32")) {
@@ -965,16 +1097,16 @@ private:
             write_operand_u32(inst.dst, emit(IrOp::FirstBitLoU32, IrType::U32, read_operand_u32(inst.src[0])));
         } else if (mnem_eq(m, "V_CVT_F32_UBYTE0")) {
             IrValueId b0 = emit(IrOp::AndU32, IrType::U32, read_operand_u32(inst.src[0]), const_u32(0xFFu));
-            write_operand_f32(inst.dst, emit(IrOp::U32ToF32, IrType::F32, b0));
+            write_operand_f32(inst.dst, emit(IrOp::U32ToF32, IrType::F32, b0), vop3_clamp, vop3_omod);
         } else if (mnem_eq(m, "V_CVT_F32_UBYTE1")) {
             IrValueId b1 = emit(IrOp::AndU32, IrType::U32, emit(IrOp::LshrU32, IrType::U32, read_operand_u32(inst.src[0]), const_u32(8u)), const_u32(0xFFu));
-            write_operand_f32(inst.dst, emit(IrOp::U32ToF32, IrType::F32, b1));
+            write_operand_f32(inst.dst, emit(IrOp::U32ToF32, IrType::F32, b1), vop3_clamp, vop3_omod);
         } else if (mnem_eq(m, "V_CVT_F32_UBYTE2")) {
             IrValueId b2 = emit(IrOp::AndU32, IrType::U32, emit(IrOp::LshrU32, IrType::U32, read_operand_u32(inst.src[0]), const_u32(16u)), const_u32(0xFFu));
-            write_operand_f32(inst.dst, emit(IrOp::U32ToF32, IrType::F32, b2));
+            write_operand_f32(inst.dst, emit(IrOp::U32ToF32, IrType::F32, b2), vop3_clamp, vop3_omod);
         } else if (mnem_eq(m, "V_CVT_F32_UBYTE3")) {
             IrValueId b3 = emit(IrOp::LshrU32, IrType::U32, read_operand_u32(inst.src[0]), const_u32(24u));
-            write_operand_f32(inst.dst, emit(IrOp::U32ToF32, IrType::F32, b3));
+            write_operand_f32(inst.dst, emit(IrOp::U32ToF32, IrType::F32, b3), vop3_clamp, vop3_omod);
         } else if (mnem_eq(m, "V_SWAP_B32")) {
             IrValueId v_dst = read_operand_u32(inst.dst);
             IrValueId v_src = read_operand_u32(inst.src[0]);
@@ -990,7 +1122,10 @@ private:
         ++prog_.lifted_inst_count;
     }
 
-    void lower_vop2(const Rdna2Instruction& inst, const char* m) {
+    void lower_vop2(const Rdna2Instruction& inst, const char* m,
+                    bool vop3_abs0 = false, bool vop3_abs1 = false,
+                    bool vop3_neg0 = false, bool vop3_neg1 = false,
+                    bool vop3_clamp = false, uint32_t vop3_omod = 0u) {
         if (inst.is_sdwa) {
             const bool is_float = mnem_contains(m, "_F32");
             const bool clamp = ((inst.extra1 >> 13) & 1u) != 0u;
@@ -1043,41 +1178,90 @@ private:
             write_operand_u32(inst.dst, emit(IrOp::SelectU32, IrType::U32, vcc, b, a));
         } else if (mnem_eq(m, "V_ADD_F32")) {
             write_operand_f32(inst.dst, emit(IrOp::FAdd, IrType::F32,
-                read_operand_f32(inst.src[0]), read_operand_f32(inst.src[1])));
+                read_operand_f32(inst.src[0], vop3_abs0, vop3_neg0),
+                read_operand_f32(inst.src[1], vop3_abs1, vop3_neg1)), vop3_clamp, vop3_omod);
         } else if (mnem_eq(m, "V_SUB_F32")) {
             write_operand_f32(inst.dst, emit(IrOp::FSub, IrType::F32,
-                read_operand_f32(inst.src[0]), read_operand_f32(inst.src[1])));
+                read_operand_f32(inst.src[0], vop3_abs0, vop3_neg0),
+                read_operand_f32(inst.src[1], vop3_abs1, vop3_neg1)), vop3_clamp, vop3_omod);
         } else if (mnem_eq(m, "V_SUBREV_F32")) {
             write_operand_f32(inst.dst, emit(IrOp::FSub, IrType::F32,
-                read_operand_f32(inst.src[1]), read_operand_f32(inst.src[0])));
+                read_operand_f32(inst.src[1], vop3_abs1, vop3_neg1),
+                read_operand_f32(inst.src[0], vop3_abs0, vop3_neg0)), vop3_clamp, vop3_omod);
         } else if (mnem_eq(m, "V_MUL_F32") || mnem_eq(m, "V_MUL_LEGACY_F32")) {
             write_operand_f32(inst.dst, emit(IrOp::FMul, IrType::F32,
-                read_operand_f32(inst.src[0]), read_operand_f32(inst.src[1])));
+                read_operand_f32(inst.src[0], vop3_abs0, vop3_neg0),
+                read_operand_f32(inst.src[1], vop3_abs1, vop3_neg1)), vop3_clamp, vop3_omod);
         } else if (mnem_eq(m, "V_MIN_F32")) {
             write_operand_f32(inst.dst, emit(IrOp::FMin, IrType::F32,
-                read_operand_f32(inst.src[0]), read_operand_f32(inst.src[1])));
+                read_operand_f32(inst.src[0], vop3_abs0, vop3_neg0),
+                read_operand_f32(inst.src[1], vop3_abs1, vop3_neg1)), vop3_clamp, vop3_omod);
         } else if (mnem_eq(m, "V_MAX_F32")) {
             write_operand_f32(inst.dst, emit(IrOp::FMax, IrType::F32,
-                read_operand_f32(inst.src[0]), read_operand_f32(inst.src[1])));
+                read_operand_f32(inst.src[0], vop3_abs0, vop3_neg0),
+                read_operand_f32(inst.src[1], vop3_abs1, vop3_neg1)), vop3_clamp, vop3_omod);
         } else if (mnem_eq(m, "V_FMAC_F32") || mnem_eq(m, "V_MAC_F32")) {
             IrValueId acc = read_operand_f32(inst.dst);
             write_operand_f32(inst.dst, emit(IrOp::FFma, IrType::F32,
-                read_operand_f32(inst.src[0]), read_operand_f32(inst.src[1]), acc));
+                read_operand_f32(inst.src[0], vop3_abs0, vop3_neg0),
+                read_operand_f32(inst.src[1], vop3_abs1, vop3_neg1), acc), vop3_clamp, vop3_omod);
         } else if (mnem_eq(m, "V_FMAMK_F32") || mnem_eq(m, "V_MADMK_F32")) {
             write_operand_f32(inst.dst, emit(IrOp::FFma, IrType::F32,
                 read_operand_f32(inst.src[0]), const_f32_bits(inst.extra0), read_operand_f32(inst.src[1])));
         } else if (mnem_eq(m, "V_FMAAK_F32") || mnem_eq(m, "V_MADAK_F32")) {
             write_operand_f32(inst.dst, emit(IrOp::FFma, IrType::F32,
                 read_operand_f32(inst.src[0]), read_operand_f32(inst.src[1]), const_f32_bits(inst.extra0)));
-        } else if (mnem_starts(m, "V_ADD_NC_U32") || mnem_starts(m, "V_ADD_CO_CI")) {
+        } else if (mnem_starts(m, "V_ADD_NC_U32")) {
             write_operand_u32(inst.dst, emit(IrOp::AddU32, IrType::U32,
                 read_operand_u32(inst.src[0]), read_operand_u32(inst.src[1])));
-        } else if (mnem_starts(m, "V_SUB_NC_U32") || mnem_starts(m, "V_SUB_CO_CI")) {
+        } else if (mnem_starts(m, "V_SUB_NC_U32")) {
             write_operand_u32(inst.dst, emit(IrOp::SubU32, IrType::U32,
                 read_operand_u32(inst.src[0]), read_operand_u32(inst.src[1])));
-        } else if (mnem_starts(m, "V_SUBREV_NC_U32") || mnem_starts(m, "V_SUBREV_CO_CI")) {
+        } else if (mnem_starts(m, "V_SUBREV_NC_U32")) {
             write_operand_u32(inst.dst, emit(IrOp::SubU32, IrType::U32,
                 read_operand_u32(inst.src[1]), read_operand_u32(inst.src[0])));
+        } else if (mnem_starts(m, "V_ADD_CO_CI")) {
+            const bool is_vop3 = (inst.encoding == Rdna2Encoding::VOP3);
+            IrValueId a = read_operand_u32(inst.src[0]);
+            IrValueId b = read_operand_u32(inst.src[1]);
+            IrValueId cin_raw = is_vop3 ? read_operand_u32(inst.src[2]) : read_reg(IrRegFile::VCC, 0);
+            IrValueId cin = emit(IrOp::SelectU32, IrType::U32, emit(IrOp::CmpNeU32, IrType::Bool, cin_raw, const_u32(0u)), const_u32(1u), const_u32(0u));
+            IrValueId t = emit(IrOp::AddU32, IrType::U32, a, b);
+            IrValueId r = emit(IrOp::AddU32, IrType::U32, t, cin);
+            IrValueId c0 = emit(IrOp::SelectU32, IrType::U32, emit(IrOp::CmpLtU32, IrType::Bool, t, a), const_u32(1u), const_u32(0u));
+            IrValueId c1 = emit(IrOp::SelectU32, IrType::U32, emit(IrOp::CmpLtU32, IrType::Bool, r, t), const_u32(1u), const_u32(0u));
+            IrValueId cout = emit(IrOp::OrU32, IrType::U32, c0, c1);
+            write_operand_u32(inst.dst, r);
+            if (is_vop3) write_vop3_sdst(inst.extra0 & 0x7Fu, cout);
+            else write_reg(IrRegFile::VCC, 0, cout);
+        } else if (mnem_starts(m, "V_SUB_CO_CI")) {
+            const bool is_vop3 = (inst.encoding == Rdna2Encoding::VOP3);
+            IrValueId a = read_operand_u32(inst.src[0]);
+            IrValueId b = read_operand_u32(inst.src[1]);
+            IrValueId bin_raw = is_vop3 ? read_operand_u32(inst.src[2]) : read_reg(IrRegFile::VCC, 0);
+            IrValueId bin = emit(IrOp::SelectU32, IrType::U32, emit(IrOp::CmpNeU32, IrType::Bool, bin_raw, const_u32(0u)), const_u32(1u), const_u32(0u));
+            IrValueId t = emit(IrOp::SubU32, IrType::U32, a, b);
+            IrValueId r = emit(IrOp::SubU32, IrType::U32, t, bin);
+            IrValueId b0 = emit(IrOp::SelectU32, IrType::U32, emit(IrOp::CmpLtU32, IrType::Bool, a, b), const_u32(1u), const_u32(0u));
+            IrValueId b1 = emit(IrOp::SelectU32, IrType::U32, emit(IrOp::CmpLtU32, IrType::Bool, t, bin), const_u32(1u), const_u32(0u));
+            IrValueId bout = emit(IrOp::OrU32, IrType::U32, b0, b1);
+            write_operand_u32(inst.dst, r);
+            if (is_vop3) write_vop3_sdst(inst.extra0 & 0x7Fu, bout);
+            else write_reg(IrRegFile::VCC, 0, bout);
+        } else if (mnem_starts(m, "V_SUBREV_CO_CI")) {
+            const bool is_vop3 = (inst.encoding == Rdna2Encoding::VOP3);
+            IrValueId a = read_operand_u32(inst.src[0]);
+            IrValueId b = read_operand_u32(inst.src[1]);
+            IrValueId bin_raw = is_vop3 ? read_operand_u32(inst.src[2]) : read_reg(IrRegFile::VCC, 0);
+            IrValueId bin = emit(IrOp::SelectU32, IrType::U32, emit(IrOp::CmpNeU32, IrType::Bool, bin_raw, const_u32(0u)), const_u32(1u), const_u32(0u));
+            IrValueId t = emit(IrOp::SubU32, IrType::U32, b, a);
+            IrValueId r = emit(IrOp::SubU32, IrType::U32, t, bin);
+            IrValueId b0 = emit(IrOp::SelectU32, IrType::U32, emit(IrOp::CmpLtU32, IrType::Bool, b, a), const_u32(1u), const_u32(0u));
+            IrValueId b1 = emit(IrOp::SelectU32, IrType::U32, emit(IrOp::CmpLtU32, IrType::Bool, t, bin), const_u32(1u), const_u32(0u));
+            IrValueId bout = emit(IrOp::OrU32, IrType::U32, b0, b1);
+            write_operand_u32(inst.dst, r);
+            if (is_vop3) write_vop3_sdst(inst.extra0 & 0x7Fu, bout);
+            else write_reg(IrRegFile::VCC, 0, bout);
         } else if (mnem_eq(m, "V_MUL_I32_I24") || mnem_eq(m, "V_MUL_U32_U24")) {
             write_operand_u32(inst.dst, emit(IrOp::MulU24, IrType::U32,
                 read_operand_u32(inst.src[0]), read_operand_u32(inst.src[1])));
@@ -1126,6 +1310,8 @@ private:
         const bool abs1 = (inst.extra0 & 2u) != 0;
         const bool abs2 = (inst.extra0 & 4u) != 0;
         const bool clamp = (inst.extra0 & 0x80u) != 0;
+        const uint32_t omod = inst.extra1 & 3u;
+        const uint32_t sdst = inst.extra0 & 0x7Fu;
         const bool neg0 = ((inst.extra1 >> 2) & 1u) != 0;
         const bool neg1 = ((inst.extra1 >> 3) & 1u) != 0;
         const bool neg2 = ((inst.extra1 >> 4) & 1u) != 0;
@@ -1139,38 +1325,38 @@ private:
                 read_operand_f32(inst.src[0], abs0, neg0),
                 read_operand_f32(inst.src[1], abs1, neg1),
                 read_operand_f32(inst.src[2], abs2, neg2));
-            write_operand_f32(inst.dst, r, clamp);
+            write_operand_f32(inst.dst, r, clamp, omod);
         } else if (mnem_eq(m, "V_ADD_F32")) {
             write_operand_f32(inst.dst, emit(IrOp::FAdd, IrType::F32,
                 read_operand_f32(inst.src[0], abs0, neg0),
-                read_operand_f32(inst.src[1], abs1, neg1)), clamp);
+                read_operand_f32(inst.src[1], abs1, neg1)), clamp, omod);
         } else if (mnem_eq(m, "V_SUB_F32")) {
             write_operand_f32(inst.dst, emit(IrOp::FSub, IrType::F32,
                 read_operand_f32(inst.src[0], abs0, neg0),
-                read_operand_f32(inst.src[1], abs1, neg1)), clamp);
+                read_operand_f32(inst.src[1], abs1, neg1)), clamp, omod);
         } else if (mnem_eq(m, "V_MUL_F32")) {
             write_operand_f32(inst.dst, emit(IrOp::FMul, IrType::F32,
                 read_operand_f32(inst.src[0], abs0, neg0),
-                read_operand_f32(inst.src[1], abs1, neg1)), clamp);
+                read_operand_f32(inst.src[1], abs1, neg1)), clamp, omod);
         } else if (mnem_eq(m, "V_MIN3_F32")) {
             IrValueId t = emit(IrOp::FMin, IrType::F32,
                 read_operand_f32(inst.src[0], abs0, neg0),
                 read_operand_f32(inst.src[1], abs1, neg1));
             write_operand_f32(inst.dst, emit(IrOp::FMin, IrType::F32, t,
-                read_operand_f32(inst.src[2], abs2, neg2)), clamp);
+                read_operand_f32(inst.src[2], abs2, neg2)), clamp, omod);
         } else if (mnem_eq(m, "V_MAX3_F32")) {
             IrValueId t = emit(IrOp::FMax, IrType::F32,
                 read_operand_f32(inst.src[0], abs0, neg0),
                 read_operand_f32(inst.src[1], abs1, neg1));
             write_operand_f32(inst.dst, emit(IrOp::FMax, IrType::F32, t,
-                read_operand_f32(inst.src[2], abs2, neg2)), clamp);
+                read_operand_f32(inst.src[2], abs2, neg2)), clamp, omod);
         } else if (mnem_eq(m, "V_MED3_F32")) {
             IrValueId a = read_operand_f32(inst.src[0], abs0, neg0);
             IrValueId b = read_operand_f32(inst.src[1], abs1, neg1);
             IrValueId c = read_operand_f32(inst.src[2], abs2, neg2);
             IrValueId hi = emit(IrOp::FMax, IrType::F32, a, b);
             IrValueId lo = emit(IrOp::FMin, IrType::F32, a, b);
-            write_operand_f32(inst.dst, emit(IrOp::FMax, IrType::F32, lo, emit(IrOp::FMin, IrType::F32, hi, c)), clamp);
+            write_operand_f32(inst.dst, emit(IrOp::FMax, IrType::F32, lo, emit(IrOp::FMin, IrType::F32, hi, c)), clamp, omod);
         } else if (mnem_eq(m, "V_MUL_LO_U32")) {
             write_operand_u32(inst.dst, emit(IrOp::MulI32, IrType::U32,
                 read_operand_u32(inst.src[0]), read_operand_u32(inst.src[1])));
@@ -1245,7 +1431,7 @@ private:
         } else if (mnem_eq(m, "V_MUL_DX9_ZERO_F32")) {
             write_operand_f32(inst.dst, emit(IrOp::FMul, IrType::F32,
                 read_operand_f32(inst.src[0], abs0, neg0),
-                read_operand_f32(inst.src[1], abs1, neg1)), clamp);
+                read_operand_f32(inst.src[1], abs1, neg1)), clamp, omod);
         } else if (mnem_eq(m, "V_MAD_U32_U16") || mnem_eq(m, "V_MAD_I32_I16")) {
             IrValueId a = emit(IrOp::AndU32, IrType::U32, read_operand_u32(inst.src[0]), const_u32(0xFFFFu));
             IrValueId b = emit(IrOp::AndU32, IrType::U32, read_operand_u32(inst.src[1]), const_u32(0xFFFFu));
@@ -1307,21 +1493,59 @@ private:
             IrValueId lo = emit(IrOp::AndU32, IrType::U32, read_operand_u32(inst.src[0]), const_u32(0xFFFFu));
             IrValueId hi = emit(IrOp::ShlU32, IrType::U32, read_operand_u32(inst.src[1]), const_u32(16u));
             write_operand_u32(inst.dst, emit(IrOp::OrU32, IrType::U32, lo, hi));
-        } else if (mnem_eq(m, "V_ADD_CO_U32") || mnem_eq(m, "V_ADD_NC_U32")) {
+        } else if (mnem_eq(m, "V_ADD_CO_U32")) {
+            IrValueId a = read_operand_u32(inst.src[0]);
+            IrValueId b = read_operand_u32(inst.src[1]);
+            IrValueId r = emit(IrOp::AddU32, IrType::U32, a, b);
+            IrValueId cout = emit(IrOp::SelectU32, IrType::U32, emit(IrOp::CmpLtU32, IrType::Bool, r, a), const_u32(1u), const_u32(0u));
+            write_operand_u32(inst.dst, r);
+            write_vop3_sdst(sdst, cout);
+        } else if (mnem_eq(m, "V_SUB_CO_U32")) {
+            IrValueId a = read_operand_u32(inst.src[0]);
+            IrValueId b = read_operand_u32(inst.src[1]);
+            IrValueId r = emit(IrOp::SubU32, IrType::U32, a, b);
+            IrValueId bout = emit(IrOp::SelectU32, IrType::U32, emit(IrOp::CmpLtU32, IrType::Bool, a, b), const_u32(1u), const_u32(0u));
+            write_operand_u32(inst.dst, r);
+            write_vop3_sdst(sdst, bout);
+        } else if (mnem_eq(m, "V_SUBREV_CO_U32")) {
+            IrValueId a = read_operand_u32(inst.src[0]);
+            IrValueId b = read_operand_u32(inst.src[1]);
+            IrValueId r = emit(IrOp::SubU32, IrType::U32, b, a);
+            IrValueId bout = emit(IrOp::SelectU32, IrType::U32, emit(IrOp::CmpLtU32, IrType::Bool, b, a), const_u32(1u), const_u32(0u));
+            write_operand_u32(inst.dst, r);
+            write_vop3_sdst(sdst, bout);
+        } else if (mnem_eq(m, "V_ADD_NC_U32")) {
             write_operand_u32(inst.dst, emit(IrOp::AddU32, IrType::U32,
                 read_operand_u32(inst.src[0]), read_operand_u32(inst.src[1])));
-        } else if (mnem_eq(m, "V_SUB_CO_U32") || mnem_eq(m, "V_SUB_NC_U32")) {
+        } else if (mnem_eq(m, "V_SUB_NC_U32")) {
             write_operand_u32(inst.dst, emit(IrOp::SubU32, IrType::U32,
                 read_operand_u32(inst.src[0]), read_operand_u32(inst.src[1])));
+        } else if (mnem_eq(m, "V_READLANE_B32")) {
+            uint32_t spill_sgpr = 0u;
+            if (try_lookup_spill_sgpr(inst.src[0], inst.src[1], spill_sgpr)) {
+                write_operand_u32(inst.dst, read_reg(IrRegFile::SGPR, spill_sgpr));
+            } else {
+                write_operand_u32(inst.dst, emit(IrOp::WaveReadLaneAt, IrType::U32,
+                    read_operand_u32(inst.src[0]), read_operand_u32(inst.src[1])));
+            }
+        } else if (mnem_eq(m, "V_WRITELANE_B32")) {
+            uint32_t spill_sgpr = 0u;
+            if (try_lookup_spill_sgpr(inst.dst, inst.src[1], spill_sgpr)) {
+                write_reg(IrRegFile::SGPR, spill_sgpr, read_operand_u32(inst.src[0]));
+            } else {
+                emit(IrOp::WaveWriteLane, IrType::Void,
+                    read_operand_u32(inst.src[0]), read_operand_u32(inst.src[1]),
+                    kInvalidIrValue, kInvalidIrValue, inst.dst.reg);
+            }
         } else if (mnem_eq(m, "V_MOV_B32")) {
             write_operand_u32(inst.dst, read_operand_u32(inst.src[0]));
         } else if (inst.opcode >= 384u && inst.opcode <= 511u) {
             // VOP3-encoded VOP1 ops (e.g. V_CVT_F16_F32, V_RCP_F32, etc.)
-            lower_vop1(inst, m);
+            lower_vop1(inst, m, abs0, neg0, clamp, omod);
             return;
         } else {
             // Fallback for VOP3-encoded VOP2 ops
-            lower_vop2(inst, m);
+            lower_vop2(inst, m, abs0, abs1, neg0, neg1, clamp, omod);
             return;
         }
         ++prog_.lifted_inst_count;
@@ -1681,10 +1905,22 @@ private:
         const uint32_t vaddr2 = has_nsa2 ? ((inst.extra1 >> 16u) & 0xFFu) : (vaddr + 2u);
 
         IrValueId c0 = read_reg(IrRegFile::VGPR, vaddr);
-        IrValueId c1 = read_reg(IrRegFile::VGPR, vaddr1);
-        IrValueId c2 = (mimg_dim == 2u || mimg_dim == 5u || mimg_dim == 3u)
-            ? read_reg(IrRegFile::VGPR, vaddr2)
-            : const_u32(0u);
+        IrValueId c1 = const_u32(0u);
+        IrValueId c2 = const_u32(0u);
+        if (mimg_dim == 0u) {
+            if (mnem_contains(m, "LOAD")) {
+                c1 = const_u32(0u);
+                c2 = mnem_contains(m, "_MIP") ? read_reg(IrRegFile::VGPR, vaddr1) : const_u32(0u);
+            } else if (!mnem_contains(m, "STORE")) {
+                c1 = const_u32(0x3F000000u); // 0.5f
+                c2 = (mnem_contains(m, "_L") && !mnem_contains(m, "_LZ")) ? read_reg(IrRegFile::VGPR, vaddr1) : const_u32(0u);
+            }
+        } else {
+            c1 = read_reg(IrRegFile::VGPR, vaddr1);
+            c2 = (mimg_dim == 2u || mimg_dim == 5u || mimg_dim == 3u)
+                ? read_reg(IrRegFile::VGPR, vaddr2)
+                : const_u32(0u);
+        }
 
         if (mnem_contains(m, "STORE")) {
             IrValueId d0 = read_reg(IrRegFile::VGPR, vdata);
@@ -1782,7 +2018,19 @@ private:
     IrProgram&                                 prog_;
     std::unordered_map<std::string, uint64_t>* audit_fallbacks_ = nullptr;
     IrBlock*                                   cur_             = nullptr;
-    IrValueId                                  next_id_         = 0;
+    bool try_lookup_spill_sgpr(const Rdna2Operand& vop, const Rdna2Operand& lane_op, uint32_t& out_sgpr) const {
+        if (!spill_sgpr_map_ || vop.kind != Rdna2Operand::Kind::VGPR || vop.reg >= 256u) return false;
+        if (lane_op.kind != Rdna2Operand::Kind::InlineInt && lane_op.kind != Rdna2Operand::Kind::Literal32) return false;
+        if (lane_op.literal >= 64u) return false;
+        const uint32_t key = (vop.reg << 6u) | (lane_op.literal & 0x3Fu);
+        auto it = spill_sgpr_map_->find(key);
+        if (it == spill_sgpr_map_->end()) return false;
+        out_sgpr = it->second;
+        return true;
+    }
+
+    const std::unordered_map<uint32_t, uint32_t>* spill_sgpr_map_ = nullptr;
+    IrValueId                                     next_id_        = 0;
 };
 
 } // namespace
@@ -1842,7 +2090,7 @@ bool build_rdna2_ir(const Rdna2DecodedProgram& prog,
         if (uses_two_waves) {
             out.ms_threads_x = 128u;
             out.ms_max_verts = 128u;
-            out.ms_max_prims = 256u;
+            out.ms_max_prims = 128u;
         }
     }
 
@@ -1874,7 +2122,142 @@ bool build_rdna2_ir(const Rdna2DecodedProgram& prog,
         }
     }
 
-    IrBuilder builder(out, audit_fallbacks);
+    // Pre-scan for LLVM AMDGPU SGPR-to-VGPR spill slots (V_WRITELANE_B32 / V_READLANE_B32).
+    // On Wave32 hardware (RTX), modulo-32 lane folding causes lanes 32..63 to overwrite lanes 0..31
+    // and corrupts per-thread VCC/EXEC spills. Remap pure spill VGPRs (never touched by non-spill
+    // vector ops and accessed with constant lane 0..63) to dedicated virtual per-thread SGPRs.
+    bool has_writelane[256]{};
+    bool has_non_spill_use[256]{};
+    for (uint32_t v = 0u; v < 6u; ++v) {
+        has_non_spill_use[v] = true; // Preserve stage ABI input VGPRs v[0..5]
+    }
+    for (const auto& attr : prog.fetch_attrs) {
+        for (uint32_t c = 0u; c < std::max<uint32_t>(attr.comp_count, 1u); ++c) {
+            if (attr.dst_vgpr + c < 256u) has_non_spill_use[attr.dst_vgpr + c] = true;
+        }
+    }
+    auto mark_vgpr_span = [&](uint32_t base, uint32_t count) {
+        for (uint32_t c = 0u; c < count && (base + c) < 256u; ++c) {
+            has_non_spill_use[base + c] = true;
+        }
+    };
+    auto is_const_lane64 = [](const Rdna2Operand& op) -> bool {
+        return (op.kind == Rdna2Operand::Kind::InlineInt || op.kind == Rdna2Operand::Kind::Literal32) &&
+               op.literal < 64u;
+    };
+    for (const auto& inst : prog.instructions) {
+        const char* m = inst.mnemonic ? inst.mnemonic : "";
+        const bool is_wl = (inst.encoding == Rdna2Encoding::VOP3 && mnem_eq(m, "V_WRITELANE_B32"));
+        const bool is_rl = (inst.encoding == Rdna2Encoding::VOP3 && mnem_eq(m, "V_READLANE_B32"));
+        if (is_wl) {
+            if (inst.dst.kind == Rdna2Operand::Kind::VGPR && inst.dst.reg < 256u) {
+                if (is_const_lane64(inst.src[1])) {
+                    has_writelane[inst.dst.reg] = true;
+                } else {
+                    has_non_spill_use[inst.dst.reg] = true;
+                }
+            }
+            if (inst.src[0].kind == Rdna2Operand::Kind::VGPR && inst.src[0].reg < 256u) {
+                has_non_spill_use[inst.src[0].reg] = true;
+            }
+            if (inst.src[1].kind == Rdna2Operand::Kind::VGPR && inst.src[1].reg < 256u) {
+                has_non_spill_use[inst.src[1].reg] = true;
+            }
+            continue;
+        }
+        if (is_rl) {
+            if (inst.src[0].kind == Rdna2Operand::Kind::VGPR && inst.src[0].reg < 256u) {
+                if (!is_const_lane64(inst.src[1])) {
+                    has_non_spill_use[inst.src[0].reg] = true;
+                }
+            }
+            if (inst.src[1].kind == Rdna2Operand::Kind::VGPR && inst.src[1].reg < 256u) {
+                has_non_spill_use[inst.src[1].reg] = true;
+            }
+            if (inst.dst.kind == Rdna2Operand::Kind::VGPR && inst.dst.reg < 256u) {
+                has_non_spill_use[inst.dst.reg] = true;
+            }
+            continue;
+        }
+        auto mem_data_span = [&](const Rdna2Instruction& mi, const char* mm) -> uint32_t {
+            if (mi.encoding == Rdna2Encoding::MIMG) {
+                if (mnem_contains(mm, "GATHER4")) return 4u;
+                uint32_t dm = mi.extra0 & 0xFu;
+                uint32_t cnt = 0u;
+                while (dm) { cnt += (dm & 1u); dm >>= 1u; }
+                return std::max<uint32_t>(cnt, 1u);
+            }
+            if (mnem_contains(mm, "X4") || mnem_contains(mm, "XYZW") || mnem_contains(mm, "B128")) return 4u;
+            if (mnem_contains(mm, "X3") || mnem_contains(mm, "XYZ")  || mnem_contains(mm, "B96"))  return 3u;
+            if (mnem_contains(mm, "X2") || mnem_contains(mm, "_XY")  || mnem_contains(mm, "B64") ||
+                mnem_contains(mm, "U64") || mnem_contains(mm, "2ST") || mnem_contains(mm, "2_B32")) return 2u;
+            return 1u;
+        };
+        uint32_t dst_span = 1u;
+        uint32_t src0_span = 1u;
+        uint32_t src1_span = 1u;
+        if (inst.encoding == Rdna2Encoding::MUBUF || inst.encoding == Rdna2Encoding::MTBUF) {
+            dst_span = mem_data_span(inst, m);
+            const bool offen = (inst.extra1 & 1u) != 0u;
+            const bool idxen = (inst.extra1 & 2u) != 0u;
+            src0_span = (offen && idxen) ? 2u : ((offen || idxen) ? 1u : 0u);
+        } else if (inst.encoding == Rdna2Encoding::MIMG) {
+            dst_span = mem_data_span(inst, m);
+            if (inst.dword_count > 2u) {
+                src0_span = 1u; // NSA encodes extra coord VGPRs explicitly in raw_words[2..]
+            } else {
+                const uint32_t dim = inst.extra1 & 0x7u;
+                src0_span = (dim == 0u) ? 1u : ((dim == 1u) ? 2u : 3u);
+                if (mnem_contains(m, "_L") || mnem_contains(m, "_B") || mnem_contains(m, "_MIP") || mnem_contains(m, "_C")) {
+                    src0_span = std::min<uint32_t>(src0_span + 1u, 4u);
+                }
+            }
+        } else if (inst.encoding == Rdna2Encoding::FLAT) {
+            dst_span = mem_data_span(inst, m);
+            src1_span = dst_span;
+            const bool has_saddr = (inst.src_count > 2u && inst.src[2].kind == Rdna2Operand::Kind::SGPR);
+            src0_span = has_saddr ? 1u : 2u;
+        } else if (inst.encoding == Rdna2Encoding::LDS) {
+            dst_span = mem_data_span(inst, m);
+            src1_span = dst_span;
+            src0_span = 1u;
+        }
+        if (inst.dst.kind == Rdna2Operand::Kind::VGPR && inst.dst.reg < 256u) {
+            mark_vgpr_span(inst.dst.reg, dst_span);
+        }
+        for (uint8_t k = 0u; k < inst.src_count; ++k) {
+            if (inst.src[k].kind == Rdna2Operand::Kind::VGPR && inst.src[k].reg < 256u) {
+                const uint32_t sp = (k == 0u) ? src0_span : ((k == 1u) ? src1_span : 1u);
+                mark_vgpr_span(inst.src[k].reg, sp);
+            }
+        }
+        if (inst.encoding == Rdna2Encoding::MIMG && inst.dword_count > 2u) {
+            for (uint32_t w = 2u; w < inst.dword_count && w < 5u; ++w) {
+                for (uint32_t b = 0u; b < 4u; ++b) {
+                    has_non_spill_use[(inst.raw_words[w] >> (b * 8u)) & 0xFFu] = true;
+                }
+            }
+        }
+    }
+    std::unordered_map<uint32_t, uint32_t> spill_sgpr_map;
+    for (const auto& inst : prog.instructions) {
+        if (inst.encoding != Rdna2Encoding::VOP3) continue;
+        const char* m = inst.mnemonic ? inst.mnemonic : "";
+        uint32_t vreg = 256u;
+        if (mnem_eq(m, "V_WRITELANE_B32") && inst.dst.kind == Rdna2Operand::Kind::VGPR) {
+            vreg = inst.dst.reg;
+        } else if (mnem_eq(m, "V_READLANE_B32") && inst.src[0].kind == Rdna2Operand::Kind::VGPR) {
+            vreg = inst.src[0].reg;
+        }
+        if (vreg >= 256u || !has_writelane[vreg] || has_non_spill_use[vreg]) continue;
+        if (!is_const_lane64(inst.src[1])) continue;
+        const uint32_t key = (vreg << 6u) | (inst.src[1].literal & 0x3Fu);
+        if (spill_sgpr_map.find(key) == spill_sgpr_map.end()) {
+            spill_sgpr_map.emplace(key, out.num_sgprs++);
+        }
+    }
+
+    IrBuilder builder(out, spill_sgpr_map.empty() ? nullptr : &spill_sgpr_map, audit_fallbacks);
     out.blocks.reserve(cfg.blocks.size());
 
     for (const auto& cb : cfg.blocks) {

@@ -1454,7 +1454,10 @@ CachedRawDescEntry resolve_raw_desc32_cached(const uint32_t raw_dwords[8], bool 
         D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
         srv.Shader4ComponentMapping = img.shader4_mapping;
         srv.Format = img.dxgi_format;
-        if (img.rsrc_type == 10u) {
+        if (img.rsrc_type == 8u) {
+            srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE1D;
+            srv.Texture1D.MipLevels = ~0u;
+        } else if (img.rsrc_type == 10u) {
             srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
             srv.Texture3D.MipLevels = ~0u;
         } else if (img.rsrc_type == 13u) {
@@ -1466,7 +1469,7 @@ CachedRawDescEntry resolve_raw_desc32_cached(const uint32_t raw_dwords[8], bool 
             srv.Texture2D.MipLevels = ~0u;
         }
         const D3D12_SHADER_RESOURCE_VIEW_DESC* srv_ptr =
-            (img.rsrc_type == 10u || img.rsrc_type == 13u ||
+            (img.rsrc_type == 8u || img.rsrc_type == 10u || img.rsrc_type == 13u ||
              img.dxgi_format != DXGI_FORMAT_UNKNOWN ||
              img.shader4_mapping != D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING)
             ? &srv : nullptr;
@@ -1481,7 +1484,8 @@ CachedRawDescEntry resolve_raw_desc32_cached(const uint32_t raw_dwords[8], bool 
         }
         CachedRawDescEntry entry{};
         entry.slot = dyn_slot;
-        entry.kind = (written == GuestDescKind::Img3dSrv || written == GuestDescKind::Img2dArraySrv)
+        entry.kind = (written == GuestDescKind::Img3dSrv || written == GuestDescKind::Img2dArraySrv ||
+                      written == GuestDescKind::Img1dSrv)
             ? written : GuestDescKind::RawImg;
         entry.has_res = (native_res != nullptr);
         entry.res = native_res; // Ownership transferred to g_raw_desc_frame_cache
